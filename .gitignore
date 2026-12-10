@@ -19,6 +19,11 @@ venv/
 outputs/
 *.log
 
+# Local reference materials (do NOT commit copyrighted PDFs or raw teacher logs)
+*.pdf
+2026-12-08-10-18-08/
+_local_refs/
+
 # IDE / OS
 .vscode/
 .idea/

@@ -10,7 +10,7 @@
 2. **离线 `.eprj3` 与在线 `lceda-pro` CLI 双通道并轨**：
    - 所有核心逻辑围绕中间领域模型（`CircuitDesign` / `StyleProfile` / `PlacementConstraint` / `BoardLayout`）运转；
    - 底层提供两个可插拔后端：
-     - `Eprj3Backend`：直接读写嘉立创EDA专业版 `.eprj3` 文件夹格式（`*.eprj3`、`sch/*.esch2`、`pcb/*.epcb2`，JSON Lines，坐标单位 `0.01 inch`），并附带 SVG 渲染预览，实现无客户端依赖的快速开发与 CI 自动化评测；
+     - `Eprj3Backend`：直接读写嘉立创EDA专业版 `.eprj3` 文件夹格式（`*.eprj3` 单 JSON 索引 + `sch/<SchematicTitle>/<Sheet>.esch2` + `pcb/<PcbTitle>.epcb2`，双竖线记录流 `header||body|`，原理图单位 `10 mil / 0.01 inch`、PCB 单位 `1 mil / 0.001 inch`），并附带 SVG 渲染预览，实现无客户端依赖的快速开发与 CI 自动化评测；
      - `LcedaCliBackend`：封装 `lceda-pro doctor / session / invoke` 命令桥接，用于嘉立创EDA专业版真机联调、立创实时选型与最终 DRC/制造输出。
 
 ## 2. 计划目录结构

@@ -1,0 +1,23 @@
+# GPT 协作开发提示词总览（Milestone Prompt Packs）
+
+本目录存放按里程碑拆分的 **GPT 工程开发提示词文档**，用于驱动 GPT / Codex 分阶段构建 `EDA-Persona-Layout`，确保每一棒代码接口严格对齐、范围可控、自带自动化测试，并在 GitHub 留下真实连续的迭代记录。
+
+## 协作流水线
+
+1. **取一棒提示词**：打开对应编号的 `.md` 文档，将 `## 发送给 GPT 的提示词` 下方的完整代码块复制发给 GPT；
+2. **代码落盘**：将 GPT 生成的文件写入本地仓库对应路径；
+3. **自动验收与专家点评**：
+   - 运行 `pytest` 与 `ruff check`，核对所有正常/异常测试用例；
+   - 将生成的原理图/PCB SVG 预览图与体检报告交给**电子信息专业老师**点评，把经验与标准化要求持续补充进 [../expert_knowledge_baseline.md](../expert_knowledge_baseline.md)；
+4. **规范提交与推进下一棒**：更新 [../../ACCEPTANCE.md](../../ACCEPTANCE.md) 进度，按约定提交 Commit 并推送到 GitHub，再开启下一棒。
+
+## 里程碑提示词清单
+
+| 编号 | 里程碑 | 提示词文档 | 核心目标 | 状态 |
+| :---: | :---: | :--- | :--- | :---: |
+| 01 | `v0.1` | [01_v0.1_foundation.md](01_v0.1_foundation.md) | 领域模型 + 真实 `.eprj3` 双竖线流读写校验 + `lceda-pro` CLI 桥接 + SVG 预览器 | 已就绪 |
+| 02 | `v0.2` | `02_v0.2_style_profiler.md`（待生成） | 个人习惯 DNA 提取器（Style Profiler）+ 原理图按习惯重构（避让 A4 标题栏） | 待上一棒验收后生成 |
+| 03 | `v0.3` | `03_v0.3_physics_placement.md`（待生成） | 物理约束提取 + Python 确定性 PCB 布局求解器 + 嘉立创 DFM 门禁 + 量化对比 | 待生成 |
+| 04 | `v0.4` | `04_v0.4_multi_agent_critic.md`（待生成） | 多模型统一 Adapter + 五角色协同闭环 + E0–E6 电气算术 Critic 自愈 | 待生成 |
+| 05 | `v0.5` | `05_v0.5_cases_and_eval.md`（待生成） | 3 正常 + 3 异常真实案例 + 6–10 家全球模型厂商一键同版本评测 | 待生成 |
+| 06 | `v1.0` | `06_v1.0_skill_and_polish.md`（待生成） | `SKILL.md` 生态封装 + 老师实评对比报告 + 终版交付 | 待生成 |
