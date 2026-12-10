@@ -15,8 +15,8 @@
 
 | 编号 | 里程碑 | 提示词文档 | 核心目标 | 状态 |
 | :---: | :---: | :--- | :--- | :---: |
-| 01 | `v0.1` | [01_v0.1_foundation.md](01_v0.1_foundation.md) | 领域模型 + 真实 `.eprj3` 双竖线流读写校验 + `lceda-pro` CLI 桥接 + SVG 预览器 | 已就绪 |
-| 02 | `v0.2` | `02_v0.2_style_profiler.md`（待生成） | 个人习惯 DNA 提取器（Style Profiler）+ 原理图按习惯重构（避让 A4 标题栏） | 待上一棒验收后生成 |
+| 01 | `v0.1` | [01_v0.1_foundation.md](01_v0.1_foundation.md) | 领域模型 + 真实 `.eprj3` 双竖线流读写校验 + `lceda-pro` CLI 桥接 + SVG 预览器 | 已完成 (`v0.1.0`) |
+| 02 | `v0.2` | [02_v0.2_style_profiler.md](02_v0.2_style_profiler.md) | 官方 `format validate` 0-Error 补齐 + 个人习惯 DNA 提取器（Style Profiler）+ 原理图风格重构 | 已就绪 |
 | 03 | `v0.3` | `03_v0.3_physics_placement.md`（待生成） | 物理约束提取 + Python 确定性 PCB 布局求解器 + 嘉立创 DFM 门禁 + 量化对比 | 待生成 |
 | 04 | `v0.4` | `04_v0.4_multi_agent_critic.md`（待生成） | 多模型统一 Adapter + 五角色协同闭环 + E0–E6 电气算术 Critic 自愈 | 待生成 |
 | 05 | `v0.5` | `05_v0.5_cases_and_eval.md`（待生成） | 3 正常 + 3 异常真实案例 + 6–10 家全球模型厂商一键同版本评测 | 待生成 |
