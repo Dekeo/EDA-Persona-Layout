@@ -325,7 +325,17 @@ def test_acceptance_sync(tmp_path):
     summary = tmp_path / "runs" / "summary.json"
     summary.parent.mkdir()
     acceptance = tmp_path / "ACCEPTANCE.md"
-    original = (ROOT / "ACCEPTANCE.md").read_text(encoding="utf8").replace("\n", "\r\n")
+    template = (
+        "# Acceptance\n\n"
+        "## 三、全球模型厂商兼容性实测矩阵\n\n"
+        "| 厂商 | 模型 |\n"
+        "| --- | --- |\n"
+        "| mock | deterministic |\n"
+    )
+    source = ROOT / "ACCEPTANCE.md"
+    original = (source.read_text(encoding="utf8") if source.exists() else template).replace(
+        "\n", "\r\n"
+    )
     acceptance.write_bytes(original.encode())
     secret = "synthetic-report-credential"
 

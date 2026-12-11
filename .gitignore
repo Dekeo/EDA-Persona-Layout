@@ -25,6 +25,10 @@ benchmarks/runs/
 2026-12-08-10-18-08/
 _local_refs/
 docs/prompts/
+ACCEPTANCE.md
+docs/expert_knowledge_baseline.md
+docs/demo_script.md
+docs/expert_review_log.md
 
 # IDE / OS
 .vscode/

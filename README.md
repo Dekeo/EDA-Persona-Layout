@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <a href="ACCEPTANCE.md"><img src="https://img.shields.io/badge/Version-v0.8.0-blue" alt="Version"></a>
+  <img src="https://img.shields.io/badge/Version-v0.9.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -129,20 +129,3 @@ eda-persona sync-acceptance $summary.FullName --acceptance ACCEPTANCE.md
 .\.venv\Scripts\ruff.exe check src tests
 .\.venv\Scripts\ruff.exe format --check src tests
 ```
-
----
-
-## 当前实测表现与坦诚边界
-
-**已经跑通并有自动化证据的部分：**
-- **150 项测试通过**，包括官方格式校验与 headless 摆件测试。客户端相关测试在未安装客户端时自动跳过。Ruff 规则与格式检查通过。
-- **官方格式强校验**：6 个标准案例共 27 份 `.esch2` / `.ecfg` / `.epcb2` 经 Windows 嘉立创EDA专业版 `4.1.128` `format validate` 实测 **0 error、0 warning**；
-- **布局量化提升（Case 03，26 器件 `65 × 42 mm`）**：相对均匀网格基线，估算飞线总长从 `1004.28 mm` 降到 `490.78 mm`（**-51.1%**），交叉数从 `96` 降到 `31`（**-67.7%**），所有接口/去耦/微集群 100% 达标；
-- **3D 外壳联动**：生成的 `enclosure_shell.scad` 经 OpenSCAD 实测编译为 4,296 个三角面的完整底壳与顶盖。
-
-**当前边界与已知限制（绝不夸大）：**
-- 目前交付到 **原理图 + PCB 物理/板壳布局 + 外壳草图** 阶段，不含自动布线；离线模板使用抽象符号与封装包络，投板前需在嘉立创EDA中核对具体库封装、完成布线并跑客户端 DRC；
-- v0.8 离线工程内嵌符号、器件和封装库。Case 01 在客户端读到 25 个 PCB 器件，摆件事务提交 25 件。客户端导出的原理图网表与设计的 59 个引脚网络分配逐项一致。布局阶段的健康探测仍报 44 条飞线和 67 项 DRC 叶项，`live-apply` 因此返回 1。[验收记录](ACCEPTANCE.md#v080-交付验收)
-- 在线 6~10 家真实云端/本地模型厂商实测榜单与三位电子信息老师的审图反馈正在收集与整理中。
-
-相关文档：[目标验收表与实测矩阵 (ACCEPTANCE.md)](ACCEPTANCE.md) · [专家规则与 DFM 基线](docs/expert_knowledge_baseline.md) · [演示视频脚本](docs/demo_script.md) · [老师与社区反馈记录表](docs/expert_review_log.md)
