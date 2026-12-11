@@ -24,6 +24,7 @@ benchmarks/runs/
 *.pdf
 2026-12-08-10-18-08/
 _local_refs/
+docs/prompts/
 
 # IDE / OS
 .vscode/
