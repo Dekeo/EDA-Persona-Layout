@@ -74,6 +74,8 @@ function edit(profile, existing = false) {
   $("show-key").setAttribute("aria-label", "显示密钥");
   $("form-title").textContent = existing ? "编辑供应商" : "添加新供应商";
   $("form-error").textContent = "";
+  setInlineStatus("ping-status", "");
+  setInlineStatus("models-status", "");
   for (const key of [
     "name",
     "vendor",
@@ -118,12 +120,33 @@ $("show-key").onclick = () => {
   $("show-key").setAttribute("aria-pressed", String(show));
   $("show-key").setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥");
 };
+function setInlineStatus(id, text, kind = "") {
+  const box = $(id);
+  box.textContent = text;
+  box.className = "inline-status" + (kind ? " " + kind : "");
+  box.hidden = !text;
+}
 function renderModels() {
-  const list = $("model-list"), query = $("model-query").value.trim().toLowerCase();
+  const list = $("model-list"),
+    picker = $("model-picker"),
+    query = $("model-query").value.trim().toLowerCase();
   list.replaceChildren();
-  const names = new Set([fields.model.value, ...mapped, ...discovered]);
-  for (const name of names) {
-    if (!name || !name.toLowerCase().includes(query)) continue;
+  const names = [...new Set([fields.model.value, ...mapped, ...discovered])].filter(Boolean);
+  const filtered = names.filter((name) => name.toLowerCase().includes(query));
+  picker.replaceChildren();
+  const placeholder = new Option(
+    filtered.length
+      ? "下拉选择模型（共 " + filtered.length + " 个可选）"
+      : discovered.length
+        ? "无匹配模型，请清空搜索词"
+        : "点击「获取模型列表」拉取可选模型",
+    "",
+  );
+  picker.append(placeholder);
+  for (const name of filtered) {
+    const opt = new Option(name === fields.model.value ? name + "（当前默认）" : name, name);
+    if (name === fields.model.value) opt.selected = true;
+    picker.append(opt);
     const row = el("div", undefined, "model-row");
     row.append(el("span", name));
     if (name === fields.model.value) row.append(el("small", "默认模型"));
@@ -143,6 +166,14 @@ function renderModels() {
     list.append(row);
   }
 }
+$("model-picker").onchange = () => {
+  const chosen = $("model-picker").value;
+  if (!chosen) return;
+  if (fields.model.value) mapped.add(fields.model.value);
+  fields.model.value = chosen;
+  mapped.add(chosen);
+  renderModels();
+};
 $("model-query").oninput = fields.model.oninput = renderModels;
 $("add-model").onclick = () => {
   const query = $("model-query"), id = query.value.trim();
@@ -174,19 +205,43 @@ function draft() {
 }
 async function probe(button, list) {
   const current = editId;
+  const originalLabel = button.textContent;
+  const statusId = list ? "models-status" : "ping-status";
   button.disabled = true;
+  button.textContent = list ? "获取中..." : "测速中...";
   $("form-error").textContent = "";
+  setInlineStatus(statusId, list ? "正在拉取模型列表..." : "正在测试连接...", "");
   try {
     const result = await api("/api/providers/" + (list ? "models" : "ping"), "POST", draft());
     if (current !== editId) return;
     if (list) {
-      discovered = result.models;
+      discovered = result.models || [];
       renderModels();
-      $("form-error").textContent = "已获取 " + discovered.length + " 个模型";
-    } else $("form-error").textContent = result.ok ? result.latency_ms.toFixed(1) + " ms" : result.message;
+      const msg = discovered.length
+        ? "已获取 " + discovered.length + " 个模型，可在下方下拉框选择"
+        : "接口返回 0 个模型，可手动输入模型 ID";
+      setInlineStatus("models-status", msg, discovered.length ? "ok" : "bad");
+      $("form-error").textContent = msg;
+      $("model-picker").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } else {
+      if (Array.isArray(result.models) && result.models.length) {
+        discovered = result.models;
+        renderModels();
+        setInlineStatus("models-status", "已自动发现 " + discovered.length + " 个模型，可在下方下拉框选择", "ok");
+      }
+      const msg = result.ok
+        ? "✓ " + result.latency_ms.toFixed(1) + " ms · " + (result.message || "连通正常")
+        : "✗ " + (result.message || "测速失败");
+      setInlineStatus("ping-status", msg, result.ok ? "ok" : "bad");
+      $("form-error").textContent = result.ok ? result.latency_ms.toFixed(1) + " ms" : result.message;
+    }
   } catch (e) {
-    if (current === editId) $("form-error").textContent = e.message;
+    if (current === editId) {
+      setInlineStatus(statusId, "✗ " + e.message, "bad");
+      $("form-error").textContent = e.message;
+    }
   } finally {
+    button.textContent = originalLabel;
     button.disabled = false;
   }
 }

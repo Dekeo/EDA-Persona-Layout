@@ -104,6 +104,7 @@
               <label class="check"><input name="full_url" type="checkbox" />完整 URL</label></div>
             <div class="input-actions"><input id="endpoint" name="base_url" type="url" placeholder="https://api.example.com" />
               <button type="button" id="test-draft">测速</button></div>
+            <p id="ping-status" class="inline-status" aria-live="polite" hidden></p>
           </div>
           <p id="protocol-hint" class="wide hint"></p>
         </div>
@@ -125,8 +126,12 @@
               <div class="field-heading"><strong>模型映射</strong><div>
                 <button type="button" id="fetch-models">获取模型列表</button>
                 <button type="button" id="add-model">＋ 添加模型</button></div></div>
-              <label>默认模型<input name="model" required /></label>
-              <label>搜索或输入模型 ID<input id="model-query" type="search" placeholder="按关键词过滤" /></label>
+              <p id="models-status" class="inline-status" aria-live="polite" hidden></p>
+              <label>默认模型<input name="model" required placeholder="输入或从下方下拉选择模型 ID" /></label>
+              <label>从已获取模型中选择<select id="model-picker" aria-label="从已获取模型中选择">
+                <option value="">点击「获取模型列表」拉取可选模型</option>
+              </select></label>
+              <label>搜索或输入模型 ID<input id="model-query" type="search" placeholder="按关键词过滤下拉与列表" /></label>
               <div id="model-list"></div>
             </div>
             <label>认证请求头<input name="auth_header" placeholder="使用协议默认值" /></label>

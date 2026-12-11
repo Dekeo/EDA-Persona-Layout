@@ -1,6 +1,7 @@
 """Same-origin loopback HTTP interface to the provider store and design workflow."""
 
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -150,9 +151,13 @@ def create_server(
                     else {"model": "default", "vendor": "custom", "api_style": "openai_compatible"}
                 )
                 changes = dict(body)
+                explicit_model = bool(
+                    (changes.get("model") and str(changes.get("model")).strip())
+                    or (saved and saved.model)
+                )
                 if not changes.get("api_key"):
                     changes.pop("api_key", None)
-                if path.endswith("/models"):
+                if path.endswith("/models") or not explicit_model:
                     for optional in ("model", "vendor"):
                         if not changes.get(optional):
                             changes.pop(optional, None)
@@ -171,8 +176,28 @@ def create_server(
                     if path.endswith("/models"):
                         models = [name for name in client.list_models() if cfg.redact(name) == name]
                         result = {"models": models}
+                    elif not explicit_model and cfg.api_style != "mock":
+                        start = time.perf_counter()
+                        models = [name for name in client.list_models() if cfg.redact(name) == name]
+                        result = {
+                            "ok": True,
+                            "vendor": cfg.redact(cfg.vendor),
+                            "model": models[0] if models else "(models)",
+                            "latency_ms": (time.perf_counter() - start) * 1000,
+                            "status_code": 200,
+                            "message": f"连通成功（已发现 {len(models)} 个模型）",
+                            "models": models,
+                        }
                     else:
                         result = client.ping().model_dump()
+                        if (
+                            not result["ok"]
+                            and result.get("status_code") == 404
+                            and cfg.api_style == "openai_responses"
+                        ):
+                            result["message"] = (
+                                "HTTP 404（当前端点可能不支持 Responses，请在高级选项切换为 Chat Completions）"
+                            )
                 except LLMError as exc:
                     return self.send_data({"error": cfg.redact(str(exc))}, status=502)
                 except Exception:  # noqa: BLE001 -- transport exceptions can contain credentials

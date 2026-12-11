@@ -198,6 +198,10 @@ def test_web_discovery_and_selection(tmp_path, monkeypatch):
                     "vendor": "",
                 }
                 assert client.post(url, json=draft).json() == {"models": ["claude-b", "gpt-a"]}
+                ping_empty = client.post("/api/providers/ping", json=draft).json()
+                assert ping_empty["ok"] and ping_empty["models"] == ["claude-b", "gpt-a"]
+                html = client.get("/").text
+                assert 'id="model-picker"' in html and 'id="ping-status"' in html
                 assert client.post(url, json=body).json() == {"models": ["claude-b", "gpt-a"]}
                 assert not store.load().profiles
                 assert client.post("/api/providers", json=body).is_success
