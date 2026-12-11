@@ -74,9 +74,8 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
         if "6P" in desc or len(c.pins) <= 8:
             return "C165948"
         return "C2765186"
-    if "MODULE" in desc or "模块" in desc:
-        if len(c.pins) == 3:
-            return "C2932670"
+    if ("MODULE" in desc or "模块" in desc) and len(c.pins) == 3:
+        return "C2932670"
     return None
 
 
@@ -138,9 +137,8 @@ def _quantity(text):
 
 def _extract_value(attrs: dict, title: str, description: str):
     for key in ("Value", "Resistance", "Capacitance", "阻值", "容值"):
-        if raw := attrs.get(key):
-            if (qty := _quantity(raw)) is not None:
-                return qty
+        if (raw := attrs.get(key)) and (qty := _quantity(raw)) is not None:
+            return qty
     for text in (description, attrs.get("LCSC Part Name", ""), title):
         if not text:
             continue
