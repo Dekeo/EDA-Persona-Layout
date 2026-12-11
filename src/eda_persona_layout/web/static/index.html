@@ -3,168 +3,312 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>EDA Persona · 本地控制台</title>
+    <title>EDA Persona Studio · 许愿式硬件工作台</title>
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
   <body>
-    <header>
-      <span class="mark" aria-hidden="true">⌘</span><strong>EDA Persona</strong
-      ><span class="divider"></span>本地控制台
-    </header>
-    <div class="shell">
-      <nav aria-label="工作区">
-        <button data-tab="providers" aria-current="page">
-          <span aria-hidden="true">◈</span>供应商管理
-        </button>
-        <button data-tab="wish"><span aria-hidden="true">⌘</span>硬件工作台</button>
-        <button data-tab="eval"><span aria-hidden="true">▥</span>兼容性评测</button>
-      </nav>
-      <main>
-        <p id="status" role="status" hidden></p>
-        <section id="providers">
-          <div class="heading">
-            <div>
-              <h1>供应商管理</h1>
-              <p>配置模型连接，切换当前供应商并测试响应延迟。</p>
-            </div>
-            <button class="primary" id="add">＋ 添加新供应商</button>
+    <!-- Icon sprite: referenced through <use href="#i-…">; no external fonts or CDNs. -->
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="M9.5 4.5v15" /></symbol>
+      <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2.2" /><rect x="9.6" y="9.6" width="4.8" height="4.8" rx="0.8" /><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4" /></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16" /><rect x="5.5" y="11" width="3" height="6" rx="0.8" /><rect x="10.5" y="6" width="3" height="11" rx="0.8" /><rect x="15.5" y="13" width="3" height="4" rx="0.8" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m20 20-4.2-4.2" /></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4 18 18M6 18l1.6-1.6M16.4 7.6 18 6" /></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /></symbol>
+      <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3 5.5 13.5H12L11 21l7.5-10.5H12z" /></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" /></symbol>
+      <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" /></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h7l4.5 4.5v11a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5v-14A1.5 1.5 0 0 1 7 3.5z" /><path d="M14 3.5V8h4.5" /></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z" /></symbol>
+    </svg>
+
+    <div class="app" id="app">
+      <aside id="sidebar" aria-label="侧边栏">
+        <div class="side-inner">
+          <div class="side-top">
+            <button type="button" class="icon-btn" id="toggle-sidebar" aria-label="收起侧边栏" title="收起侧边栏">
+              <svg class="ic"><use href="#i-sidebar" /></svg>
+            </button>
+            <span class="brand">
+              <svg class="ic brand-ic"><use href="#i-chip" /></svg>
+              <strong>EDA Persona</strong><span class="studio">STUDIO</span>
+            </span>
           </div>
-          <div id="cards" class="cards"></div>
-          <h2>内置供应商预设</h2>
-          <div id="presets" class="presets"></div>
-        </section>
-        <section id="wish" hidden>
-          <div class="heading">
-            <div>
-              <h1>许愿式硬件工作台</h1>
-              <p>描述电路需求，生成原理图、PCB 布局和板壳预览。</p>
+
+          <button type="button" class="new-design" id="new-design">
+            <svg class="ic"><use href="#i-plus" /></svg>新建硬件设计
+          </button>
+
+          <nav class="side-nav" aria-label="功能导航">
+            <button type="button" data-view="providers">
+              <svg class="ic"><use href="#i-plug" /></svg>供应商管理
+            </button>
+            <button type="button" data-view="eval">
+              <svg class="ic"><use href="#i-chart" /></svg>兼容性评测
+            </button>
+          </nav>
+
+          <div class="workspace">
+            <div class="ws-head">
+              <span>工作区</span>
+              <span class="ws-tools">
+                <button type="button" class="icon-btn sm" id="search-toggle" aria-label="搜索设计记录" title="搜索设计记录">
+                  <svg class="ic"><use href="#i-search" /></svg>
+                </button>
+                <button type="button" class="icon-btn sm" data-view="providers" aria-label="供应商设置" title="供应商设置">
+                  <svg class="ic"><use href="#i-gear" /></svg>
+                </button>
+              </span>
             </div>
+            <input id="run-search" class="run-search" type="search" placeholder="搜索设计记录…" aria-label="搜索设计记录" hidden />
+            <details class="ws-group" open>
+              <summary>
+                <svg class="ic chev"><use href="#i-chevron" /></svg>
+                <svg class="ic"><use href="#i-folder" /></svg>默认工作区
+              </summary>
+              <button type="button" class="ws-new" id="ws-new">新建设计</button>
+              <ul id="run-list" class="run-list" aria-live="polite"></ul>
+            </details>
           </div>
-          <form id="wish-form" class="panel">
-            <label
-              >硬件需求<textarea
-                name="wish_text"
-                required
-                rows="3"
-                placeholder="例如：设计一块 USB-C 供电的 555 呼吸灯板，带状态指示灯。"
-              ></textarea>
-            </label>
-            <div class="row">
-              <label>原理图风格<select name="style_preset"></select></label
-              ><label
-                >模型供应商<select name="provider">
-                  <option value="mock">Mock · 离线生成</option>
-                  <option value="active">当前激活供应商</option>
-                </select></label
-              ><button class="primary">开始生成</button>
+
+          <div class="side-foot">
+            <button type="button" id="side-provider" class="side-provider" title="管理供应商">
+              <span class="avatar" aria-hidden="true">◉</span>
+              <span id="side-model" class="ellipsis">加载中…</span>
+            </button>
+            <p class="side-eda"><span id="side-eda-dot" class="dot"></span><span id="side-eda">检测本机嘉立创EDA…</span></p>
+          </div>
+        </div>
+      </aside>
+      <div id="scrim" class="scrim" hidden></div>
+
+      <main id="canvas">
+        <div class="topbar">
+          <div class="topbar-left">
+            <button type="button" class="icon-btn" id="expand-sidebar" aria-label="展开侧边栏" title="展开侧边栏" hidden>
+              <svg class="ic"><use href="#i-sidebar" /></svg>
+            </button>
+            <span id="topbar-title" class="topbar-title"></span>
+          </div>
+          <div class="topbar-right">
+            <button type="button" class="btn ghost" id="topbar-new" hidden>
+              <svg class="ic"><use href="#i-plus" /></svg>新建
+            </button>
+            <button type="button" class="btn ghost" id="close-wish-result" hidden>
+              <svg class="ic"><use href="#i-x" /></svg>关闭预览
+            </button>
+          </div>
+        </div>
+
+        <div class="scroll" id="scroll">
+          <p id="status" class="notice" role="status" hidden></p>
+
+          <!-- 硬件工作台 -->
+          <section id="wish" class="view">
+            <div id="welcome" class="welcome">
+              <div class="hero">
+                <svg class="ic hero-ic"><use href="#i-chip" /></svg>
+                <h1>许愿式硬件工作台</h1>
+                <span class="ver-badge">v0.9 实时版</span>
+              </div>
+
+              <form id="wish-form" class="wish-form" novalidate>
+                <div class="chips">
+                  <label class="chip" title="原理图风格">
+                    <svg class="ic"><use href="#i-folder" /></svg>
+                    <select name="style_preset" aria-label="原理图风格"></select>
+                  </label>
+                  <label class="chip" title="快捷模板">
+                    <svg class="ic"><use href="#i-bolt" /></svg>
+                    <select id="template-pick" aria-label="快捷模板">
+                      <option value="">快捷模板</option>
+                    </select>
+                  </label>
+                  <span id="model-pill" class="pill ellipsis">Mock · 离线</span>
+                </div>
+
+                <div class="composer">
+                  <textarea
+                    name="wish_text"
+                    rows="3"
+                    aria-label="硬件需求"
+                    placeholder="描述你想要设计的硬件电路，例如：做一块锂电池供电的 555 呼吸灯板，带 Type-C 充电…"
+                  ></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-left">
+                      <div class="tpl-wrap">
+                        <button type="button" class="round-btn" id="template-btn" aria-label="快捷示例" aria-expanded="false" title="快捷示例">
+                          <svg class="ic"><use href="#i-plus" /></svg>
+                        </button>
+                        <div id="template-menu" class="tpl-menu" role="menu" hidden></div>
+                      </div>
+                      <select name="provider" class="mini-select" aria-label="模型供应商">
+                        <option value="mock">Mock · 离线生成</option>
+                        <option value="active">当前激活供应商</option>
+                      </select>
+                    </div>
+                    <div class="composer-right">
+                      <span id="model-hint" class="model-hint ellipsis">Mock 离线</span>
+                      <button type="submit" id="send" class="send" aria-label="开始生成" title="开始生成 (Enter)">
+                        <svg class="ic"><use href="#i-up" /></svg>
+                        <span class="spinner" aria-hidden="true"></span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <p class="composer-tip">Enter 发送 · Shift + Enter 换行 · 生成原理图、PCB 布局与板壳预览，并打包为嘉立创EDA专业版工程</p>
+              </form>
+
+              <div id="eda-float" class="eda-float"><span id="eda-float-dot" class="dot"></span><span id="eda-float-text">检测中…</span></div>
             </div>
-          </form>
-          <div id="wish-result" hidden>
-            <button id="close-wish-result" type="button">✕ 关闭预览</button>
-            <h2>五角色工作记录</h2>
-            <div id="traces" aria-live="polite"></div>
-            <div id="delivery"></div>
-          </div>
-        </section>
-        <section id="eval" hidden>
-          <div class="heading">
-            <div>
-              <h1>多厂商兼容性评测</h1>
-              <p>使用同一版本和同一组案例，对比通过率与总耗时。</p>
+
+            <div id="wish-result" class="wish-result" hidden></div>
+          </section>
+
+          <!-- 供应商管理 -->
+          <section id="providers" class="view page" hidden>
+            <div class="page-head">
+              <div>
+                <h2>供应商管理</h2>
+                <p>配置模型连接，切换当前供应商并测试响应延迟。</p>
+              </div>
+              <button type="button" class="btn primary" id="add">
+                <svg class="ic"><use href="#i-plus" /></svg>添加新供应商
+              </button>
             </div>
-          </div>
-          <form id="eval-form" class="panel">
-            <h3>参与供应商</h3>
-            <div id="choices"></div>
-            <h3>测试案例</h3>
-            <div id="cases"></div>
-            <button class="primary">运行评测</button>
-          </form>
-          <div id="ranking"></div>
-        </section>
+            <div id="cards" class="cards"></div>
+            <h3 class="section-title">内置供应商预设</h3>
+            <div id="presets" class="presets"></div>
+          </section>
+
+          <!-- 兼容性评测 -->
+          <section id="eval" class="view page" hidden>
+            <div class="page-head">
+              <div>
+                <h2>多厂商兼容性评测</h2>
+                <p>使用同一版本和同一组案例，对比各模型的通过率与总耗时。</p>
+              </div>
+            </div>
+            <form id="eval-form" class="panel" novalidate>
+              <div class="eval-cols">
+                <div>
+                  <h3 class="section-title">参与模型</h3>
+                  <div id="choices" class="choices"></div>
+                </div>
+                <div>
+                  <h3 class="section-title">测试案例</h3>
+                  <div id="cases" class="choices"></div>
+                </div>
+              </div>
+              <div class="panel-actions"><button type="submit" class="btn primary">运行评测</button></div>
+            </form>
+            <div id="ranking"></div>
+          </section>
+        </div>
       </main>
     </div>
-    <dialog id="editor">
+
+    <dialog id="editor" aria-labelledby="form-title">
       <form id="provider-form">
-        <div class="heading">
+        <div class="dialog-head">
           <h2 id="form-title">添加新供应商</h2>
-          <button type="button" id="close" aria-label="关闭">×</button>
+          <button type="button" class="icon-btn" id="close" aria-label="关闭">
+            <svg class="ic"><use href="#i-x" /></svg>
+          </button>
         </div>
-        <div class="grid">
-          <label>供应商名称<input name="name" required placeholder="例如：我的中转站" /></label>
-          <label>备注<input name="note" /></label
-          ><label class="wide">官网链接（可选）<input name="homepage" type="url" /></label>
-          <div class="wide">
-            <label for="key-field">API Key</label>
-            <div class="input-actions"><input id="key-field" name="api_key" type="password" autocomplete="new-password" />
-              <button type="button" id="show-key" aria-label="显示密钥" aria-pressed="false">👁</button></div>
-          </div>
-          <div class="wide">
-            <div class="field-heading"><label for="endpoint">API 请求地址</label>
-              <label class="check"><input name="full_url" type="checkbox" />完整 URL</label></div>
-            <div class="input-actions"><input id="endpoint" name="base_url" type="url" placeholder="https://api.example.com" />
-              <button type="button" id="test-draft">测速</button></div>
-            <p id="ping-status" class="inline-status" aria-live="polite" hidden></p>
-          </div>
-          <p id="protocol-hint" class="wide hint"></p>
-        </div>
-        <details>
-          <summary>高级选项</summary>
+        <div class="dialog-body">
           <div class="grid">
-            <label
-              >上游格式<select name="api_style">
-                <option value="openai_compatible">Chat Completions</option>
-                <option value="openai_responses">Responses (原生)</option>
-                <option value="anthropic">Anthropic Messages (原生)</option>
-                <option value="google_gemini">Google Gemini (原生)</option>
-                <option value="ollama">Ollama</option>
-                <option value="mock">Mock · 离线</option>
-              </select></label
-            >
-            <label>厂商归属<input name="vendor" list="vendors" placeholder="custom" /><datalist id="vendors"></datalist></label>
-            <div class="wide mapping">
-              <div class="field-heading"><strong>模型映射</strong><div>
-                <button type="button" id="fetch-models">获取模型列表</button>
-                <button type="button" id="add-model">＋ 添加模型</button></div></div>
-              <p id="models-status" class="inline-status" aria-live="polite" hidden></p>
-              <label>默认模型<input name="model" required placeholder="输入或从下方下拉选择模型 ID" /></label>
-              <label>从已获取模型中选择<select id="model-picker" aria-label="从已获取模型中选择">
-                <option value="">点击「获取模型列表」拉取可选模型</option>
-              </select></label>
-              <label>搜索或输入模型 ID<input id="model-query" type="search" placeholder="按关键词过滤下拉与列表" /></label>
-              <div id="model-list"></div>
+            <label>供应商名称<input name="name" required placeholder="例如：我的中转站" /></label>
+            <label>备注<input name="note" /></label>
+            <label class="wide">官网链接（可选）<input name="homepage" type="url" /></label>
+            <div class="wide field">
+              <label for="key-field">API Key</label>
+              <div class="input-actions">
+                <input id="key-field" name="api_key" type="password" autocomplete="new-password" />
+                <button type="button" class="btn" id="show-key" aria-label="显示密钥" aria-pressed="false">显示</button>
+              </div>
             </div>
-            <label>认证请求头<input name="auth_header" placeholder="使用协议默认值" /></label>
-            <label
-              >认证前缀<select name="prefix_mode">
-                <option value="auto">使用默认值</option>
-                <option value="none">无前缀</option>
-                <option value="custom">自定义前缀</option>
-              </select></label
-            >
-            <label id="custom-prefix" hidden
-              >自定义前缀<input name="auth_prefix" placeholder="Bearer "
-            /></label>
-            <label>密钥环境变量<input name="api_key_env" /></label>
-            <label class="check"
-              ><input type="checkbox" name="enabled_for_eval" checked />参与兼容性评测</label
-            >
+            <div class="wide field">
+              <div class="field-heading">
+                <label for="endpoint">API 请求地址</label>
+                <label class="check"><input name="full_url" type="checkbox" />完整 URL</label>
+              </div>
+              <div class="input-actions">
+                <input id="endpoint" name="base_url" type="url" placeholder="https://api.example.com" />
+                <button type="button" class="btn" id="test-draft">测速</button>
+              </div>
+              <p id="ping-status" class="inline-status" aria-live="polite" hidden></p>
+            </div>
+            <p id="protocol-hint" class="wide hint"></p>
           </div>
-        </details>
-        <p id="form-error" role="alert"></p>
-        <div class="actions">
-          <button type="button" id="cancel">取消</button><button class="primary">保存供应商</button>
+          <details class="advanced">
+            <summary>高级选项</summary>
+            <div class="grid">
+              <label>上游格式<select name="api_style">
+                  <option value="openai_compatible">Chat Completions</option>
+                  <option value="openai_responses">Responses (原生)</option>
+                  <option value="anthropic">Anthropic Messages (原生)</option>
+                  <option value="google_gemini">Google Gemini (原生)</option>
+                  <option value="ollama">Ollama</option>
+                  <option value="mock">Mock · 离线</option>
+                </select></label>
+              <label>厂商归属<input name="vendor" list="vendors" placeholder="custom" /><datalist id="vendors"></datalist></label>
+              <div class="wide mapping">
+                <div class="field-heading">
+                  <strong>模型映射</strong>
+                  <div class="row">
+                    <button type="button" class="btn" id="fetch-models">获取模型列表</button>
+                    <button type="button" class="btn" id="add-model">＋ 添加模型</button>
+                  </div>
+                </div>
+                <p id="models-status" class="inline-status" aria-live="polite" hidden></p>
+                <label>默认模型<input name="model" required placeholder="输入或从下方下拉选择模型 ID" /></label>
+                <label>从已获取模型中选择<select id="model-picker" aria-label="从已获取模型中选择">
+                    <option value="">点击「获取模型列表」拉取可选模型</option>
+                  </select></label>
+                <label>搜索或输入模型 ID<input id="model-query" type="search" placeholder="按关键词过滤下拉与列表" /></label>
+                <div id="model-list" class="model-list"></div>
+              </div>
+              <label>最大输出 Token (max_tokens)<input name="max_tokens" type="number" min="1" step="1" inputmode="numeric" placeholder="留空使用默认 8192" /></label>
+              <label>认证请求头<input name="auth_header" placeholder="使用协议默认值" /></label>
+              <label>认证前缀<select name="prefix_mode">
+                  <option value="auto">使用默认值</option>
+                  <option value="none">无前缀</option>
+                  <option value="custom">自定义前缀</option>
+                </select></label>
+              <label id="custom-prefix" hidden>自定义前缀<input name="auth_prefix" placeholder="Bearer " /></label>
+              <label>密钥环境变量<input name="api_key_env" /></label>
+              <label class="check wide"><input type="checkbox" name="enabled_for_eval" checked />参与兼容性评测</label>
+            </div>
+          </details>
+          <p id="form-error" class="form-error" role="alert"></p>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="cancel">取消</button>
+          <button type="submit" class="btn primary">保存供应商</button>
         </div>
       </form>
     </dialog>
-  <dialog id="lightbox" aria-labelledby="lightbox-title">
-      <div class="lightbox-tools"><strong id="lightbox-title"></strong>
-        <button id="zoom-in">放大</button><button id="zoom-out">缩小</button>
-        <button id="zoom-reset">100% 重置</button>
-        <a id="lightbox-original" target="_blank" rel="noopener">新标签打开原图</a>
-        <button id="lightbox-close" autofocus>× 关闭 (ESC)</button></div>
-      <div class="lightbox-image"><img id="lightbox-img" alt=""></div>
+
+    <dialog id="lightbox" aria-labelledby="lightbox-title">
+      <div class="lightbox-tools">
+        <strong id="lightbox-title"></strong>
+        <span class="lb-zoom" id="lightbox-zoom">100%</span>
+        <button type="button" class="btn" id="zoom-in">放大</button>
+        <button type="button" class="btn" id="zoom-out">缩小</button>
+        <button type="button" class="btn" id="zoom-reset">100% 重置</button>
+        <a id="lightbox-original" class="btn" target="_blank" rel="noopener">新标签打开原图</a>
+        <button type="button" class="btn primary" id="lightbox-close" autofocus>× 关闭 (ESC)</button>
+      </div>
+      <div class="lightbox-image"><img id="lightbox-img" alt="" /></div>
     </dialog>
   </body>
 </html>

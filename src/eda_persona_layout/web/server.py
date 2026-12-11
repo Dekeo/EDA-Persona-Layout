@@ -108,6 +108,8 @@ def create_server(
         do_GET = do_POST = do_DELETE = dispatch
 
         def get(self, path, query):
+            if path == "/favicon.ico":
+                return self.send_data(b"", "image/x-icon", status=204)
             if path in ASSETS:
                 filename, media = ASSETS[path]
                 return self.send_data((STATIC / filename).read_bytes(), media)
