@@ -21,4 +21,4 @@
 | 04 | `v0.4` | [04_v0.4_multi_agent_critic.md](04_v0.4_multi_agent_critic.md) | 多模型统一 Adapter（10 厂商+Ollama）+ 五角色许愿闭环 + E0–E6 电气算术 Critic 自愈 | 已完成 (`v0.4.0`) |
 | 05 | `v0.5` | [05_v0.5_cases_and_eval.md](05_v0.5_cases_and_eval.md) | 6 大可运行标准案例库 `cases/` + 多模型厂商同版本自动化评测 + 嘉立创真机联调命令 | 已完成 (`v0.5.0`) |
 | 06 | `v0.6` | [06_v0.6_provider_hub_and_ui.md](06_v0.6_provider_hub_and_ui.md) | CC Switch 风格自定义供应商管理（完整 URL/认证头/测速）+ 零依赖本地 Web 控制台 | 已完成 (`v0.6.0`) |
-| 07 | `v0.7 → v1.0` | [07_v1.0_skill_and_polish.md](07_v1.0_skill_and_polish.md) | `SKILL.md` 生态封装 + 真机事务写回 + 验收同步工具 + 演示脚本与老师反馈日志 | 已就绪（下一棒） |
+| 07 | `v0.7 → v1.0` | [07_v1.0_skill_and_polish.md](07_v1.0_skill_and_polish.md) | 极简 CC Switch 表单 + 获取模型列表/Responses API + `SKILL.md` 生态封装 + 真机写回与验收同步 | 已就绪（下一棒） |
