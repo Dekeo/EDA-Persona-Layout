@@ -22,4 +22,5 @@
 | 05 | `v0.5` | [05_v0.5_cases_and_eval.md](05_v0.5_cases_and_eval.md) | 6 大可运行标准案例库 `cases/` + 多模型厂商同版本自动化评测 + 嘉立创真机联调命令 | 已完成 (`v0.5.0`) |
 | 06 | `v0.6` | [06_v0.6_provider_hub_and_ui.md](06_v0.6_provider_hub_and_ui.md) | CC Switch 风格自定义供应商管理（完整 URL/认证头/测速）+ 零依赖本地 Web 控制台 | 已完成 (`v0.6.0`) |
 | 07 | `v0.7` | [07_v1.0_skill_and_polish.md](07_v1.0_skill_and_polish.md) | 极简 CC Switch 表单 + 获取模型列表/Responses API + `SKILL.md` 生态封装 + 真机写回与验收同步 | 已完成 (`v0.7.0`) |
-| 08 | `v1.0+` | 实测榜单、老师审图反馈与 `v1.1 / v1.2` 持续迭代 | 真实 6–10 家厂商榜单 + 真机截图 + 演示视频 → 后续 `v1.1` 基础库省钱/降额、`v1.2` GitHub Pages 展示页 | 进行中 |
+| 08 | `v0.8` | [08_v0.8_real_eprj3_and_ui_ux.md](08_v0.8_real_eprj3_and_ui_ux.md) | **真·可打开编辑的嘉立创 `.eprj3`（内嵌真实 SYMBOL/FOOTPRINT/DEVICE）** + Web 灯箱退出/一键在立创打开/下载 ZIP + 推理模型兼容修复 | 已就绪（下一棒） |
+| 09 | `v1.0+` | 实测榜单、老师审图反馈与 `v1.1 / v1.2` 持续迭代 | 真实 6–10 家厂商榜单 + 真机截图 + 演示视频 → 后续 `v1.1` 基础库省钱/降额、`v1.2` GitHub Pages 展示页 | 待 `v0.8` 完成后启动 |
