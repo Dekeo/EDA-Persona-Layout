@@ -120,8 +120,8 @@ class HardwareWorkflowOrchestrator:
         self.primary_client = primary_client
         self.critic_client = critic_client
 
-    def run_wish(self, brief: DesignBrief, output_dir: Path) -> WorkflowResult:
-        return self._run(brief, Path(output_dir), None)
+    def run_wish(self, brief: DesignBrief, output_dir: Path, *, on_trace=None) -> WorkflowResult:
+        return self._run(brief, Path(output_dir), None, on_trace)
 
     def run_upgrade(
         self,
@@ -143,7 +143,7 @@ class HardwareWorkflowOrchestrator:
         )
         return self._run(brief, Path(output_dir), _directory(Path(project_dir)).resolve())
 
-    def _run(self, brief, output_dir, source):
+    def _run(self, brief, output_dir, source, on_trace=None):
         out = output_dir.resolve()
         cfg = self.primary_client.config
         result = WorkflowResult(
@@ -153,7 +153,11 @@ class HardwareWorkflowOrchestrator:
             output_dir=out,
             style_profile=get_builtin_profile("modular_netlabel"),
             critic_report=CriticReport(exit_code=3, passed=False),
-            provider_info={"vendor": cfg.vendor, "model": cfg.model, "api_style": cfg.api_style},
+            provider_info={
+                "vendor": cfg.redact(cfg.vendor),
+                "model": cfg.redact(cfg.model),
+                "api_style": cfg.api_style,
+            },
         )
         if self.critic_client:
             result.provider_info.update(
@@ -176,6 +180,8 @@ class HardwareWorkflowOrchestrator:
                     details=details,
                 )
             )
+            if on_trace is not None:
+                on_trace(result.traces[-1])
             start = now
 
         def place(design):

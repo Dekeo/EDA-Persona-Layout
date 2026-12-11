@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EDA Persona · 本地控制台</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <span class="mark" aria-hidden="true">⌘</span><strong>EDA Persona</strong
+      ><span class="divider"></span>本地控制台
+    </header>
+    <div class="shell">
+      <nav aria-label="工作区">
+        <button data-tab="providers" aria-current="page">
+          <span aria-hidden="true">◈</span>供应商管理
+        </button>
+        <button data-tab="wish"><span aria-hidden="true">⌘</span>硬件工作台</button>
+        <button data-tab="eval"><span aria-hidden="true">▥</span>兼容性评测</button>
+      </nav>
+      <main>
+        <p id="status" role="status" hidden></p>
+        <section id="providers">
+          <div class="heading">
+            <div>
+              <h1>供应商管理</h1>
+              <p>配置模型连接，切换当前供应商并测试响应延迟。</p>
+            </div>
+            <button class="primary" id="add">＋ 添加新供应商</button>
+          </div>
+          <div id="cards" class="cards"></div>
+          <h2>内置供应商预设</h2>
+          <div id="presets" class="presets"></div>
+        </section>
+        <section id="wish" hidden>
+          <div class="heading">
+            <div>
+              <h1>许愿式硬件工作台</h1>
+              <p>描述电路需求，生成原理图、PCB 布局和板壳预览。</p>
+            </div>
+          </div>
+          <form id="wish-form" class="panel">
+            <label
+              >硬件需求<textarea
+                name="wish_text"
+                required
+                rows="3"
+                placeholder="例如：设计一块 USB-C 供电的 555 呼吸灯板，带状态指示灯。"
+              ></textarea>
+            </label>
+            <div class="row">
+              <label>原理图风格<select name="style_preset"></select></label
+              ><label
+                >模型供应商<select name="provider">
+                  <option value="mock">Mock · 离线生成</option>
+                  <option value="active">当前激活供应商</option>
+                </select></label
+              ><button class="primary">开始生成</button>
+            </div>
+          </form>
+          <div id="wish-result" hidden>
+            <h2>五角色工作记录</h2>
+            <div id="traces" aria-live="polite"></div>
+            <div id="delivery"></div>
+          </div>
+        </section>
+        <section id="eval" hidden>
+          <div class="heading">
+            <div>
+              <h1>多厂商兼容性评测</h1>
+              <p>使用同一版本和同一组案例，对比通过率与总耗时。</p>
+            </div>
+          </div>
+          <form id="eval-form" class="panel">
+            <h3>参与供应商</h3>
+            <div id="choices"></div>
+            <h3>测试案例</h3>
+            <div id="cases"></div>
+            <button class="primary">运行评测</button>
+          </form>
+          <div id="ranking"></div>
+        </section>
+      </main>
+    </div>
+    <dialog id="editor">
+      <form id="provider-form">
+        <div class="heading">
+          <h2 id="form-title">添加新供应商</h2>
+          <button type="button" id="close" aria-label="关闭">×</button>
+        </div>
+        <div class="grid">
+          <label>供应商名称<input name="name" required placeholder="例如：我的中转站" /></label>
+          <label
+            >厂商归属<input name="vendor" required list="vendors" /><datalist
+              id="vendors"
+            ></datalist
+          ></label>
+          <label>备注<input name="note" /></label
+          ><label>官网链接<input name="homepage" type="url" /></label>
+          <label class="wide"
+            >API Key<input name="api_key" type="password" autocomplete="new-password"
+          /></label>
+          <label class="wide"
+            >请求地址<input name="base_url" type="url" placeholder="https://api.example.com/v1"
+          /></label>
+          <label class="check wide"
+            ><input name="full_url" type="checkbox" />完整 URL（直接请求此端点）</label
+          >
+        </div>
+        <details>
+          <summary>高级选项</summary>
+          <div class="grid">
+            <label
+              >API 格式<select name="api_style">
+                <option>openai_compatible</option>
+                <option>anthropic</option>
+                <option>google_gemini</option>
+                <option>ollama</option>
+                <option>mock</option>
+              </select></label
+            >
+            <label>模型名称<input name="model" required /></label>
+            <label>认证请求头<input name="auth_header" placeholder="使用协议默认值" /></label>
+            <label
+              >认证前缀<select name="prefix_mode">
+                <option value="auto">使用默认值</option>
+                <option value="none">无前缀</option>
+                <option value="custom">自定义前缀</option>
+              </select></label
+            >
+            <label id="custom-prefix" hidden
+              >自定义前缀<input name="auth_prefix" placeholder="Bearer "
+            /></label>
+            <label>密钥环境变量<input name="api_key_env" /></label>
+            <label class="check"
+              ><input type="checkbox" name="enabled_for_eval" checked />参与兼容性评测</label
+            >
+          </div>
+        </details>
+        <p id="form-error" role="alert"></p>
+        <div class="actions">
+          <button type="button" id="cancel">取消</button><button class="primary">保存供应商</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

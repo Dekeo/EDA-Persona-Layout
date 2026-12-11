@@ -1,0 +1,237 @@
+"""Same-origin loopback HTTP interface to the provider store and design workflow."""
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from ..agents.orchestrator import HardwareWorkflowOrchestrator
+from ..agents.schemas import DesignBrief
+from ..eval.cases import discover_cases
+from ..eval.model_matrix import ModelMatrixEvaluator
+from ..llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient
+from ..llm.store import ProviderStoreManager
+from ..persona.profile import get_builtin_profile, list_builtin_profiles
+
+STATIC = Path(__file__).with_name("static")
+MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
+ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/style.css": ("style.css", "text/css"),
+}
+
+
+def create_server(
+    host="127.0.0.1",
+    port=8765,
+    *,
+    output_root=Path("outputs/ui"),
+    cases_dir=Path("cases"),
+    manager=None,
+    client_factory=UnifiedLLMClient,
+):
+    if host not in {"localhost", "127.0.0.1"}:
+        raise ValueError("Use a loopback host (127.0.0.1 or localhost)")
+    manager = manager or ProviderStoreManager()
+    root = Path(output_root).resolve()
+    previews = set()
+    progress = {}
+    lock = Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            # Paths may contain private profile names or query parameters.
+            pass
+
+        def send_data(self, data, media="application/json", status=200):
+            if media == "application/json" and not isinstance(data, bytes):
+                data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", media + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            )
+            self.end_headers()
+            self.wfile.write(data)
+
+        def dispatch(self):
+            authority = self.headers.get("Host", "")
+            allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+            if self.server.server_port == 80:
+                allowed.update(("localhost", "127.0.0.1"))
+            if (
+                authority not in allowed
+                or self.headers.get("Origin", f"http://{authority}") != f"http://{authority}"
+            ):
+                return self.send_data({"error": "仅允许本机同源请求"}, status=403)
+            try:
+                url = urlsplit(self.path)
+                if self.command == "GET":
+                    return self.get(url.path, parse_qs(url.query))
+                body = {}
+                if self.command == "POST":
+                    size = int(self.headers.get("Content-Length", 0))
+                    if not 0 <= size <= 256 * 1024:
+                        return self.send_data({"error": "请求过大"}, status=413)
+                    if size and self.headers.get_content_type() != "application/json":
+                        return self.send_data({"error": "需要 JSON 请求"}, status=415)
+                    body = json.loads(self.rfile.read(size) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError
+                return self.mutate(url.path, body)
+            except (ValidationError, ValueError, TypeError, KeyError):
+                return self.send_data({"error": "请求无效，请检查配置、风格或案例选择"}, status=400)
+            except OSError:
+                return self.send_data({"error": "本机文件读写失败"}, status=500)
+
+        do_GET = do_POST = do_DELETE = dispatch
+
+        def get(self, path, query):
+            if path in ASSETS:
+                filename, media = ASSETS[path]
+                return self.send_data((STATIC / filename).read_bytes(), media)
+            if path == "/api/providers":
+                store = manager.load()
+                active = store.profiles.get(store.active_profile)
+                return self.send_data(
+                    {
+                        "presets": [manager.describe(p) for p in BUILTIN_PROVIDERS.values()],
+                        "profiles": [manager.describe(p) for p in store.profiles.values()],
+                        "active_profile": active.redact(store.active_profile) if active else None,
+                    }
+                )
+            if path == "/api/presets":
+                cases = discover_cases(cases_dir) if any(cases_dir.glob("*/case.json")) else []
+                return self.send_data(
+                    {
+                        "styles": list_builtin_profiles(),
+                        "style_labels": {
+                            name: get_builtin_profile(name).description
+                            for name in list_builtin_profiles()
+                        },
+                        "cases": [
+                            c.model_dump(include={"case_id", "title", "kind"}) for c in cases
+                        ],
+                    }
+                )
+            if path == "/api/progress":
+                with lock:
+                    traces = list(progress.get(query.get("id", [""])[0], []))
+                return self.send_data({"traces": traces})
+            if path == "/api/artifact":
+                # Only hand out exact files published by wishes in this server session.
+                candidate = root / query.get("path", [""])[0]
+                with lock:
+                    allowed = candidate in previews
+                if (
+                    not allowed
+                    or not candidate.resolve().is_relative_to(root)
+                    or candidate.resolve() != candidate
+                ):
+                    return self.send_data({"error": "无权访问该文件"}, status=403)
+                return self.send_data(candidate.read_bytes(), MEDIA[candidate.suffix])
+            return self.send_data({"error": "未找到"}, status=404)
+
+        def mutate(self, path, body):
+            if self.command == "POST" and path == "/api/providers":
+                cfg = ProviderConfig.model_validate(body)
+                manager.add_or_update(cfg, set_active=body.get("activate") is True)
+                return self.send_data({"ok": True})
+            if path.startswith("/api/providers/"):
+                parts = path.removeprefix("/api/providers/").split("/")
+                name = unquote(parts[0])
+                if self.command == "DELETE" and len(parts) == 1 and manager.remove(name):
+                    return self.send_data({"ok": True})
+                if self.command == "POST" and len(parts) == 2:
+                    cfg = manager.load().profiles.get(name)
+                    if cfg and parts[1] == "activate":
+                        manager.set_active(name)
+                        return self.send_data({"ok": True})
+                    if cfg and parts[1] == "test":
+                        return self.send_data(client_factory(cfg).ping().model_dump())
+            if self.command == "POST" and path == "/api/wish":
+                return self.wish(body)
+            if self.command == "POST" and path == "/api/eval-saved":
+                entries = manager.export_eval_entries()
+                if "profiles" in body:
+                    if not isinstance(body["profiles"], list):
+                        raise ValueError
+                    names = set(body["profiles"])
+                    if names - {p.name for p in entries}:
+                        raise ValueError
+                    entries = [p for p in entries if p.name in names]
+                cases = body.get("case_ids")
+                if cases is not None and (not isinstance(cases, list) or not cases):
+                    raise ValueError
+                folder = root / "evaluations" / uuid4().hex
+                report = ModelMatrixEvaluator(client_factory).run(
+                    entries=entries,
+                    out=folder,
+                    cases_dir=cases_dir,
+                    case_ids=cases,
+                    markdown_out=folder / "report.md",
+                )
+                return self.send_data(report.model_dump(mode="json"))
+            return self.send_data({"error": "未找到"}, status=404)
+
+        def wish(self, body):
+            source = body.get("provider", "mock")
+            if source not in {"active", "mock"}:
+                raise ValueError
+            cfg = manager.get_active() if source == "active" else BUILTIN_PROVIDERS["mock"]
+            if cfg is None:
+                raise ValueError
+            style = body.get("style_preset", "modular_netlabel")
+            if style not in list_builtin_profiles():
+                raise ValueError
+            wish_text = body.get("wish_text")
+            if not isinstance(wish_text, str):
+                raise TypeError
+            brief = DesignBrief(wish_text=wish_text.strip(), style_preset=style)
+            run_dir = root / uuid4().hex
+            job = body.get("progress_id", run_dir.name)
+            if not isinstance(job, str):
+                raise TypeError
+            with lock:
+                if job in progress:
+                    raise ValueError
+                progress[job] = []
+
+            def on_trace(step):
+                with lock:
+                    progress[job].append(step.model_dump())
+
+            try:
+                result = HardwareWorkflowOrchestrator(client_factory(cfg)).run_wish(
+                    brief, run_dir, on_trace=on_trace
+                )
+            finally:
+                with lock:
+                    del progress[job]
+            data = result.model_dump(
+                mode="json",
+                include={"ok", "exit_code", "traces", "critic_report", "artifacts", "output_dir"},
+            )
+            data["metrics"] = (
+                result.placement_result.metrics.model_dump() if result.placement_result else {}
+            )
+            links = {}
+            for name, filename in result.artifacts.items():
+                file = Path(filename)
+                if file.suffix in MEDIA and file.resolve().is_relative_to(run_dir):
+                    with lock:
+                        previews.add(file)
+                    links[name] = "/api/artifact?path=" + quote(file.relative_to(root).as_posix())
+            data["previews"] = links
+            return self.send_data(data)
+
+    return ThreadingHTTPServer((host, port), Handler)

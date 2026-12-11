@@ -50,6 +50,7 @@ flowchart LR
 - [x] **v0.2（痛点一攻克）**：官方 `lceda-pro format validate` 0-Error 合规补齐 + `Style Profiler` 个人习惯 DNA 提取器 + `SchematicRestyler` 原理图风格化重构引擎（58 项测试通过，网表 100% 电气等价，0 侵入 A4 标题栏）
 - [x] **v0.3（痛点二攻克）**：物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 布局门禁 + 外壳联动交接包（`enclosure_spec.json` / SVG / `.scad`）
 - [x] **v0.4** 五角色许愿与工程改造、十家模型配置、E0–E6 算术审查、限轮修复和交付前网表回读。
+- [x] **v0.6** 本机自定义供应商、短请求测速、激活配置、同版本评测与本地 Web 工作台。
 - [x] **v0.5** 六个标准案例、厂商评测引擎、官方格式校验与工程打开命令。离线基线 6/6，在线成绩按实测记录。
 - [ ] **v1.0（最终交付）**：Agent Skill 封装、一键复现脚本、A/B 对比演示视频与完整文档
 
@@ -88,6 +89,29 @@ pip install -e ".[dev]"
 # 3. 运行测试套件（随版本迭代持续扩充）
 pytest
 ```
+
+### v0.6 本地控制台与自定义供应商
+
+从仓库根目录运行 `eda-persona ui`，浏览器会打开 [本地控制台](http://127.0.0.1:8765/)。使用 `eda-persona ui --port 8766 --no-browser` 可指定端口并手动打开页面。按 Ctrl+C 关闭服务。
+
+- **供应商管理**。选择内置预设或添加自定义连接，填写模型、请求地址和凭据。完整 URL 开关适用于中转专用端点。关闭时按协议补全路径。高级选项支持自定义认证头、前缀和评测开关。编辑时留空 API Key 会保留已有密钥。
+- **硬件工作台**。输入需求并选择风格，使用 Mock 可直接离线生成。使用「当前激活供应商」可调用已配置模型。页面显示五角色步骤、布局指标、Critic 分级及三张 SVG。工程和板壳文件保存在 `outputs/ui/` 下的独立运行目录。
+- **兼容性评测**。勾选参与的供应商与案例。表格按通过案例数、总耗时排序。总耗时包含生成、验证和读写。供应商卡片的测速值来自一次短请求。
+
+本机配置保存在 `~/.eda-persona/providers.json`。可用 `EDA_PERSONA_CONFIG_DIR` 指向 Git 仓库外的私有目录。直接填写的密钥以明文保存在该文件中。使用环境变量时，文件只需记录变量名。CLI 交互输入密钥时会隐藏输入。直接密钥的优先级高于环境变量。
+
+```powershell
+eda-persona provider-add --name "我的模型" --vendor openai --model gpt-4.1-mini --url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY --activate
+eda-persona providers
+eda-persona provider-test "我的模型"
+eda-persona provider-use "我的模型"
+eda-persona wish "USB-C 供电的 555 呼吸灯" --provider active --out outputs/my-wish
+eda-persona run-cases --provider active --case case01_555_breathing_led
+eda-persona eval-models --from-saved --case case01_555_breathing_led
+eda-persona provider-remove "我的模型"
+```
+
+`wish` 和 `run-cases` 默认使用 Mock。`eval-models --provider active` 只评测当前配置，`--from-saved` 读取所有启用评测的配置。JSON 与 Markdown 报告沿用 `benchmarks/` 输出路径，复现命令引用配置名称。单个配置可用 `--only-profile "我的模型"` 筛选。
 
 ### v0.5 六个标准案例
 

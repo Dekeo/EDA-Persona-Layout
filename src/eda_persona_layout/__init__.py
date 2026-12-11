@@ -1,3 +1,3 @@
 """EDA-Persona & Layout: Style-aware & physics-guided multi-agent hardware design system."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

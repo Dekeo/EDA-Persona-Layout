@@ -2,12 +2,16 @@
 
 import os
 import subprocess
+import sys
+import webbrowser
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from .agents.orchestrator import HardwareWorkflowOrchestrator
 from .agents.schemas import DesignBrief
@@ -34,7 +38,8 @@ from .eda.svg_preview import (
 )
 from .eval.cases import run_all_cases
 from .eval.model_matrix import ModelMatrixEvaluator
-from .llm.provider import BUILTIN_PROVIDERS, UnifiedLLMClient, resolve_provider
+from .llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient, resolve_provider
+from .llm.store import ProviderStoreManager
 from .persona.profile import (
     get_builtin_profile,
     list_builtin_profiles,
@@ -57,7 +62,7 @@ from .placement.extractor import ConstraintExtractor
 from .placement.metrics import compare_layouts, evaluate_layout
 from .placement.solver import PhysicsEnclosurePlacer, generate_baseline_layout
 
-app = typer.Typer(no_args_is_help=True)
+app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
 
 
@@ -107,7 +112,10 @@ def run_cases_command(
 
 @app.command("eval-models")
 def eval_models_command(
-    config: Annotated[Path, typer.Option()],
+    config: Annotated[Path | None, typer.Option()] = None,
+    from_saved: bool = False,
+    provider: str | None = None,
+    only_profile: str | None = None,
     out: Path = Path("benchmarks/runs"),
     cases_dir: Path = Path("cases"),
     only_vendor: str | None = None,
@@ -118,10 +126,20 @@ def eval_models_command(
 ):
     """Benchmark configured models on the same cases and generate a Chinese report."""
     try:
+        if sum((config is not None, from_saved, provider is not None)) != 1:
+            raise ValueError("Select --config, --from-saved or --provider active")
+        if provider and provider != "active":
+            raise ValueError("Use --provider active for the active profile")
+        entries = ProviderStoreManager().export_eval_entries() if from_saved else None
+        if provider:
+            entries = [resolve_provider(provider)]
         report = ModelMatrixEvaluator().run(
             config,
             out,
             cases_dir=cases_dir,
+            entries=entries,
+            active=provider == "active",
+            only_profile=only_profile,
             only_vendor=only_vendor,
             only_model=only_model,
             case_ids=case_ids,
@@ -202,6 +220,128 @@ def providers() -> None:
             ("yes" if configured else "no") if cfg.api_key_env else "local",
         )
     console.print(table)
+
+    manager = ProviderStoreManager()
+    store = manager.load()
+    if store.profiles:
+        saved = Table("Profile", "Vendor", "Model", "Credential", "Eval", "Active")
+        for name, cfg in store.profiles.items():
+            info = manager.describe(cfg)
+            saved.add_row(
+                Text(info["name"]),
+                Text(info["vendor"]),
+                Text(info["model"]),
+                Text(info["api_key_masked"] or "—"),
+                "yes" if cfg.enabled_for_eval else "—",
+                "●" if store.active_profile == name else "—",
+            )
+        console.print(saved)
+
+
+@app.command("provider-add")
+def provider_add(
+    name: Annotated[str, typer.Option()],
+    vendor: Annotated[str, typer.Option()],
+    model: Annotated[str, typer.Option()],
+    url: Annotated[str, typer.Option()],
+    full_url: bool = False,
+    api_style: str | None = None,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    auth_header: str | None = None,
+    auth_prefix: str | None = None,
+    note: str = "",
+    homepage: str = "",
+    activate: bool = False,
+    enabled_for_eval: bool = True,
+):
+    """Save a provider profile in the local user directory."""
+    preset = BUILTIN_PROVIDERS.get(vendor.lower())
+    style = api_style or (preset.api_style if preset else "openai_compatible")
+    if not api_key and not api_key_env and style not in {"ollama", "mock"} and sys.stdin.isatty():
+        api_key = typer.prompt("API Key", hide_input=True, default="", show_default=False)
+    try:
+        profile = ProviderConfig(
+            name=name,
+            vendor=vendor,
+            model=model,
+            base_url=url,
+            full_url=full_url,
+            api_style=style,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            auth_header=auth_header,
+            auth_prefix=auth_prefix,
+            note=note,
+            homepage=homepage,
+            enabled_for_eval=enabled_for_eval,
+        )
+        ProviderStoreManager().add_or_update(profile, set_active=activate)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print("已保存供应商")
+
+
+@app.command("provider-use")
+def provider_use(name: str):
+    """Activate a saved provider profile."""
+    try:
+        ProviderStoreManager().set_active(name)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print("已切换供应商")
+
+
+@app.command("provider-test")
+def provider_test(name: str):
+    """Measure the latency of one short request."""
+    profile = ProviderStoreManager().load().profiles.get(name)
+    if profile is None:
+        raise typer.BadParameter("Unknown provider profile")
+    result = UnifiedLLMClient(profile).ping()
+    console.print(
+        Panel(
+            Text(
+                f"{result.vendor} · {result.model}\n{result.message} · {result.latency_ms:.1f} ms"
+            ),
+            title="连接测试",
+            border_style="green" if result.ok else "red",
+        )
+    )
+    if not result.ok:
+        raise typer.Exit(1)
+
+
+@app.command("provider-remove")
+def provider_remove(name: str):
+    """Remove a saved profile."""
+    if not ProviderStoreManager().remove(name):
+        raise typer.BadParameter("Unknown provider profile")
+    console.print("已删除供应商")
+
+
+@app.command()
+def ui(
+    host: str = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+):
+    """Start the local provider and hardware console."""
+    from .web.server import create_server
+
+    try:
+        server = create_server(host, port)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    with server:
+        url = f"http://{host}:{server.server_port}/"
+        console.print(url, markup=False)
+        if not no_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 @app.command()

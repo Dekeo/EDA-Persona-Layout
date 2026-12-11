@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ..core.models import Model
 
@@ -22,15 +22,65 @@ class LLMResponseFormatError(LLMError):
     pass
 
 
-class ProviderConfig(Model):
+def mask_secret(secret: str | None) -> str:
+    if not secret:
+        return ""
+    if len(secret) <= 8:
+        return "****"
+    return ("sk-" if secret.startswith("sk-") else "") + "****" + secret[-4:]
+
+
+class ProviderPingResult(Model):
+    ok: bool
     vendor: str
     model: str
+    latency_ms: float
+    status_code: int | None = None
+    message: str
+
+
+class ProviderConfig(Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
+    name: str | None = None
+    note: str = ""
+    homepage: str = ""
+    full_url: bool = False
+    auth_header: str | None = None
+    auth_prefix: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
+    extra_headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    enabled_for_eval: bool = True
+    vendor: str = Field(min_length=1)
+    model: str = Field(min_length=1)
     api_style: Literal["openai_compatible", "anthropic", "google_gemini", "ollama", "mock"]
     base_url: str | None = None
     api_key_env: str | None = None
     timeout_sec: float = Field(default=60, gt=0)
     temperature: float = Field(default=0.2, ge=0)
     max_tokens: int = Field(default=4096, gt=0)
+
+    def effective_key(self) -> str:
+        return self.api_key or (os.getenv(self.api_key_env, "") if self.api_key_env else "")
+
+    def secrets(self) -> set[str]:
+        env = os.getenv(self.api_key_env, "") if self.api_key_env else ""
+        credentials = {
+            value
+            for header, value in self.extra_headers.items()
+            if re.search("auth|key|token|secret|cookie", header, re.IGNORECASE)
+        }
+        return {s for s in (self.api_key, env, *credentials) if s}
+
+    def __repr_args__(self):
+        for name, value in super().__repr_args__():
+            yield name, self.redact(value) if isinstance(value, str) else value
+
+    def redact(self, value: str) -> str:
+        for secret in sorted(self.secrets(), key=len, reverse=True):
+            # Providers can echo an escaped credential inside a JSON-valued response.
+            escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+            value = value.replace(escaped, "[REDACTED]").replace(secret, "[REDACTED]")
+        return value
 
 
 class LLMMessage(Model):
@@ -128,7 +178,14 @@ def resolve_provider(
     base_url: str | None = None,
     api_key_env: str | None = None,
 ) -> ProviderConfig:
-    config = BUILTIN_PROVIDERS.get(vendor.lower())
+    if vendor.lower() == "active":
+        from .store import ProviderStoreManager
+
+        config = ProviderStoreManager().get_active()
+        if config is None:
+            raise LLMError("No active provider profile")
+    else:
+        config = BUILTIN_PROVIDERS.get(vendor.lower())
     if not config:
         raise LLMError(f"Unknown provider: {vendor}")
     overrides = {"model": model, "base_url": base_url, "api_key_env": api_key_env}
@@ -174,18 +231,16 @@ class UnifiedLLMClient:
         self.request_count = 0
         self.reported_models: set[str] = set()
 
-    def _request(self, messages, key):
+    def _request(self, messages, max_tokens):
         cfg = self.config
-        options = {"temperature": cfg.temperature, "max_tokens": cfg.max_tokens}
+        options = {"temperature": cfg.temperature, "max_tokens": max_tokens}
         all_messages = [m.model_dump() for m in messages]
         system = "\n\n".join(m.content for m in messages if m.role == "system")
         turns = [m for m in all_messages if m["role"] != "system"]
-        bearer = {"Authorization": f"Bearer {key}"} if key else {}
+
         if cfg.api_style == "anthropic":
-            headers = {"anthropic-version": "2023-06-01", "x-api-key": key}
             return (
                 "/v1/messages",
-                headers,
                 {"model": cfg.model, "messages": turns, "system": system, **options},
             )
         if cfg.api_style == "google_gemini":
@@ -199,30 +254,27 @@ class UnifiedLLMClient:
                 ],
                 "generationConfig": {
                     "temperature": cfg.temperature,
-                    "maxOutputTokens": cfg.max_tokens,
+                    "maxOutputTokens": max_tokens,
                 },
             }
             if system:
                 payload["systemInstruction"] = {"parts": [{"text": system}]}
             return (
                 f"/v1beta/models/{quote(cfg.model, safe='')}:generateContent",
-                {"x-goog-api-key": key},
                 payload,
             )
         if cfg.api_style == "ollama":
             return (
                 "/api/chat",
-                bearer,
                 {
                     "model": cfg.model,
                     "messages": all_messages,
                     "stream": False,
-                    "options": {"temperature": cfg.temperature, "num_predict": cfg.max_tokens},
+                    "options": {"temperature": cfg.temperature, "num_predict": max_tokens},
                 },
             )
         return (
             "/chat/completions",
-            bearer,
             {"model": cfg.model, "messages": all_messages, **options},
         )
 
@@ -251,6 +303,109 @@ class UnifiedLLMClient:
             usage.get("completion_tokens", 0),
         )
 
+    def _endpoint(self, path):
+        cfg = self.config
+        url = httpx.URL(cfg.base_url)
+        if cfg.full_url:
+            return url
+        base, separator, query = url.raw_path.partition(b"?")
+        base = base.rstrip(b"/")
+        parts = path.encode("ascii").split(b"/")[1:]
+        # For example, /v1beta/models may already be present on a relay root.
+        for length in range(len(parts), 0, -1):
+            if base.endswith(b"/" + b"/".join(parts[:length])):
+                parts = parts[length:]
+                break
+        if parts:
+            base += b"/" + b"/".join(parts)
+        return url.copy_with(raw_path=base + separator + query)
+
+    def _send(self, messages, max_tokens, attempts):
+        cfg = self.config
+        key = cfg.effective_key()
+        if cfg.api_key_env and not key:
+            raise LLMError(f"Set {cfg.api_key_env} for {cfg.vendor}")
+        if not cfg.base_url:
+            raise LLMError("Provider requires a base URL")
+        path, payload = self._request(messages, max_tokens)
+        default_header = {"anthropic": "x-api-key", "google_gemini": "x-goog-api-key"}
+        header = cfg.auth_header or default_header.get(cfg.api_style, "Authorization")
+        prefix = cfg.auth_prefix
+        if prefix is None:
+            prefix = "Bearer " if header.lower() == "authorization" else ""
+        try:
+            headers = httpx.Headers(cfg.extra_headers)
+            if cfg.api_style == "anthropic":
+                headers.setdefault("anthropic-version", "2023-06-01")
+            if key:
+                headers[header] = prefix + key
+            url = self._endpoint(path)
+            if (cfg.name or cfg.full_url or cfg.api_key) and key and key in str(url):
+                raise LLMError("Supply the API key in an authentication header")
+            with httpx.Client(timeout=cfg.timeout_sec, transport=self.transport) as client:
+                for attempt in range(attempts):
+                    self.request_count += 1
+                    try:
+                        response = client.post(url, headers=headers, json=payload)
+                    except httpx.DecodingError:
+                        raise LLMResponseFormatError("Invalid HTTP response encoding") from None
+                    except httpx.TransportError as exc:
+                        if attempt + 1 == attempts:
+                            message = (
+                                "Request timed out"
+                                if isinstance(exc, httpx.TimeoutException)
+                                else "Provider transport failed"
+                            )
+                            raise LLMError(message) from None
+                    else:
+                        if (
+                            response.is_success
+                            or attempt + 1 == attempts
+                            or not (response.status_code == 429 or response.status_code >= 500)
+                        ):
+                            return response
+                    time.sleep(0.25 * 2**attempt)
+        except (httpx.InvalidURL, UnicodeError):
+            raise LLMError("Invalid provider URL or HTTP header") from None
+
+    def _content(self, response):
+        try:
+            data = response.json()
+            content, prompt, completion = self._parse(data)
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError
+            return (
+                self.config.redact(content),
+                int(prompt),
+                int(completion),
+                data.get("modelVersion") or data.get("model"),
+            )
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            raise LLMResponseFormatError("Invalid provider response envelope") from None
+
+    def ping(self) -> ProviderPingResult:
+        start = time.perf_counter()
+        cfg = self.config
+        status = None
+        ok, message = True, "OK"
+        try:
+            if cfg.api_style != "mock":
+                response = self._send([LLMMessage(role="user", content="Reply OK")], 8, 1)
+                status = response.status_code
+                if not response.is_success:
+                    raise LLMError(f"HTTP {status}")
+                self._content(response)
+        except LLMError as exc:
+            ok, message = False, str(exc)
+        return ProviderPingResult(
+            ok=ok,
+            vendor=cfg.redact(cfg.vendor),
+            model=cfg.redact(cfg.model),
+            latency_ms=(time.perf_counter() - start) * 1000,
+            status_code=status,
+            message=cfg.redact(message),
+        )
+
     def chat(self, messages: list[LLMMessage], expect_json: bool = False) -> LLMResponse:
         cfg = self.config
         start = time.perf_counter()
@@ -262,48 +417,12 @@ class UnifiedLLMClient:
                 else '{"review": "Offline deterministic review"}'
             )
         else:
-            key = os.getenv(cfg.api_key_env, "") if cfg.api_key_env else ""
-            if cfg.api_key_env and not key:
-                raise LLMError(f"Set {cfg.api_key_env} for {cfg.vendor}")
-            if not cfg.base_url:
-                raise LLMError("Provider requires a base URL")
-            path, headers, payload = self._request(messages, key)
-            with httpx.Client(timeout=cfg.timeout_sec, transport=self.transport) as client:
-                for attempt in range(3):
-                    self.request_count += 1
-                    try:
-                        response = client.post(
-                            cfg.base_url.rstrip("/") + path, headers=headers, json=payload
-                        )
-                    except httpx.InvalidURL:
-                        raise LLMError(f"Invalid base URL for {cfg.vendor}") from None
-                    except httpx.TransportError:
-                        if attempt == 2:
-                            raise LLMError(
-                                f"{cfg.vendor} transport failed after three attempts"
-                            ) from None
-                    else:
-                        if response.is_success:
-                            break
-                        status = response.status_code
-                        if attempt == 2 or not (status == 429 or 500 <= status < 600):
-                            raise LLMError(f"{cfg.vendor} returned HTTP {status}")
-                    time.sleep(0.25 * 2**attempt)
-            try:
-                data = response.json()
-                content, prompt, completion = self._parse(data)
-                reported = data.get("modelVersion") or data.get("model")
-                if isinstance(reported, str):
-                    self.reported_models.add(
-                        reported.replace(key, "[REDACTED]") if key else reported
-                    )
-                if not isinstance(content, str) or not content.strip():
-                    raise ValueError
-                prompt, completion = int(prompt), int(completion)
-            except (ValueError, KeyError, IndexError, AttributeError, TypeError):
-                raise LLMResponseFormatError(f"Invalid {cfg.api_style} response envelope") from None
-            if key:
-                content = content.replace(key, "[REDACTED]")
+            response = self._send(messages, cfg.max_tokens, 3)
+            if not response.is_success:
+                raise LLMError(f"Provider returned HTTP {response.status_code}")
+            content, prompt, completion, reported = self._content(response)
+            if isinstance(reported, str):
+                self.reported_models.add(cfg.redact(reported))
         self.total_prompt_tokens += prompt
         self.total_completion_tokens += completion
         return LLMResponse(
