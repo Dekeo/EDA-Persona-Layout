@@ -40,6 +40,11 @@ def _workflow(result, record):
 def wish(case, out, workflow, record):
     result = workflow.run_wish(DesignBrief(**case.input, project_name="555-Breathing-Light"), out)
     _workflow(result, record)
+    record.metrics.update(
+        delivery_mode=result.delivery.get("mode"),
+        warnings=result.warnings,
+        lcsc_resolution=result.delivery.get("lcsc_resolution", {}),
+    )
     design = Eprj3IO.read(Path(result.artifacts["eprj3"]).parent)
     report = DesignCritic.audit(design)
     spec = result.enclosure_spec

@@ -1039,7 +1039,26 @@ function deliveryActions(r) {
       msg.textContent = r.project_dir;
     }
   };
-  bar.append(open, download, copy, msg);
+  bar.append(open, download, copy);
+  if (r.delivery?.mode === "native") {
+    const manufacture = btn("导出制造文件", "btn", "download");
+    manufacture.onclick = async () => {
+      manufacture.disabled = true;
+      msg.textContent = "正在导出 BOM、Gerber、贴片坐标和 STEP…";
+      try {
+        const result = await api("/api/export-mfg", "POST", {run_id: r.run_id});
+        msg.textContent = "制造文件已保存至 " + result.directory;
+        if (result.step_scope === "board_only") msg.textContent += "（STEP 仅含板体）";
+      } catch (e) {
+        msg.textContent = e.message;
+      } finally {
+        manufacture.disabled = false;
+      }
+    };
+    bar.append(manufacture);
+  }
+  msg.textContent = (r.warnings || []).join(" ");
+  bar.append(msg);
   return bar;
 }
 function kpi(label, value, unit) {

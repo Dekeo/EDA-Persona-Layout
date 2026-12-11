@@ -42,7 +42,7 @@ class AgentStepTrace(Model):
 class WorkflowResult(Model):
     ok: bool
     exit_code: int
-    mode: Literal["wish", "upgrade"]
+    mode: Literal["wish", "upgrade", "revise"]
     design: CircuitDesign | None = None
     style_profile: StyleProfile
     critic_report: CriticReport
@@ -50,6 +50,8 @@ class WorkflowResult(Model):
     enclosure_spec: EnclosureSpec | None = None
     output_dir: Path | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    delivery: dict[str, Any] = Field(default_factory=dict)
     project_files: list[Path] = Field(default_factory=list, exclude=True, repr=False)
     repair_rounds: int = 0
     traces: list[AgentStepTrace] = Field(default_factory=list)

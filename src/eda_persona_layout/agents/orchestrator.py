@@ -1,16 +1,18 @@
 """Coordinate deterministic design, bounded repairs and transactional project delivery."""
 
 import json
+import os
 from concurrent.futures import Future, wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import perf_counter
 
-from ..core.models import ComponentSpec, PinDef, origin
+from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
 from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import Eprj3IO, publish_files
+from ..eda.native_builder import NativeLcedaBuilder
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
 from ..llm.provider import LLMMessage, UnifiedLLMClient
 from ..persona.profile import get_builtin_profile, load_profile_safe, save_profile
@@ -124,7 +126,11 @@ class HardwareWorkflowOrchestrator:
         fallback_clients: list[UnifiedLLMClient] | None = None,
         role_models: dict[str, str] | None = None,
         role_clients: dict[str, UnifiedLLMClient] | None = None,
+        native_lcsc_build: bool = True,
+        lceda_path: str | None = None,
     ):
+        self.native_lcsc_build = native_lcsc_build
+        self.lceda_path = lceda_path
         self.primary_client = primary_client
         self.critic_client = critic_client
         self.fallback_clients = fallback_clients or []
@@ -151,6 +157,15 @@ class HardwareWorkflowOrchestrator:
     ) -> WorkflowResult:
         return self._run(brief, Path(output_dir), None, on_trace, on_event)
 
+    def run_revision(
+        self, current_design: CircuitDesign, instruction: str, brief: DesignBrief,
+        output_dir: Path, *, history=None, on_trace=None, on_event=None,
+    ) -> WorkflowResult:
+        return self._run(
+            brief, Path(output_dir), None, on_trace, on_event,
+            current_design=current_design, instruction=instruction, history=history,
+        )
+
     def run_upgrade(
         self,
         project_dir: Path,
@@ -176,14 +191,15 @@ class HardwareWorkflowOrchestrator:
             brief, Path(output_dir), _directory(Path(project_dir)).resolve(), on_trace, on_event
         )
 
-    def _run(self, brief, output_dir, source, on_trace=None, on_event=None):
+    def _run(self, brief, output_dir, source, on_trace=None, on_event=None, *,
+             current_design=None, instruction=None, history=None):
         out = output_dir.resolve()
         cfg = self.primary_client.config
         labels = dict(self.role_models)
         result = WorkflowResult(
             ok=False,
             exit_code=3,
-            mode="upgrade" if source else "wish",
+            mode="upgrade" if source else "revise" if current_design is not None else "wish",
             output_dir=out,
             style_profile=get_builtin_profile("modular_netlabel"),
             critic_report=CriticReport(exit_code=3, passed=False),
@@ -301,7 +317,8 @@ class HardwareWorkflowOrchestrator:
                 "phase_start",
                 stage_index=2,
                 total_stages=5,
-                message="架构师正在规划电路拓扑与选型…",
+                message="架构师正在基于当前设计执行增量修改…"
+                if current_design is not None else "架构师正在规划电路拓扑与选型…",
             )
             if source:
                 design = Eprj3IO.read(source)
@@ -326,11 +343,14 @@ class HardwareWorkflowOrchestrator:
                     if on_event:
                         on_event(event)
 
-                _, design = architect.plan_from_wish(
-                    brief,
-                    result.style_profile,
-                    on_event=architect_event if self.fallback_clients or on_event else None,
-                )
+                callback = architect_event if self.fallback_clients or on_event else None
+                if current_design is None:
+                    _, design = architect.plan_from_wish(brief, result.style_profile, on_event=callback)
+                else:
+                    _, design = architect.revise_design(
+                        current_design, instruction, brief, result.style_profile, history,
+                        on_event=callback,
+                    )
                 warnings = []
                 if brief.enclosure and brief.enclosure.fixed_cavity:
                     if brief.enclosure.board_width_mm:
@@ -454,7 +474,7 @@ class HardwareWorkflowOrchestrator:
                 message="正在生成立创EDA工程与3D外壳文件…",
             )
             collect_notes()
-            self._deliver(result)
+            self._deliver(result, brief=brief, on_event=on_event)
             return result
         except _Halt as exc:
             result.critic_report = exc.report
@@ -478,24 +498,77 @@ class HardwareWorkflowOrchestrator:
                 trace("failed", "Cannot publish diagnostics", error=str(exc))
         return result
 
-    @staticmethod
-    def _deliver(result):
+    def _native_delivery(self, result, stage, brief, on_event):
+        result.delivery["mode"] = "upgrade" if result.mode == "upgrade" else "offline"
+        if (
+            result.mode == "upgrade"
+            or not self.native_lcsc_build
+            or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
+        ):
+            return None
+
+        def progress(message):
+            if on_event:
+                on_event({"type": "delivery_progress", "agent": "Delivery", "message": message})
+
+        executable = self.lceda_path or discover_lceda_executable()
+        if not executable:
+            result.warnings.append("未检测到嘉立创EDA客户端，已生成离线工程")
+            progress(result.warnings[-1])
+            return None
+
+        bridge = LcedaCliBridge(executable, dry_run=False)
+        try:
+            if bridge.run_mode() == "OFFLINE":
+                raise ValueError("客户端处于全离线模式")
+            with TemporaryDirectory(dir=stage.parent) as native_tmp:
+                native_stage = Path(native_tmp)
+                project, fit = NativeLcedaBuilder(bridge).build(
+                    result.design,
+                    native_stage,
+                    result.style_profile,
+                    result.placement_result.constraints.enclosure,
+                    brief.allow_dual_side_fallback if brief else False,
+                    on_progress=progress,
+                    evidence=result.delivery,
+                )
+                svg = native_stage / "sch_preview.svg"
+                if svg.exists():
+                    svg.replace(stage / svg.name)
+                project = project.rename(stage / project.name)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            result.warnings.append(f"已降级为离线工程：{exc}")
+            progress(result.warnings[-1])
+            return None
+        result.placement_result = fit
+        result.design = fit.design
+        result.delivery["mode"] = "native"
+        if result.delivery["erc"]:
+            result.warnings.append("原理图 ERC 有检查项，详见 workflow_trace.json")
+            progress(result.warnings[-1])
+        return project
+
+    def _deliver(self, result, *, brief=None, on_event=None):
         out = result.output_dir
         artifacts = {}
         with TemporaryDirectory() as tmp:
             stage = Path(tmp)
             if result.ok:
+                project = self._native_delivery(result, stage, brief, on_event)
                 design = result.design
                 spec = build_enclosure_spec(design, result.placement_result.constraints)
-                project = Eprj3IO.write(design, stage)
-                written = Eprj3IO.read(project)
-                equivalent = verify_netlist_equivalence(design, written, {})
-                errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
-                if errors:
-                    raise ValueError("Export verification: " + "; ".join(errors))
+                if project is None:
+                    project = Eprj3IO.write(design, stage)
+                    written = Eprj3IO.read(project)
+                    equivalent = verify_netlist_equivalence(design, written, {})
+                    errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
+                    if errors:
+                        raise ValueError("Export verification: " + "; ".join(errors))
                 result.enclosure_spec = spec
+                (stage / "design_snapshot.json").write_text(design.model_dump_json(), encoding="utf-8")
                 save_profile(result.style_profile, stage / "style_profile.json")
-                render_schematic_svg(design, stage / "sch_preview.svg")
+                if result.delivery["mode"] != "native" or not (stage / "sch_preview.svg").exists():
+                    render_schematic_svg(design, stage / "sch_preview.svg")
                 render_pcb_svg(design, stage / "pcb_preview.svg")
                 render_enclosure_overlay_svg(
                     design,
@@ -511,14 +584,23 @@ class HardwareWorkflowOrchestrator:
             )
             trace = result.model_dump(
                 mode="json",
-                include={"ok", "exit_code", "mode", "provider_info", "repair_rounds", "traces"},
+                include={
+                    "ok",
+                    "exit_code",
+                    "mode",
+                    "provider_info",
+                    "repair_rounds",
+                    "traces",
+                    "delivery",
+                    "warnings",
+                },
             )
             (stage / "workflow_trace.json").write_text(
                 json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             files = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
             if result.ok and Path(artifacts["eprj3"]).exists():
-                executable = discover_lceda_executable()
+                executable = self.lceda_path or discover_lceda_executable()
                 if executable:
                     LcedaCliBridge(executable, dry_run=False).require_closed_project(
                         Path(artifacts["eprj3"]).parent

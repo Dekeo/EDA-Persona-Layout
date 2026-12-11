@@ -1,10 +1,11 @@
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
 
-from ..core.models import CircuitDesign
+from ..core.models import CircuitDesign, ComponentSpec, NetConnection, PinDef, origin
 from ..llm.provider import (
     LLMError,
     LLMMessage,
@@ -22,6 +23,53 @@ class ArchitectureContractError(LLMResponseFormatError):
     """The architect exhausted its two schema corrections."""
 
 
+def design_context(design: CircuitDesign) -> dict:
+    return design.model_dump(
+        include={"project_name": True, "board": True, "power_rails": True, "components": True},
+        exclude={"components": {"__all__": {"pcb_pos": True, "sch_pos": True, "pins": {"__all__": {"offset"}}}}},
+    )
+
+
+def _mock_revision(current_design, instruction):
+    plan = ArchitecturePlan.model_validate(current_design.model_dump())
+    words = instruction.lower()
+    for field, label in (("width_mm", "宽度?|width"), ("height_mm", "高度?|height")):
+        match = re.search(rf"(?:{label})[^\d,，;；。]{{0,16}}?(\d+(?:\.\d+)?)\s*(?:mm|毫米)?", words)
+        if match:
+            setattr(plan.board, field, float(match[1]))
+    if size := re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)", words):
+        plan.board.width_mm, plan.board.height_mm = map(float, size.groups())
+    connector = next((c for c in plan.components if c.role == "connector"), None)
+    for edge, term in (("left", "左"), ("right", "右"), ("top", "上"), ("bottom", "下")):
+        if connector and (edge in words or term in words):
+            connector.edge_preference = edge
+            break
+    if any(term in words for term in ("排针", "测试", "header", "i2c", "test pin")):
+        ref = "J_TEST"
+        index = 1
+        while plan.get_component(ref):
+            index += 1
+            ref = f"J_TEST{index}"
+        nets = {n.net_name: n for n in plan.nets}
+        power = "VCC" if "VCC" in nets else next(
+            (r.net_name for r in plan.power_rails if not r.is_ground), "VCC"
+        )
+        ground = next((r.net_name for r in plan.power_rails if r.is_ground), "GND")
+        pins = []
+        for number, name in (("1", power), ("2", ground)):
+            if name not in nets:
+                nets[name] = NetConnection(net_name=name, nodes=[])
+                plan.nets.append(nets[name])
+            pins.append(PinDef(number=number, name=name, net=name))
+            nets[name].nodes.append((ref, number))
+        plan.components.append(ComponentSpec(
+            designator=ref, name="Test header", package="HDR-1x2", role="connector",
+            width_mm=5.08, footprint_depth_mm=2.54, sch_pos=origin(), pcb_pos=origin(), pins=pins,
+        ))
+    plan.metadata["revision_note"] = instruction
+    return plan
+
+
 class ArchitectAgent:
     def __init__(
         self, client: UnifiedLLMClient, fallback_clients: list[UnifiedLLMClient] | None = None
@@ -37,11 +85,20 @@ class ArchitectAgent:
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[ArchitecturePlan, CircuitDesign]:
+        return self._with_fallback(brief, style, on_event)
+
+    def revise_design(
+        self, current_design: CircuitDesign, instruction: str, brief: DesignBrief,
+        style: StyleProfile, history: list[dict] | None = None, *, on_event=None,
+    ) -> tuple[ArchitecturePlan, CircuitDesign]:
+        return self._with_fallback(brief, style, on_event, current_design, instruction, history)
+
+    def _with_fallback(self, brief, style, on_event, current_design=None, instruction=None, history=None):
         clients = iter([self.client, *self.fallback_clients])
         self.active_client = next(clients)
         while True:
             try:
-                return self._plan(brief, style, on_event)
+                return self._plan(brief, style, on_event, current_design, instruction, history)
             except (ArchitectureContractError, LLMTransientError, ConnectionError, TimeoutError):
                 previous = self.active_client.config
                 fallback = next(clients, None)
@@ -60,7 +117,7 @@ class ArchitectAgent:
                         }
                     )
 
-    def _plan(self, brief, style, on_event):
+    def _plan(self, brief, style, on_event, current_design, instruction, history):
         cfg = self.active_client.config
 
         def emit(payload: dict[str, Any]):
@@ -80,7 +137,9 @@ class ArchitectAgent:
                 }
             )
             wish = brief.wish_text.lower()
-            if any(term in wish for term in ("555", "呼吸灯", "充电")):
+            if current_design is not None:
+                plan = _mock_revision(current_design, instruction)
+            elif any(term in wish for term in ("555", "呼吸灯", "充电")):
                 plan = breathing_light(brief.project_name)
             elif any(term in wish for term in ("stm32", "esp32", "最小系统")) and not any(
                 term in wish for term in ("buck", "dc-dc")
@@ -138,6 +197,9 @@ class ArchitectAgent:
                     + ". For the requested circuit omit coordinates, wires, labels, and nets "
                     "(derived from pins). Include project_name and board width_mm/height_mm. "
                     "Use real pin numbers and name every connected net. "
+                    "Use searchable standard LCSC models and packages (TP4056, NE555, "
+                    "TYPE-C-16P, 0603, SOIC-8, SOT-23). Prefer basic-library parts. Supply "
+                    "lcsc_part only for a known matching C number, otherwise leave it empty. "
                     "Group parts by module. Roles: mcu, ic, power, passive, decoupling, crystal, "
                     "connector, protection, led, button, sensor, analog, mounting_hole, other. "
                     "Specify voltage/source for rails, capacitor polarity and voltage ratings, "
@@ -159,6 +221,21 @@ class ArchitectAgent:
                 ),
             ),
         ]
+        if current_design is not None:
+            messages[0].content += (
+                " Revise the supplied current design incrementally. Preserve all unmentioned "
+                "designators, pin connections and specifications. Apply only the requested "
+                "changes and return the complete valid ArchitecturePlan JSON."
+            )
+            messages[1].content = json.dumps({
+                "current_design": design_context(current_design),
+                "recent_history": [
+                    {"role": item["role"], "content": item["content"][:600]}
+                    for item in (history or [])[-6:]
+                ],
+                "instruction": instruction,
+                "preferred_passive_package": style.preferred_passive_package,
+            }, ensure_ascii=False, separators=(",", ":"))
         # Ensure legacy saved profiles (e.g. 4096) have enough budget for full circuit JSON,
         # and auto-escalate to 16384 if a reasoning model consumes tokens before outputting JSON.
         current_max_tokens = max(cfg.max_tokens, 8192)

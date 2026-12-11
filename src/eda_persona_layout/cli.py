@@ -68,6 +68,24 @@ app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
 
 
+@app.command("export-mfg")
+def export_mfg_command(project: Path):
+    """Export native BOM, Gerber, pick-and-place and STEP beside a delivered project."""
+    from .eda.native_builder import export_mfg
+
+    index = project / f"{project.name}.eprj3" if project.is_dir() else project
+    try:
+        import json
+
+        folder = export_mfg(index)
+        console.print(str(folder))
+        if json.loads((folder / "export.json").read_bytes())["step_scope"] == "board_only":
+            console.print("客户端未返回装配体模型，board.step 仅含板体。")
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
+
 @app.command("run-cases")
 def run_cases_command(
     cases_dir: Path = Path("cases"),

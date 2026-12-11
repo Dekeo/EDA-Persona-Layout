@@ -63,8 +63,27 @@ def create_server(
     def restore(folder):
         for summary, payload, files in recent_runs(folder):
             rid = summary["id"]
+            project = None
+            if payload.get("delivery", {}).get("mode") == "native":
+                indexes = [
+                    p
+                    for p in (folder / rid).glob("*/*.eprj3")
+                    if published_file(p) and p.stem == p.parent.name
+                ]
+                if len(indexes) == 1:
+                    project = indexes[0].parent
+                    payload["project_dir"] = str(project)
             with lock:
                 if rid not in runs:
+                    if project:
+                        projects[rid] = (
+                            project,
+                            [
+                                (f, f.relative_to(project))
+                                for f in project.rglob("*")
+                                if published_file(f)
+                            ],
+                        )
                     runs[rid] = {"summary": summary, "payload": payload}
                     previews.update(files)
                     run_order.append(rid)
@@ -122,6 +141,7 @@ def create_server(
             if mode != "mock"
             else [],
             role_clients=advisors,
+            lceda_path=settings.lceda_path or None,
         )
 
     def choose_folder(initial):
@@ -319,6 +339,25 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body):
+            if self.command == "POST" and path == "/api/export-mfg":
+                from ..eda.native_builder import export_mfg
+
+                with lock:
+                    published = projects.get(body.get("run_id"))
+                if published is None:
+                    return self.send_data({"error": "未知工程"}, status=404)
+                project, files = published
+                if not all(published_file(file) for file, _ in files):
+                    return self.send_data({"error": "工程文件已变更"}, status=403)
+                try:
+                    folder = export_mfg(
+                        project / f"{project.name}.eprj3", settings_manager.load().lceda_path
+                    )
+                except ValueError as exc:
+                    return self.send_data({"error": str(exc)}, status=422)
+                return self.send_data(
+                    {"directory": str(folder), **json.loads((folder / "export.json").read_bytes())}
+                )
             if self.command == "POST" and path == "/api/settings":
                 settings = AppSettings.model_validate(body)
                 folder = output_directory(settings.output_root, root, require_writable=True)
@@ -566,6 +605,9 @@ def create_server(
                         live["total_stages"] = event.get("total_stages", 5)
                         live["message"] = event.get("message") or live["message"]
                         append_event(agent_name, kind, live["message"])
+                    elif kind == "delivery_progress":
+                        live["message"] = event["message"]
+                        append_event(agent_name, kind, live["message"])
                     elif kind == "llm_fallback":
                         live["message"] = event["message"]
                         append_event(
@@ -637,7 +679,16 @@ def create_server(
                 live_snapshot["events"] = list(finished_state["events"])
             data = result.model_dump(
                 mode="json",
-                include={"ok", "exit_code", "traces", "critic_report", "artifacts", "output_dir"},
+                include={
+                    "ok",
+                    "exit_code",
+                    "traces",
+                    "critic_report",
+                    "artifacts",
+                    "output_dir",
+                    "delivery",
+                    "warnings",
+                },
             )
             data["metrics"] = (
                 result.placement_result.metrics.model_dump() if result.placement_result else {}

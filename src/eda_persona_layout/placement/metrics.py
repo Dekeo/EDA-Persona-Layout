@@ -8,6 +8,7 @@ from math import hypot
 from typing import Literal
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
+from ..core.units import oriented_offset
 from .constraints import PlacementConstraintSet
 from .extractor import ConstraintExtractor
 
@@ -86,10 +87,7 @@ def pin_offset(component, number):
     pin = next((p for p in component.pins if p.number == number), None)
     if not pin:
         return 0, 0
-    dx, dy = pin.offset.x, pin.offset.y
-    if component.layer == "bottom":
-        dx = -dx
-    return ((dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx))[int(component.pcb_rotation // 90)]
+    return oriented_offset(pin.offset.x, pin.offset.y, component.pcb_rotation, component.layer)
 
 
 def box_gap(a: BBox, b: BBox) -> float:

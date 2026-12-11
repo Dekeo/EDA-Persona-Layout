@@ -115,6 +115,8 @@ def recent_runs(root):
                 "exit_code": trace.get("exit_code"),
                 "run_id": folder.name,
                 "traces": traces,
+                "delivery": trace.get("delivery", {}),
+                "warnings": trace.get("warnings", []),
                 "critic_report": report,
                 "provider_info": info,
                 "metrics": meta.get("metrics", {}),

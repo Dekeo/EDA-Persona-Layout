@@ -469,18 +469,20 @@ def verify_pin_connections(design: CircuitDesign) -> list[str]:
                 errors.append(
                     f"{c.designator}.{number}: expected {net}, sheet touches {sorted(found)}"
                 )
+    visible: dict[str, set[XY]] = defaultdict(set)
     for label in design.net_labels:
         xy = _point(label.pos.x, label.pos.y)
-        if {n for n, a, b in segments if _touch(xy, xy, a, b)} != {label.net_name}:
+        touched = [(n, a) for n, a, b in segments if _touch(xy, xy, a, b)]
+        if {n for n, _ in touched} != {label.net_name}:
             errors.append(f"{label.net_name}: misplaced network label at {xy}")
+        else:
+            # Native wire labels often sit halfway along their segment.
+            visible[label.net_name].update(a for _, a in touched)
     # A net may have multiple disjoint wire groups only when every group is named.
     by_net: dict[str, dict[XY, set[XY]]] = defaultdict(lambda: defaultdict(set))
     for n, a, b in segments:
         by_net[n][a].add(b)
         by_net[n][b].add(a)
-    visible: dict[str, set[XY]] = defaultdict(set)
-    for label in design.net_labels:
-        visible[label.net_name].add(_point(label.pos.x, label.pos.y))
     for name, graph in by_net.items():
         remaining = set(graph)
         while remaining:

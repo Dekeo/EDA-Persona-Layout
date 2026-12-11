@@ -33,3 +33,10 @@ def normalize_angle_deg(angle: float) -> float:
 
 def api_angle_to_file_angle(angle: float) -> float:
     return (360 - angle) % 360
+
+
+def oriented_offset(dx: float, dy: float, rotation: float, layer: str) -> tuple[float, float]:
+    """Rotate a footprint-relative offset after mirroring a bottom-side component."""
+    if layer == "bottom":
+        dx = -dx
+    return ((dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx))[int(rotation // 90) % 4]

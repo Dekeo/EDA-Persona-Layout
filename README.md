@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.10.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.11.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>

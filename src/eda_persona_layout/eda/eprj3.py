@@ -27,6 +27,7 @@ from ..core.units import (
     api_angle_to_file_angle,
     mm_to_pcb_mil,
     mm_to_sch_unit,
+    oriented_offset,
     pcb_mil_to_mm,
     sch_unit_to_mm,
 )
@@ -41,7 +42,7 @@ from .eprj3_stream import (
     serialize_document_blocks,
 )
 from .library_synth import embed_libraries, global_port
-from .record_defaults import complete_record
+from .record_defaults import complete_record, mark_schematic_coordinates
 
 Body = dict[str, Any]
 EXT = "edaPersonaLayout"
@@ -303,6 +304,8 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
     }
     refs: dict[str, str] = {}
     components = []
+    native_parts = source.index.get("metadata", {}).get("nativeParts", {})
+    offsets = source.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
     for uid, body, attrs in _parts(pcb):
         ref = attrs.get("Designator")
         if not ref:
@@ -312,6 +315,17 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
         placed = sch.get(ref)
         if placed is None:
             source.errors.append(f"PCB designator {ref} missing from schematic")
+        if ref in native_parts:
+            c = ComponentSpec.model_validate(native_parts[ref])
+            c.layer = "bottom" if body.get("layerId") == 2 else "top"
+            c.pcb_rotation = body.get("angle", 0)
+            dx, dy = oriented_offset(*offsets.get(ref, (0, 0)), c.pcb_rotation, c.layer)
+            c.pcb_pos = Point2D(x=pcb_mil_to_mm(body["x"] + dx), y=pcb_mil_to_mm(body["y"] + dy))
+            if placed:
+                c.sch_pos = _point(placed, sch_unit_to_mm)
+                c.sch_rotation = api_angle_to_file_angle(placed.get("rotation") or 0)
+            components.append(c)
+            continue
         if "WidthMm" not in attrs or "HeightMm" not in attrs:
             source.warnings.append(f"{ref}: missing footprint dimensions, using 1 mm fallback")
         data = attrs.get(EXT, {})
@@ -350,6 +364,12 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
     for ref in sorted(sch.keys() - set(refs.values())):
         source.errors.append(f"Schematic designator {ref} missing from PCB")
     settings = source.index.get("metadata", {}).get(EXT, {})
+    for _, pad in pcb.active("PAD"):
+        hole = native_parts.get(pad.get("num"), {})
+        if hole.get("role") == "mounting_hole" and pad.get("plated") is False:
+            c = ComponentSpec.model_validate(hole)
+            c.pcb_pos = _point(pad, pcb_mil_to_mm, "centerX", "centerY")
+            components.append(c)
     return CircuitDesign(
         project_name=root.name,
         schematic_title=titles[0],
@@ -510,7 +530,13 @@ def _write_wires(
 
 
 def _update_components(
-    editor: _Editor, design: CircuitDesign, old: CircuitDesign | None, pcb: bool
+    editor: _Editor,
+    design: CircuitDesign,
+    old: CircuitDesign | None,
+    pcb: bool,
+    *,
+    native_holes=(),
+    offsets=None,
 ) -> dict[str, str]:
     # Keep native primitive IDs, library links, unrelated attributes and placement flags.
     existing = {
@@ -523,6 +549,8 @@ def _update_components(
     refs: dict[str, str] = {}
     for c in design.components:
         ref = c.designator
+        if ref in native_holes:
+            continue
         entry = existing.get(ref)
         before = previous.get(ref)
         if entry:
@@ -536,7 +564,10 @@ def _update_components(
         if pcb:
             if not entry:
                 editor.add("ATTR", {"parentId": uid, "key": "Designator", "value": ref})
-            if not before or before.pcb_pos != c.pcb_pos:
+            if offsets and ref in offsets:
+                dx, dy = oriented_offset(*offsets[ref], c.pcb_rotation, c.layer)
+                body.update(x=mm_to_pcb_mil(c.pcb_pos.x) - dx, y=mm_to_pcb_mil(c.pcb_pos.y) - dy)
+            elif not before or before.pcb_pos != c.pcb_pos:
                 _coordinates(body, mm_to_pcb_mil, x=c.pcb_pos.x, y=c.pcb_pos.y)
             if not before or c.pcb_rotation != before.pcb_rotation:
                 body["angle"] = c.pcb_rotation
@@ -750,6 +781,10 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     if EXT in project.index.get("metadata", {}):
         for blocks in project.docs.values():
             main = blocks[-1]
+            if main.records[0].body.get("client") == "eda-persona-layout":
+                for rec in main.records:
+                    if rec.body is not None:
+                        mark_schematic_coordinates(main.doc_type, rec.header["type"], rec.body)
             if "client" not in main.records[0].body:
                 for rec in main.records:
                     if rec.body is not None:
@@ -798,8 +833,19 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         for _, _, a in _parts(pcb.block)
         if a.get("Designator") and a.get("Device") in generated
     }
-    sch_refs = _update_components(sch, design, old, False)
-    refs = _update_components(pcb, design, old, True)
+    native = project.index.get("metadata", {}).get("nativeParts", {})
+    native_holes = {r for r, spec in native.items() if spec["role"] == "mounting_hole"}
+    offsets = project.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
+    sch_refs = _update_components(sch, design, old, False, native_holes=native_holes)
+    refs = _update_components(pcb, design, old, True, native_holes=native_holes, offsets=offsets)
+    for _, pad in pcb.block.active("PAD"):
+        ref = pad.get("num")
+        if ref in native_holes and (c := design.get_component(ref)):
+            _coordinates(pad, mm_to_pcb_mil, centerX=c.pcb_pos.x, centerY=c.pcb_pos.y)
+    if native:
+        project.index["metadata"]["nativeParts"] = {
+            c.designator: c.model_dump() for c in design.components if c.designator in native
+        }
     previous = {c.designator: c for c in old.components} if old else {}
     targets = refs.keys() - previous.keys()
     fields = {
@@ -945,6 +991,32 @@ def publish_files(root: Path, files: dict[Path, bytes]) -> None:
 
 
 class Eprj3IO:
+    @staticmethod
+    def create_empty(design: CircuitDesign, parent: Path) -> Path:
+        """Seed a linked folder project for CLI open (which requires an existing index)."""
+        root = parent / _name(design.project_name)
+        if root.exists():
+            raise ValueError(f"Expected a fresh native project directory: {root}")
+        blank = design.model_copy(
+            update={
+                "components": [],
+                "nets": [],
+                "wires": [],
+                "net_labels": [],
+                "metadata": {},
+                "power_rails": [],
+            }
+        )
+        project = _fresh(blank)
+        files = _encode(blank, project)
+        pcb = project.main("PCB")
+        _Editor(pcb).remove(lambda kind, uid, body: kind == "POLY" and body.get("layerId") == 11)
+        files[_paths(design.schematic_title, design.sheet_title, design.pcb_title)["PCB"]] = (
+            serialize_document_blocks(project.docs["PCB"]).encode("utf-8")
+        )
+        publish_files(root, files)
+        return root / f"{root.name}.eprj3"
+
     @staticmethod
     def write(design: CircuitDesign, output_parent_dir: Path) -> Path:
         root = Path(output_parent_dir) / _name(design.project_name)

@@ -69,7 +69,37 @@ _PCB = {
 }
 
 
+_SCH_COORDINATES = {
+    "ATTR",
+    "TEXT",
+    "PIN",
+    "COMPONENT",
+    "CANVAS",
+    "LINE",
+    "ARC",
+    "OBJ",
+    "TABLE",
+    "CIRCLE",
+    "ELLIPSE",
+    "RECT",
+    "MASK_REGION",
+    "POLY",
+    "BEZIER",
+    "BUSENTRY",
+    "BUS",
+}
+
+
+def mark_schematic_coordinates(doc_type: str, kind: str, body: dict[str, Any]) -> None:
+    if (
+        doc_type in {"SCH", "SCH_PAGE", "SIM_SCH", "SIMULATION", "SYMBOL"}
+        and kind in _SCH_COORDINATES
+    ):
+        body.setdefault("yAxisDirection", "up")
+
+
 def complete_record(doc_type: str, kind: str, body: dict[str, Any]) -> None:
+    mark_schematic_coordinates(doc_type, kind, body)
     if kind == "META":
         body.setdefault("source", "")
         body.setdefault("zIndex", 1)

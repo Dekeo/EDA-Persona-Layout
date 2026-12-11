@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,47 @@ class LcedaCliBridge:
         self.dry_run = dry_run
         self.session_id = session_id
         self.command_log: list[list[str]] = []
+
+    @staticmethod
+    def _value(result: CliExecResult):
+        envelope = getattr(result, "parsed_json", None)
+        if envelope is None:
+            raise ValueError(getattr(result, "stderr", "") or "CLI returned no JSON envelope")
+        if not result.ok or envelope.get("ok") is not True or "value" not in envelope:
+            reason = envelope.get("error") or result.stderr or "Invalid CLI response"
+            raise ValueError(f"{result.command[1]}: {reason}")
+        return envelope["value"]
+
+    @contextmanager
+    def headless(self, index: Path):
+        opened = self._value(self.run_command(self.build_open_project_cmd(index, headless=True)))
+        session = opened["sessionId"]
+        try:
+            yield LcedaCliBridge(self.executable, dry_run=False, session_id=session)
+        finally:
+            closed = self.run_command(
+                [self.executable, "session", "close", "--session", session, "--destroy", "true"]
+            )
+            if not closed.ok:
+                self._value(
+                    self.run_command([self.executable, "session", "abort", "--session", session])
+                )
+
+    def run_mode(self) -> str:
+        return self._value(self.run_command([self.executable, "mode", "query"]))["mode"]
+
+    def invoke(self, code: str, args: dict | None = None, timeout: int = 90):
+        # Put the payload in the source too, so large designs use the stdin transport.
+        if args is not None:
+            code = (
+                "const input = "
+                + json.dumps(args, ensure_ascii=True, allow_nan=False)
+                + ";\n"
+                + code
+            )
+        cmd = self.build_invoke_cmd(code)
+        cmd.extend(["--timeout", str(timeout * 1000)])
+        return self._value(self.run_command(cmd, timeout=timeout + 5))
 
     def build_doctor_cmd(self) -> list[str]:
         return [self.executable, "doctor"]
@@ -96,6 +138,8 @@ class LcedaCliBridge:
             raise ValueError("Cannot verify EDA sessions for the existing destination")
         root = project_dir.resolve()
         for session in sessions:
+            if session.get("status") == "closed":
+                continue
             path = session.get("path")
             if path and Path(path).resolve().is_relative_to(root):
                 raise ValueError(f"Destination project is open in the EDA client: {root}")
