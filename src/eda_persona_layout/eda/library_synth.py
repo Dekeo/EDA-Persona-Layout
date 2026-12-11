@@ -246,18 +246,18 @@ def global_port(net, docs):
 
 
 def _layers(pcb):
-    for number, kind in (
-        (1, "TOP"),
-        (2, "BOTTOM"),
-        (3, "TOP_SILK"),
-        (4, "BOT_SILK"),
-        (5, "TOP_SOLDER_MASK"),
-        (6, "BOT_SOLDER_MASK"),
-        (7, "TOP_PASTE_MASK"),
-        (8, "BOT_PASTE_MASK"),
-        (11, "OUTLINE"),
-        (12, "MULTI"),
-        (48, "COMPONENT_SHAPE"),
+    for number, kind, active_color, inactive_color in (
+        (1, "TOP", "#FF0000", "#990000"),
+        (2, "BOTTOM", "#0055FF", "#003399"),
+        (3, "TOP_SILK", "#FFFF00", "#999900"),
+        (4, "BOT_SILK", "#808000", "#4D4D00"),
+        (5, "TOP_SOLDER_MASK", "#800080", "#4D004D"),
+        (6, "BOT_SOLDER_MASK", "#A855F7", "#6B21A8"),
+        (7, "TOP_PASTE_MASK", "#94A3B8", "#64748B"),
+        (8, "BOT_PASTE_MASK", "#800000", "#4D0000"),
+        (11, "OUTLINE", "#FF00FF", "#990099"),
+        (12, "MULTI", "#C0C0C0", "#787878"),
+        (48, "COMPONENT_SHAPE", "#808080", "#4D4D4D"),
     ):
         pcb.add(
             "LAYER",
@@ -268,8 +268,8 @@ def _layers(pcb):
                 "use": True,
                 "show": True,
                 "locked": False,
-                "activeColor": "#808080",
-                "inactiveColor": "#404040",
+                "activeColor": active_color,
+                "inactiveColor": inactive_color,
                 "activateTransparency": 1,
                 "inactiveTransparency": 1,
             },

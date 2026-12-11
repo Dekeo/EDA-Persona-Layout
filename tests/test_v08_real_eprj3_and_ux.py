@@ -68,6 +68,9 @@ def test_libraries(tmp_path, case):
         fp = footprints[components[cid]["attrs"]["Footprint"]]
         assert dict(fp.active("PAD"))[pid]["num"] == num
         assert {p["layerId"] for _, p in fp.active("POLY")} >= {3, 48}
+    layers = {body["layerType"]: body["activeColor"] for _, body in pcb[-1].active("LAYER")}
+    assert layers["TOP"] == "#FF0000" and layers["BOTTOM"] == "#0055FF"
+    assert layers["TOP_SILK"] == "#FFFF00" and layers["OUTLINE"] == "#FF00FF"
 
 
 def test_rebind_generated_package(tmp_path):
