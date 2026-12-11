@@ -3,7 +3,11 @@
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Annotated
 from urllib.parse import quote
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ..agents.schemas import AgentStepTrace
 from ..critic.critic import CriticReport
@@ -56,12 +60,12 @@ def published_file(path):
         return False
 
 
-def preview_links(folder, filenames):
+def preview_links(folder, filenames, prefix=None):
     links, files = {}, {}
     for filename in filenames:
         file = folder / filename
         if filename in PREVIEW_NAMES and published_file(file):
-            key = f"{folder.name}/{filename}"
+            key = f"{prefix or folder.name}/{filename}"
             files[key] = file
             links[file.stem] = "/api/artifact?path=" + quote(key)
     return links, files
@@ -69,6 +73,186 @@ def preview_links(folder, filenames):
 
 def _read_json(file):
     return json.loads(file.read_bytes()) if published_file(file) else {}
+
+
+class SessionEdit(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+    title: str = Field(default="", min_length=1, max_length=120)
+    pinned: bool = False
+    tags: list[Annotated[str, StringConstraints(min_length=1, max_length=20)]] = Field(
+        default_factory=list, max_length=8
+    )
+    note: str = Field(default="", max_length=200)
+
+
+def write_json(path, data):
+    tmp = None
+    try:
+        with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as out:
+            tmp = Path(out.name)
+            json.dump(data, out, ensure_ascii=False, allow_nan=False)
+        tmp.replace(path)
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
+def sort_key(summary):
+    return summary["pinned"], summary["updated_at"], summary["created_at"]
+
+
+def revision_view(data, rev):
+    return {
+        "rev": rev,
+        **{
+            key: data.get(key)
+            for key in (
+                "ok",
+                "project_dir",
+                "previews",
+                "metrics",
+                "critic_report",
+                "artifacts",
+                "role_models",
+                "elapsed_ms",
+                "output_dir",
+            )
+        },
+    }
+
+
+def collaboration_summary(roles):
+    names = {
+        "style_profiler": "Style Profiler",
+        "architect": "Architect",
+        "schematic": "Schematic",
+        "placement": "Placement",
+        "critic": "Critic",
+    }
+    return " → ".join(f"{name}({roles[role]})" for role, name in names.items() if role in roles)
+
+
+def delivery_summary(data, title, count, revision):
+    if data["ok"]:
+        score = data["metrics"].get("overall_score")
+        findings = sum(
+            len(items) for items in data["critic_report"].get("findings_by_designator", {}).values()
+        )
+        content = f"已完成 {title}（v{revision}），共 {count} 个器件"
+        if score is not None:
+            content += f"，布局评分 {score:g}"
+        content += f"，Critic 审查发现 {findings} 项。"
+    else:
+        content = f"{title}（v{revision}）未完成，请查看审查报告。"
+    return content + collaboration_summary(data["role_models"])
+
+
+def turn_messages(mode, message, answer, rev, started, ended, data, offset):
+    return [
+        {
+            "id": f"msg-{offset + 1}",
+            "role": "user",
+            "mode": mode,
+            "content": message,
+            "created_at": started,
+            "revision": rev,
+        },
+        dict(
+            id=f"msg-{offset + 2}",
+            role="assistant",
+            mode=mode,
+            content=answer,
+            created_at=ended,
+            revision=rev,
+            **{
+                k: data.get(k)
+                for k in ("ok", "elapsed_ms", "role_models", "live_summary", "metrics")
+            },
+        ),
+    ]
+
+
+def project_index(folder):
+    return next(
+        (
+            p
+            for p in sorted(folder.glob("*/*.eprj3"))
+            if published_file(p) and p.stem == p.parent.name
+        ),
+        None,
+    )
+
+
+def project_download(project, folder, files=None):
+    contents = project.rglob("*") if files is None else files
+    entries = [(p, p.relative_to(project)) for p in contents if published_file(p)]
+    for name in ("enclosure_spec.json", "enclosure_shell.scad"):
+        if published_file(folder / name):
+            entries.append((folder / name, Path(name)))
+    return project, entries
+
+
+def _restore_revision(session, rev, assistant, meta):
+    folder = session if rev == 1 else session / f"rev_{rev}"
+    trace = _read_json(folder / "workflow_trace.json")
+    traces = [AgentStepTrace.model_validate(step).model_dump() for step in trace["traces"]]
+    report = _read_json(folder / "critic_report.json")
+    if report:
+        report = CriticReport.model_validate(report).model_dump()
+    info = trace.get("provider_info", {})
+    links, files = preview_links(
+        folder, PREVIEW_NAMES, folder.relative_to(session.parent).as_posix()
+    )
+    artifacts = {p.stem: str(p) for p in files.values()}
+    if published_file(folder / "design_snapshot.json"):
+        artifacts["design_snapshot"] = str(folder / "design_snapshot.json")
+    index = project_index(folder) if trace["ok"] else None
+    if index:
+        artifacts["eprj3"] = str(index)
+    data = {
+        "ok": trace["ok"],
+        "exit_code": trace.get("exit_code"),
+        "run_id": session.name,
+        "traces": traces,
+        "delivery": trace.get("delivery", {}),
+        "warnings": trace.get("warnings", []),
+        "critic_report": report,
+        "provider_info": info,
+        "role_models": info.get("role_models", {}),
+        "saved_root": str(session.parent),
+        "output_dir": str(folder),
+        "previews": links,
+        "artifacts": artifacts,
+        "wish_text": trace.get("wish_text", ""),
+        "metrics": assistant.get("metrics", meta.get("metrics", {})),
+        "elapsed_ms": assistant.get(
+            "elapsed_ms", meta.get("elapsed_ms", sum(t["duration_ms"] for t in traces))
+        ),
+        "live_summary": assistant.get("live_summary"),
+    }
+    if index:
+        data["project_dir"] = str(index.parent)
+    return data, files
+
+
+def _title(folder, data, wish):
+    if project := data.get("project_dir"):
+        return Path(project).name
+    project = next(
+        (p for p in sorted(folder.glob("*.eprj3")) if p.is_dir() and p.resolve() == p), None
+    )
+    if project:
+        return project.stem
+    return next(
+        (
+            s["summary"].strip()
+            for s in data["traces"]
+            if s["agent"].lower() == "architect"
+            and s["summary"].strip()
+            and s["summary"].strip().casefold() != "workflow stopped"
+        ),
+        wish[:28] or folder.name,
+    )
 
 
 def recent_runs(root):
@@ -80,54 +264,76 @@ def recent_runs(root):
     for folder in folders:
         trace = folder / "workflow_trace.json"
         try:
-            if published_file(trace):
-                candidates.append((trace.stat().st_mtime, folder))
-        except (OSError, RuntimeError):
+            if (folder / ".hidden").exists() or not published_file(trace):
+                continue
+            timestamp = trace.stat().st_mtime
+            meta = _read_json(folder / "ui_summary.json")
+            defaults = {"pinned": False, "updated_at": timestamp, "created_at": timestamp}
+            candidates.append((sort_key(defaults | meta), folder, meta, timestamp))
+        except (OSError, ValueError, TypeError, RuntimeError):
             continue
     count = 0
-    for timestamp, folder in sorted(candidates, reverse=True):
+    for _, folder, meta, timestamp in sorted(candidates, reverse=True):
         try:
-            trace = _read_json(folder / "workflow_trace.json")
-            traces = [AgentStepTrace.model_validate(step).model_dump() for step in trace["traces"]]
-            report = _read_json(folder / "critic_report.json")
-            if report:
-                report = CriticReport.model_validate(report).model_dump()
-            info = trace.get("provider_info", {})
+            latest = meta.get("latest_revision", 1)
+            turns = meta.get("turn_count", 1)
+            messages = _read_json(folder / "chat_history.json").get("messages", [])[: 2 * turns]
+            assistants = {
+                m["revision"]: m
+                for m in messages
+                if m["role"] == "assistant" and m["mode"] != "ask"
+            }
+            revisions, files = [], {}
+            for rev in sorted({1, latest, *assistants}):
+                data, version_files = _restore_revision(folder, rev, assistants.get(rev, {}), meta)
+                revisions.append(revision_view(data, rev))
+                files.update(version_files)
+            wish = meta.get(
+                "wish_text", data["wish_text"] or (messages[0]["content"] if messages else "")
+            )
+            title = (meta.get("title") or "").strip() or _title(folder, data, wish.strip())
             summary = {
-                "id": folder.name,
-                "title": folder.name,
-                "wish_text": "",
+                "title": title,
+                "wish_text": wish,
                 "style_preset": "",
-                "model": info.get("model"),
-                "vendor": info.get("vendor"),
-                "provider": info.get("vendor"),
-                "ok": trace["ok"],
+                "provider": data["provider_info"].get("vendor"),
+                "model": data["provider_info"].get("model"),
+                "vendor": data["provider_info"].get("vendor"),
                 "created_at": timestamp,
-                "elapsed_ms": sum(t["duration_ms"] for t in traces),
-                "score": None,
+                "updated_at": timestamp,
+                "elapsed_ms": data["elapsed_ms"],
                 "components": 0,
+                "score": None,
+                "pinned": False,
+                "tags": [],
+                "note": "",
+                "latest_revision": latest,
+                "turn_count": turns,
             }
-            meta = _read_json(folder / "ui_summary.json")
-            summary.update({k: meta[k] for k in summary if k in meta and k not in {"id", "ok"}})
-            links, files = preview_links(folder, PREVIEW_NAMES)
-            data = {
-                "ok": trace["ok"],
-                "exit_code": trace.get("exit_code"),
-                "run_id": folder.name,
-                "traces": traces,
-                "delivery": trace.get("delivery", {}),
-                "warnings": trace.get("warnings", []),
-                "critic_report": report,
-                "provider_info": info,
-                "metrics": meta.get("metrics", {}),
-                "role_models": info.get("role_models", {}),
-                "saved_root": str(root),
-                "output_dir": str(folder),
-                "previews": links,
-                "artifacts": {p.stem: str(p) for p in files.values()},
-                "wish_text": summary["wish_text"],
-                "style_preset": summary["style_preset"],
-            }
+            summary.update(
+                {k: meta[k] for k in summary if k in meta and k not in {"title", "wish_text"}}
+            )
+            summary.update(id=folder.name, ok=data["ok"])
+            if not messages:
+                answer = delivery_summary(data, title, summary["components"], 1)
+                messages = turn_messages(
+                    "wish", wish or title, answer, 1, summary["created_at"], timestamp, data, 0
+                )
+            # Upgrade older workspaces in place; read-only archives can still be listed.
+            try:
+                if not (folder / "chat_history.json").exists():
+                    write_json(folder / "chat_history.json", {"messages": messages})
+                if summary.keys() - meta.keys() or meta.get("title") != title:
+                    write_json(folder / "ui_summary.json", meta | summary)
+            except OSError:
+                pass
+            data.update(
+                summary,
+                revisions=revisions,
+                revision=latest,
+                messages=messages,
+                assistant_summary=messages[-1]["content"],
+            )
             yield summary, data, files
         except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
             continue

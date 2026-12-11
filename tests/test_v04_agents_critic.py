@@ -57,6 +57,7 @@ def test_case01_delivery(breathing):
     assert all(s.duration_ms >= 0 for s in r.traces)
     expected = {
         "eprj3",
+        "design_snapshot",
         "style_profile",
         "sch_preview",
         "pcb_preview",
@@ -67,6 +68,9 @@ def test_case01_delivery(breathing):
         "workflow_trace",
     }
     assert expected == r.artifacts.keys()
+    assert json.loads(Path(r.artifacts["design_snapshot"]).read_bytes()) == r.design.model_dump(
+        mode="json"
+    )
     assert all(Path(p).stat().st_size > 0 for p in r.artifacts.values())
     project = Eprj3IO.read(Path(r.artifacts["eprj3"]).parent)
     assert len(project.components) >= 14

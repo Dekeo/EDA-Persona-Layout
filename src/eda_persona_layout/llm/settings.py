@@ -43,7 +43,8 @@ def resolve_model_config(ref: ModelRef, provider_manager: ProviderStoreManager) 
     if cfg is None:
         raise ValueError("Unknown provider profile")
     return cfg.model_copy(
-        update={"model": ref.model, "vendor": infer_vendor_from_model(ref.model, cfg.vendor)}
+        deep=True,
+        update={"model": ref.model, "vendor": infer_vendor_from_model(ref.model, cfg.vendor)},
     )
 
 

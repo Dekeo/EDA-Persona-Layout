@@ -2,6 +2,7 @@
 
 import io
 import json
+import shutil
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,17 +14,33 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from .. import __version__
+from ..agents.architect import design_context
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
+from ..core.models import CircuitDesign
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
-from ..eda.eprj3 import publish_files
+from ..eda.eprj3 import Eprj3IO
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
-from ..llm.provider import BUILTIN_PROVIDERS, LLMError, ProviderConfig, UnifiedLLMClient
+from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
 from ..persona.profile import get_builtin_profile, list_builtin_profiles
-from .workspace import output_directory, preview_links, published_file, recent_runs
+from .progress import live_summary, track_progress
+from .workspace import (
+    SessionEdit,
+    collaboration_summary,
+    delivery_summary,
+    output_directory,
+    preview_links,
+    project_download,
+    published_file,
+    recent_runs,
+    revision_view,
+    sort_key,
+    turn_messages,
+    write_json,
+)
 
 STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
@@ -32,6 +49,87 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
 }
+
+
+def load_design(revision, *, preserve_source=False):
+    if not revision:
+        return None
+    folder = Path(revision["output_dir"])
+    snapshot = folder / "design_snapshot.json"
+    design = None
+    if published_file(snapshot):
+        try:
+            design = CircuitDesign.model_validate_json(snapshot.read_bytes())
+        except (OSError, ValueError):
+            pass
+    if design is not None and not preserve_source:
+        return design
+    if project_dir := revision.get("project_dir"):
+        project = Path(project_dir)
+        if (
+            project.parent == folder
+            and published_file(project / (project.name + ".eprj3"))
+            and all(p.resolve() == p for p in project.rglob("*"))
+        ):
+            try:
+                exported = Eprj3IO.read(project)
+                if design is None:
+                    return exported
+                design._eprj3_source = exported._eprj3_source
+            except (OSError, ValueError):
+                pass
+    return design
+
+
+def ask_design(client, design, revision, history, question, on_event):
+    cfg = client.config
+    label = HardwareWorkflowOrchestrator.model_label(client)
+    roles = {"architect": label}
+    context = {
+        "design": design_context(design) if design else None,
+        "metrics": revision.get("metrics", {}),
+        "critic_report": revision.get("critic_report", {}),
+    }
+    prompt = [
+        LLMMessage(
+            role="system",
+            content="根据当前工程数据和对话历史回答用户的问题。工程数据："
+            + json.dumps(context, ensure_ascii=False),
+        )
+    ]
+    prompt.extend(LLMMessage(role=m["role"], content=m["content"]) for m in history)
+    prompt.append(LLMMessage(role="user", content=question))
+    on_event(
+        {
+            "type": "llm_start",
+            "agent": "Architect",
+            "role_models": roles,
+            "message": "正在回答工程问题…",
+        }
+    )
+    try:
+        if cfg.api_style == "mock" and not client.handler:
+            answer = (
+                (
+                    f"{design.project_name} 的板框为 {design.board.width_mm:g} × {design.board.height_mm:g} mm，"
+                    f"含 {len(design.components)} 个器件，电源轨包括 "
+                    + "、".join(r.net_name for r in design.power_rails)
+                    + "。"
+                )
+                if design
+                else "当前会话没有可读取的设计快照。"
+            )
+        else:
+            answer = cfg.redact(client.chat(prompt, on_event=on_event).content)
+        ok = True
+    except LLMError as exc:
+        answer, ok = "模型问答失败：" + cfg.redact(str(exc)), False
+    on_event({"type": "llm_done", "message": "问答已完成" if ok else answer})
+    return answer + "\n" + collaboration_summary(roles), {
+        "ok": ok,
+        "role_models": roles,
+        "metrics": context["metrics"],
+    }
 
 
 def create_server(
@@ -56,37 +154,35 @@ def create_server(
     projects = {}
     progress = {}
     runs = {}
-    run_order = []
     lock = Lock()
     dialog_lock = Lock()
 
     def restore(folder):
-        for summary, payload, files in recent_runs(folder):
-            rid = summary["id"]
-            project = None
-            if payload.get("delivery", {}).get("mode") == "native":
-                indexes = [
-                    p
-                    for p in (folder / rid).glob("*/*.eprj3")
-                    if published_file(p) and p.stem == p.parent.name
-                ]
-                if len(indexes) == 1:
-                    project = indexes[0].parent
-                    payload["project_dir"] = str(project)
-            with lock:
+        with lock:
+            for summary, payload, files in recent_runs(folder):
+                rid = summary["id"]
                 if rid not in runs:
-                    if project:
-                        projects[rid] = (
-                            project,
-                            [
-                                (f, f.relative_to(project))
-                                for f in project.rglob("*")
-                                if published_file(f)
-                            ],
-                        )
-                    runs[rid] = {"summary": summary, "payload": payload}
+                    for revision in payload["revisions"]:
+                        if path := revision["project_dir"]:
+                            project = Path(path)
+                            projects[rid, revision["rev"]] = project_download(
+                                project, project.parent
+                            )
+                    runs[rid] = {
+                        "summary": summary,
+                        "payload": payload,
+                        "folder": folder / rid,
+                        "lock": Lock(),
+                    }
                     previews.update(files)
-                    run_order.append(rid)
+
+    def published_project(rid, revision=None):
+        if revision is None and rid in runs:
+            revision = next(
+                (r["rev"] for r in reversed(runs[rid]["payload"]["revisions"]) if r["project_dir"]),
+                None,
+            )
+        return projects.get((rid, int(revision))) if revision is not None else None
 
     restore(output_directory(settings_manager.load().output_root, root))
 
@@ -126,8 +222,10 @@ def create_server(
         if cfg is None:
             raise ValueError("No active model")
 
+        secrets = frozenset(s for p in manager.load().profiles.values() for s in p.secrets())
+
         def client(ref):
-            return client_factory(resolve_model_config(ref, manager))
+            return client_factory(resolve_model_config(ref, manager).with_redactions(secrets))
 
         advisors = {}
         if role_refs:
@@ -135,7 +233,7 @@ def create_server(
                 if advisor := getattr(role_refs, role):
                     advisors[role] = client(advisor)
         return HardwareWorkflowOrchestrator(
-            client_factory(cfg),
+            client_factory(cfg.with_redactions(secrets)),
             client(role_refs.critic) if role_refs and role_refs.critic else None,
             fallback_clients=[client(r) for r in settings.fallback_models]
             if mode != "mock"
@@ -163,6 +261,50 @@ def create_server(
             return False
         bridge = LcedaCliBridge(executable=settings.lceda_path, dry_run=False)
         return bridge.run_command(bridge.build_open_project_cmd(index)).ok
+
+    def collect_delivery(result, folder, settings):
+        run_dir = result.output_dir
+        data = result.model_dump(
+            mode="json",
+            include={
+                "ok",
+                "exit_code",
+                "traces",
+                "critic_report",
+                "artifacts",
+                "output_dir",
+                "delivery",
+                "warnings",
+                "provider_info",
+            },
+        )
+        data.update(
+            metrics=result.placement_result.metrics.model_dump() if result.placement_result else {},
+            role_models=result.provider_info["role_models"],
+            run_id=folder.name,
+            saved_root=str(folder.parent),
+        )
+        data["previews"], files = preview_links(
+            run_dir,
+            (Path(f).name for f in result.artifacts.values() if Path(f).parent == run_dir),
+            run_dir.relative_to(folder.parent).as_posix(),
+        )
+        download = None
+        if result.ok and (filename := result.artifacts.get("eprj3")):
+            index = Path(filename)
+            project = index.parent
+            if project.parent != run_dir or not published_file(index):
+                raise ValueError("Unexpected project location")
+            data["project_dir"] = str(project)
+            download = project_download(project, run_dir, result.project_files)
+            if settings.auto_open_in_eda:
+                try:
+                    opened = open_index(index, settings)
+                except (OSError, ValueError):
+                    opened = False
+                if not opened:
+                    data["open_warning"] = "工程已保存，嘉立创EDA未能自动打开。"
+        return data, files, download
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -205,7 +347,7 @@ def create_server(
                 if self.command == "GET":
                     return self.get(url.path, parse_qs(url.query))
                 body = {}
-                if self.command == "POST":
+                if self.command in {"POST", "PATCH"}:
                     size = int(self.headers.get("Content-Length", 0))
                     if not 0 <= size <= 256 * 1024:
                         return self.send_data({"error": "请求过大"}, status=413)
@@ -214,13 +356,13 @@ def create_server(
                     body = json.loads(self.rfile.read(size) or b"{}")
                     if not isinstance(body, dict):
                         raise ValueError
-                return self.mutate(url.path, body)
+                return self.mutate(url.path, body, parse_qs(url.query, keep_blank_values=True))
             except (ValidationError, ValueError, TypeError, KeyError):
                 return self.send_data({"error": "请求无效，请检查配置、风格或案例选择"}, status=400)
             except OSError:
                 return self.send_data({"error": "本机文件读写失败"}, status=500)
 
-        do_GET = do_POST = do_DELETE = dispatch
+        do_GET = do_POST = do_PATCH = do_DELETE = dispatch
 
         def get(self, path, query):
             if path == "/favicon.ico":
@@ -288,7 +430,9 @@ def create_server(
                 )
             if path == "/api/runs":
                 with lock:
-                    items = [runs[rid]["summary"] for rid in run_order if rid in runs]
+                    items = sorted(
+                        (e["summary"] for e in runs.values()), key=sort_key, reverse=True
+                    )
                 return self.send_data({"runs": items})
             if path.startswith("/api/runs/"):
                 run_id = unquote(path.removeprefix("/api/runs/"))
@@ -317,7 +461,7 @@ def create_server(
                 if Path(run_id).name != run_id or run_id in {".", ".."}:
                     return self.send_data({"error": "无权访问该工程"}, status=403)
                 with lock:
-                    published = projects.get(run_id)
+                    published = published_project(run_id, query.get("rev", [None])[0])
                 if not published:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
@@ -338,12 +482,14 @@ def create_server(
                 return self.send_data(candidate.read_bytes(), MEDIA[candidate.suffix])
             return self.send_data({"error": "未找到"}, status=404)
 
-        def mutate(self, path, body):
+        def mutate(self, path, body, query):
+            if path.startswith("/api/runs/"):
+                return self.session_action(path, body, query)
             if self.command == "POST" and path == "/api/export-mfg":
                 from ..eda.native_builder import export_mfg
 
                 with lock:
-                    published = projects.get(body.get("run_id"))
+                    published = published_project(body.get("run_id"), body.get("rev"))
                 if published is None:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
@@ -514,251 +660,213 @@ def create_server(
                 return self.send_data(report.model_dump(mode="json"))
             return self.send_data({"error": "未找到"}, status=404)
 
-        def wish(self, body):
+        def session_action(self, path, body, query):
+            parts = unquote(path).removeprefix("/api/runs/").split("/")
+            rid = parts[0]
+            with lock:
+                entry = runs.get(rid)
+            if entry is None:
+                return self.send_data({"error": "未找到该设计记录"}, status=404)
+            with entry["lock"]:
+                with lock:
+                    if runs.get(rid) is not entry:
+                        return self.send_data({"error": "未找到该设计记录"}, status=404)
+                folder = entry["folder"]
+                if (
+                    folder.name != rid
+                    or folder.parent == folder
+                    or folder.resolve() != folder
+                    or not published_file(folder / "workflow_trace.json")
+                ):
+                    return self.send_data({"error": "会话目录已变更"}, status=403)
+                if self.command == "POST" and parts[1:] == ["chat"]:
+                    return self.wish(body, entry)
+                if (self.command == "PATCH" and len(parts) == 1) or (
+                    self.command == "POST" and parts[1:] == ["meta"]
+                ):
+                    changes = SessionEdit.model_validate(body).model_dump(exclude_unset=True)
+                    summary = entry["summary"] | changes | {"updated_at": time.time()}
+                    write_json(
+                        folder / "ui_summary.json",
+                        {**summary, "metrics": entry["payload"]["metrics"]},
+                    )
+                    with lock:
+                        entry.update(summary=summary, payload=entry["payload"] | summary)
+                    return self.send_data({"ok": True, "run": summary})
+                if self.command == "DELETE" and len(parts) == 1:
+                    flag = query.get("delete_files", ["0"])
+                    if flag not in (["0"], ["1"]):
+                        raise ValueError("Invalid delete_files")
+                    with lock:
+                        if flag == ["1"]:
+                            shutil.rmtree(folder)
+                        else:
+                            write_json(folder / ".hidden", True)
+                        del runs[rid]
+                        for key in [k for k in projects if k[0] == rid]:
+                            del projects[key]
+                        for key in [k for k in previews if k.startswith(rid + "/")]:
+                            del previews[key]
+                    return self.send_data({"ok": True, "deleted_files": flag == ["1"]})
+            return self.send_data({"error": "未找到"}, status=404)
+
+        def wish(self, body, entry=None):
             settings = settings_manager.load()
-            source = body.get("model_mode", body.get("provider", "mock"))
+            prior = entry["payload"] if entry else {}
+            mode = body.get("chat_mode", "revise") if entry else "wish"
+            if entry and mode not in ("ask", "revise"):
+                raise ValueError("Unknown chat mode")
+            default_source = entry["summary"]["provider"] if entry else "mock"
+            if default_source not in ("mock", "active", "single", "role_routing"):
+                default_source = (
+                    settings.execution_mode
+                    if (
+                        settings.default_model
+                        or settings.role_models.architect
+                        or manager.get_active()
+                    )
+                    else "mock"
+                )
+            source = body.get("model_mode", body.get("provider", default_source))
+            previous_model = prior.get("provider_info", {})
+            if (
+                source == default_source == "single"
+                and not body.get("model_mode")
+                and not body.get("profile")
+                and not body.get("model")
+                and previous_model.get("profile")
+            ):
+                body = {
+                    **body,
+                    "profile": previous_model["profile"],
+                    "model": previous_model["model"],
+                }
             workflow = workflow_for(body, source, settings)
             cfg = workflow.primary_client.config
-            style = body.get("style_preset", "modular_netlabel")
+            style = body.get("style_preset", prior.get("style_preset") or "modular_netlabel")
             if style not in list_builtin_profiles():
-                raise ValueError
-            wish_text = body.get("wish_text")
-            if not isinstance(wish_text, str):
-                raise TypeError
-            brief = DesignBrief(
-                wish_text=wish_text.strip(),
-                style_preset=style,
-                max_repair_rounds=settings.max_repair_rounds,
+                raise ValueError("Unknown style")
+            message = body.get("message" if entry else "wish_text")
+            if not isinstance(message, str) or not message.strip():
+                raise ValueError("Empty message")
+            message = cfg.redact(message.strip())
+            folder = (
+                entry["folder"]
+                if entry
+                else output_directory(
+                    body.get("output_root") or settings.output_root, root, require_writable=True
+                )
+                / uuid4().hex
             )
-            effective_root = output_directory(
-                body.get("output_root") or settings.output_root, root, require_writable=True
-            )
-            run_dir = effective_root / uuid4().hex
-            job = body.get("progress_id", run_dir.name)
-            if not isinstance(job, str):
-                raise TypeError
-            started_perf = time.perf_counter()
-            created_at = time.time()
-            live_init = {
-                "status": "running",
-                "active_agent": "Style Profiler",
-                "stage_index": 1,
-                "total_stages": 5,
-                "elapsed_ms": 0.0,
-                "model": cfg.redact(cfg.model),
-                "role_models": workflow.role_models.copy(),
-                "vendor": cfg.redact(cfg.vendor),
-                "api_style": cfg.api_style,
-                "attempt": 1,
-                "max_attempts": 3 if cfg.api_style != "mock" else 1,
-                "max_tokens": max(cfg.max_tokens, 8192),
-                "channel": "idle",
-                "message": "正在启动五角色硬件协同工作流…",
-                "thinking_chars": 0,
-                "output_chars": 0,
-                "thinking_preview": "",
-                "output_preview": "",
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-            }
-            with lock:
-                if job in progress:
-                    raise ValueError
-                progress[job] = {
-                    "started_perf": started_perf,
-                    "traces": [],
-                    "live": live_init,
-                    "events": [],
-                }
-
-            def append_event(agent_name: str, kind: str, text: str, **fields):
-                entry = {
-                    "ts_ms": round((time.perf_counter() - started_perf) * 1000, 1),
-                    "agent": agent_name,
-                    "type": kind,
-                    "text": cfg.redact(text),
-                    **fields,
-                }
-                events = progress[job]["events"]
-                events.append(entry)
-                if len(events) > 40:
-                    del events[:-40]
-
-            def on_trace(step):
-                with lock:
-                    if job in progress:
-                        progress[job]["traces"].append(step.model_dump())
-
-            def on_event(event):
-                with lock:
-                    state = progress.get(job)
-                    if state is None:
-                        return
-                    live = state["live"]
-                    kind = event.get("type", "")
-                    agent_name = event.get("agent") or live["active_agent"]
-                    live["active_agent"] = agent_name
-                    if "role_models" in event:
-                        live["role_models"] = event["role_models"]
-                    if kind == "phase_start":
-                        live["stage_index"] = event.get("stage_index", live["stage_index"])
-                        live["total_stages"] = event.get("total_stages", 5)
-                        live["message"] = event.get("message") or live["message"]
-                        append_event(agent_name, kind, live["message"])
-                    elif kind == "delivery_progress":
-                        live["message"] = event["message"]
-                        append_event(agent_name, kind, live["message"])
-                    elif kind == "llm_fallback":
-                        live["message"] = event["message"]
-                        append_event(
-                            agent_name,
-                            kind,
-                            live["message"],
-                            from_model=event["from_model"],
-                            to_model=event["to_model"],
+            job = body.get("progress_id", uuid4().hex if entry else folder.name)
+            if not isinstance(job, str) or not job:
+                raise ValueError("Invalid progress_id")
+            messages = prior.get("messages", [])
+            revisions = prior.get("revisions", [])
+            rev = prior.get("revision", 1)
+            base = next((r for r in reversed(revisions) if r["ok"]), {})
+            current = load_design(base, preserve_source=mode == "revise")
+            started = time.time()
+            files, download = {}, None
+            with track_progress(progress, lock, job, workflow, ask=mode == "ask") as (
+                on_trace,
+                on_event,
+                state,
+            ):
+                if mode == "ask":
+                    answer, turn = ask_design(
+                        workflow.primary_client, current, base, messages, message, on_event
+                    )
+                    rev = base.get("rev", rev)
+                    data = prior.copy()
+                    details = entry["summary"].copy()
+                else:
+                    run_dir = folder
+                    if entry:
+                        rev += 1
+                        run_dir = folder / f"rev_{rev}"
+                        # Never reuse a directory left behind by an interrupted publication.
+                        while run_dir.exists():
+                            rev += 1
+                            run_dir = folder / f"rev_{rev}"
+                        run_dir.mkdir()
+                    brief = DesignBrief(
+                        wish_text=message,
+                        style_preset=style,
+                        max_repair_rounds=settings.max_repair_rounds,
+                    )
+                    if current is not None:
+                        result = workflow.run_revision(
+                            current,
+                            message,
+                            brief,
+                            run_dir,
+                            history=messages,
+                            on_trace=on_trace,
+                            on_event=on_event,
                         )
-                    elif kind == "llm_start":
-                        live["attempt"] = event.get("attempt", live["attempt"])
-                        live["max_attempts"] = event.get("max_attempts", live["max_attempts"])
-                        live["max_tokens"] = event.get("max_tokens", live["max_tokens"])
-                        live["model"] = event.get("model", live["model"])
-                        live["vendor"] = event.get("vendor", live["vendor"])
-                        live["channel"] = "thinking"
-                        live["thinking_chars"] = 0
-                        live["output_chars"] = 0
-                        live["thinking_preview"] = ""
-                        live["output_preview"] = ""
-                        live["message"] = event.get("message") or live["message"]
-                        append_event(agent_name, kind, live["message"])
-                    elif kind == "llm_delta":
-                        channel = event.get("channel", "thinking")
-                        live["channel"] = channel
-                        live["thinking_chars"] = event.get("thinking_chars", live["thinking_chars"])
-                        live["output_chars"] = event.get("output_chars", live["output_chars"])
-                        if "thinking_preview" in event:
-                            live["thinking_preview"] = event["thinking_preview"]
-                        if "output_preview" in event:
-                            live["output_preview"] = event["output_preview"]
-                        if channel == "content":
-                            live["message"] = (
-                                f"{live['model']} 正在输出电路拓扑 JSON（已生成 {live['output_chars']} 字）…"
+                    else:
+                        if entry:
+                            brief.wish_text = "\n".join(
+                                [f"{m['role']}: {m['content']}" for m in messages] + [message]
                             )
-                        else:
-                            live["message"] = (
-                                f"{live['model']} 正在思考电路方案（已思考 {live['thinking_chars']} 字）…"
-                            )
-                    elif kind == "llm_retry":
-                        live["attempt"] = event.get("next_attempt", live["attempt"])
-                        live["max_tokens"] = event.get("next_max_tokens", live["max_tokens"])
-                        live["message"] = event.get("message") or live["message"]
-                        append_event(agent_name, kind, live["message"])
-                    elif kind == "llm_done":
-                        live["channel"] = "idle"
-                        live["prompt_tokens"] = event.get("prompt_tokens", live["prompt_tokens"])
-                        live["completion_tokens"] = event.get(
-                            "completion_tokens", live["completion_tokens"]
+                        result = workflow.run_wish(
+                            brief, run_dir, on_trace=on_trace, on_event=on_event
                         )
-                        live["message"] = event.get("message") or live["message"]
-                        append_event(agent_name, kind, live["message"])
-                    elif kind == "phase_done":
-                        summary = event.get("summary", "")
-                        status_label = event.get("status", "ok")
-                        append_event(agent_name, kind, f"{status_label} · {summary}")
-
-            try:
-                result = workflow.run_wish(brief, run_dir, on_trace=on_trace, on_event=on_event)
-            finally:
-                with lock:
-                    finished_state = progress.pop(job, None)
-            total_elapsed_ms = round((time.perf_counter() - started_perf) * 1000, 1)
-            live_snapshot = None
-            if finished_state is not None:
-                live_snapshot = dict(finished_state["live"])
-                live_snapshot["status"] = "done" if result.ok else "failed"
-                live_snapshot["elapsed_ms"] = total_elapsed_ms
-                live_snapshot["events"] = list(finished_state["events"])
-            data = result.model_dump(
-                mode="json",
-                include={
-                    "ok",
-                    "exit_code",
-                    "traces",
-                    "critic_report",
-                    "artifacts",
-                    "output_dir",
-                    "delivery",
-                    "warnings",
-                },
+                    data, files, download = collect_delivery(result, folder, settings)
+                    title = result.design.project_name if result.design else message[:28]
+                    count = len(result.design.components) if result.design else 0
+                    details = (
+                        entry["summary"].copy()
+                        if entry
+                        else {
+                            "id": folder.name,
+                            "title": title,
+                            "wish_text": message,
+                            "created_at": started,
+                            "pinned": False,
+                            "note": "",
+                            "tags": [],
+                        }
+                    )
+                    details.update(
+                        style_preset=style,
+                        model=result.provider_info["model"],
+                        vendor=result.provider_info["vendor"],
+                        provider=source,
+                        ok=result.ok,
+                        score=data["metrics"].get("overall_score"),
+                        components=count,
+                    )
+                    answer = delivery_summary(data, title, count, rev)
+                    turn = data
+                turn["live_summary"] = live_summary(state, turn["ok"])
+                turn["elapsed_ms"] = turn["live_summary"]["elapsed_ms"]
+            if mode != "ask":
+                revisions = [*revisions, revision_view(data, rev)]
+                details.update(latest_revision=rev, elapsed_ms=data["elapsed_ms"])
+            ended = time.time()
+            messages = [
+                *messages,
+                *turn_messages(mode, message, answer, rev, started, ended, turn, len(messages)),
+            ]
+            details.update(updated_at=ended, turn_count=len(messages) // 2)
+            data.update(
+                details,
+                revision=details["latest_revision"],
+                revisions=revisions,
+                messages=messages,
+                assistant_summary=answer,
             )
-            data["metrics"] = (
-                result.placement_result.metrics.model_dump() if result.placement_result else {}
-            )
-            data["run_id"] = run_dir.name
-            data["wish_text"] = wish_text.strip()
-            data["style_preset"] = style
-            data["provider_info"] = result.provider_info
-            data["role_models"] = result.provider_info["role_models"]
-            data["saved_root"] = str(effective_root)
-            data["live_summary"] = live_snapshot
-            links, preview_files = preview_links(
-                run_dir,
-                (Path(f).name for f in result.artifacts.values() if Path(f).parent == run_dir),
-            )
-            if result.ok and (filename := result.artifacts.get("eprj3")):
-                index = Path(filename)
-                project = index.parent
-                if project.parent != run_dir or index.resolve() != index:
-                    raise ValueError("Unexpected project location")
-                files = [(f, f.relative_to(project)) for f in result.project_files]
-                for name in ("enclosure_spec", "enclosure_shell"):
-                    file = Path(result.artifacts[name])
-                    if file.parent != run_dir:
-                        raise ValueError("Unexpected enclosure location")
-                    files.append((file, Path(file.name)))
-                with lock:
-                    projects[run_dir.name] = project, files
-                data.update(project_dir=str(project))
-                if settings.auto_open_in_eda:
-                    try:
-                        opened = open_index(index, settings)
-                    except (OSError, ValueError):
-                        opened = False
-                    if not opened:
-                        data["open_warning"] = "工程已保存，嘉立创EDA未能自动打开。"
-            data["previews"] = links
-            project_title = (
-                result.design.project_name
-                if result.design
-                else (wish_text.strip()[:22] or "硬件设计")
-            )
-            summary = {
-                "id": run_dir.name,
-                "title": project_title,
-                "wish_text": wish_text.strip(),
-                "style_preset": style,
-                "provider": source,
-                "model": result.provider_info["model"],
-                "vendor": result.provider_info["vendor"],
-                "ok": result.ok,
-                "created_at": created_at,
-                "elapsed_ms": total_elapsed_ms,
-                "components": len(result.design.components) if result.design else 0,
-                "score": data["metrics"].get("overall_score"),
-            }
-            if run_dir.is_dir():
-                meta = json.dumps(
-                    {**summary, "metrics": data["metrics"]}, ensure_ascii=False
-                ).encode()
-                publish_files(run_dir, {Path("ui_summary.json"): meta})
+            write_json(folder / "chat_history.json", {"messages": messages})
+            write_json(folder / "ui_summary.json", {**details, "metrics": data["metrics"]})
             with lock:
-                previews.update(preview_files)
-                runs[run_dir.name] = {"summary": summary, "payload": data}
-                if run_dir.name in run_order:
-                    run_order.remove(run_dir.name)
-                run_order.insert(0, run_dir.name)
-                for stale_id in run_order[50:]:
-                    runs.pop(stale_id, None)
-                del run_order[50:]
+                if entry is None:
+                    entry = runs[folder.name] = {"folder": folder, "lock": Lock()}
+                entry.update(summary=details, payload=data)
+                previews.update(files)
+                if download:
+                    projects[folder.name, rev] = download
             return self.send_data(data)
 
     return ThreadingHTTPServer((host, port), Handler)

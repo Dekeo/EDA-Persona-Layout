@@ -1,11 +1,11 @@
 <h1 align="center">EDA-Persona & Layout</h1>
 
-<p align="center"><strong>懂画图习惯、守物理规则、顺带把外壳也一起想明白的嘉立创EDA 多智能体硬件助手</strong></p>
+<p align="center"><strong>懂画图习惯、守物理规则、提前为外壳装配留好边界的嘉立创EDA 多智能体硬件助手</strong></p>
 
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.11.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.12.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -21,7 +21,7 @@
 2. **PCB 布局只看网表，不讲物理也不管外壳**：大模型直接猜 `(x, y)` 坐标很容易器件重叠、去耦电容离电源脚老远、晶振和 DC-DC 回路拉得很长；更头疼的是对外接口散落在四条边、安装孔边上塞满贴片阻容，板子焊好了外壳却根本没法开孔装配。
 3. **接不同模型太折腾**：官方 API、各种中转站、本地 Ollama 接口和路径五花八门，换个模型光改环境变量和 URL 就能折腾半天。
 
-所以 **EDA-Persona & Layout** 换了一个思路：**把大模型擅长的语义规划、习惯抽象与审查，和确定性 Python 几何/物理求解器拆开**。你既可以从一句话“许愿”生成整套原理图、PCB 布局和外壳草图，也可以把已有的 `.eprj3` 工程丢进来按自己的习惯重构原理图、优化 PCB 布局、或者做一次彻底的电气与结构排查。
+所以 **EDA-Persona & Layout** 换了一个思路：**把大模型擅长的语义规划、习惯抽象与交叉审查，和立创真实器件库 + 确定性 Python 几何/物理求解器拆开**。你既可以从一句话“许愿”并在多轮对话里持续改板，生成带真实 LCSC 料号的原理图、物理与结构友好 PCB 布局及结构接口清单，也可以把已有的 `.eprj3` 工程丢进来按自己的习惯重构原理图、优化 PCB 布局或做电气与结构排查。
 
 ---
 
@@ -37,41 +37,45 @@ flowchart LR
     PL -->|.epcb2 / CLI| CR["Critic Agent<br/>E0-E6电气算术 + 布局自愈"]
     CR -->|发现违例自动修复| SC
     CR -->|发现违例自动修复| PL
-    CR -->|通过| OUT[".eprj3 工程 + 三张SVG + 外壳JSON/SCAD"]
+    CR -->|通过| OUT[".eprj3 工程 + 原理图/PCB/结构约束预览 + 结构接口清单"]
 ```
 
 | 模块 | 解决什么问题 | 关键实现 |
 | :--- | :--- | :--- |
 | **个人习惯 DNA (`persona`)** | 原理图不顺手、不合团队规范 | 扫描历史 `.eprj3` 自动提取连线流派、信号流向、电源命名、常用封装与立创料号；支持一键双风格重构并强制校验**网表 100% 电气等价**、**A4 右下角标题栏 0 侵入**。 |
-| **物理 + 板壳协同布局 (`placement`)** | AI 猜坐标乱摆、板子做好做不了外壳 | 自动识别板边接口、去耦/晶振/DC-DC 微集群、模数隔离、M3 螺丝柱圆形禁布区与顶盖按键/LED 对齐，由确定性求解器算出无重叠低飞线布局，并同步导出 **`enclosure_spec.json`、`enclosure_preview.svg` 和可直接编译的 OpenSCAD 3D 外壳 `enclosure_shell.scad`**。 |
-| **E0–E6 电气算术 Critic (`critic`)** | 只看 DRC 容易“假绿灯”，上电才烧板 | 覆盖无源电源轨（E0）、跨轨耐压（E1）、串联件自短路（E2）、I²C 缺上拉（E3）、跨压域逻辑电平（E4）、TVS 未接地（E5）、极性反接与反相负压白名单（E6）；按位号聚合输出 P0–P3 分级与四态退出码（`0/1/2/3`），支持限轮自动修复。 |
-| **双通道 EDA 接入 (`eda`)** | 没装客户端也能测、装了客户端能真机联动 | 离线完整读写嘉立创EDA专业版 `.eprj3` 双竖线流（原理图 `10 mil` / PCB `1 mil`，兼容 `\|\|\|` 墓碑空壳与前置库区块保留）；在线通过 `lceda-pro` CLI 执行 `format validate`、`open`、事务化 `live-apply` 与实时健康探测。 |
-| **极简本地控制台 & 多模型 (`web` / `llm`)** | 配 API 和测多家模型太麻烦 | 零前端构建依赖的 `eda-persona ui` 本地控制台（参考 CC Switch 极简体验）：支持 OpenAI Chat / **Responses (原生)** / Anthropic / Google Gemini / Ollama，支持**完整 URL 开关、保存前拉取模型列表、一键测速**，以及同一中转站多模型自动推断厂商去重评测。 |
+| **物理 + 外壳装配友好布局 (`placement`)** | AI 猜坐标乱摆、板子焊好不好做外壳 | 不替你画 3D 外壳，而是在 PCB 阶段就把结构边界规划好：自动识别板边接口（聚合 ≤2 条边）、去耦/晶振/DC-DC 微集群、模数隔离、M3 安装孔圆形禁布区、顶面按键/LED 窗口与限高分区，由确定性求解器算出无重叠低飞线布局，并输出结构约束预览与 `enclosure_spec.json` 坐标清单供结构软件对接。 |
+| **E0–E6 电气算术 Critic (`critic`)** | 只看 DRC 容易“假绿灯”，上电才烧板 | 覆盖无源电源轨（E0）、跨轨耐压（E1）、串联件自短路（E2）、I²C 缺上拉（E3）、跨压域逻辑电平（E4）、并联 TVS 未接地且不误杀串联保险丝（E5）、极性反接与反相负压白名单（E6）；按位号聚合输出 P0–P3 分级与四态退出码（`0/1/2/3`），支持限轮自动修复。 |
+| **立创真料库 & 双通道 EDA (`eda`)** | 占位方块没法投板、离线环境又要可测 | 检测到本机嘉立创EDA专业版时，通过 `lceda-pro` CLI 调用 **`batchSearchDevices` / `getByLcscIds`** 检索立创商城真实器件（优先基础库）、原生绘制原理图并跑 ERC、`importChanges` 同步真实封装与 3D 模型、按真实封装尺寸重算摆件，支持一键导出生产制造文件；无客户端时平滑降级为 0-Error 离线 `.eprj3` 双竖线流。 |
+| **原生桌面端 & 跨供应商多角色编排 (`desktop` / `web` / `llm`)** | 配多家模型太折腾、只能单轮出图 | 提供 **`eda-persona desktop` 独立原生桌面窗口**（也可 `eda-persona ui` 浏览器运行）：支持 OpenAI Chat / **Responses (原生)** / Anthropic / Google Gemini / Ollama，支持**跨不同供应商/中转站给五角色分别指定模型 + 自动回退链**、实时思考流计时、**多轮对话改板（v1→v2→v3）**、工作区置顶/重命名/标注/删除、自定义本地工程保存目录与可自由隐藏的右侧预览面板。 |
 
 ---
 
 ## 快速上手（Windows PowerShell）
 
-环境要求：**Python 3.11+**；如需运行嘉立创官方格式校验或真机打开，建议安装 **嘉立创EDA专业版 4.1.70+**（本机已自动探测常见路径，也可用环境变量 `LCEDA_PRO_PATH` 指定）。
+环境要求：**Python 3.11+**；如需启用立创商城真料检索、官方格式校验或真机打开，建议安装 **嘉立创EDA专业版 4.1.70+**（本机自动探测，也可用环境变量 `LCEDA_PRO_PATH` 指定）。
 
 ```powershell
 git clone https://github.com/Dekeo/EDA-Persona-Layout.git
 cd EDA-Persona-Layout
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop]"
 .\.venv\Scripts\Activate.ps1
 ```
 
-### 方式一：打开本地 Web 控制台（最推荐）
+### 方式一：打开独立桌面应用或本地控制台（最推荐）
 
 ```powershell
+# 独立原生桌面窗口（无需浏览器）
+eda-persona desktop
+
+# 或在浏览器中打开 http://127.0.0.1:8765/
 eda-persona ui
 ```
 
-浏览器会自动打开 `http://127.0.0.1:8765/`（仅监听本机，密钥只存在用户目录 `~/.eda-persona/providers.json`，不进入 Git 仓库）：
-- **供应商管理**：填名称、Key、请求地址就能直接测速；展开「高级选项」可切换上游格式（含 `Responses (原生)`）、一键**获取模型列表**并搜索勾选多个模型；
-- **硬件工作台**：输入自然语言需求、选画图风格（支持离线 Mock 或已激活真实模型），页面直接展示五角色过程、Critic 分级结果和原理图 / PCB / 板壳叠加三张 SVG。点击预览图可在页内缩放，按 Esc 关闭灯箱。「关闭预览」返回表单。交付栏支持打开本机工程、复制路径和下载含板壳文件的完整工程 ZIP。
-- **多厂商评测**：展开中转站勾选不同厂商模型，一键跑同版本对比并按真实归属厂商自动去重计分。
+所有配置与密钥仅保存在用户本机 `~/.eda-persona/`，不进入 Git 仓库：
+- **供应商管理 & 跨家设置**：支持接入多家不同官方 API、中转站和本地 Ollama，支持完整 URL 开关、保存前拉取模型列表与一键测速；在「设置」里可把五个角色分别分配给不同供应商的模型、配置失败自动回退链，并选择默认本地工程保存文件夹；
+- **三栏硬件对话工作台**：左侧工作区支持置顶、重命名、标注标签与删除会话；中间聊天区实时展示模型思考与计时，生成后可直接继续对话迭代改板（`v1 → v2 → v3`）或纯问答咨询；右侧可自由展开/隐藏的预览面板支持原理图 / PCB / 结构约束分页缩放、版本切换、一键在嘉立创EDA中打开和下载 `.eprj3` 工程包；
+- **多厂商兼容性评测**：自由勾选不同供应商及旗下模型，一键跑同版本六案对比并按真实厂商自动去重计分。
 
 ### 方式二：一键跑通 6 个标准测试案例（3 正常 + 3 异常）
 
@@ -83,9 +87,9 @@ eda-persona run-cases --out outputs/v08_cases
 
 | 单案命令 | 预期结果 |
 | :--- | :--- |
-| `eda-persona run-cases --case case01_555_breathing_led` | 555 锂电充电板端到端闭环通过，Type-C 侧壁开孔与 LED 顶盖窗口合规，0 重叠、0 标题栏侵入，输出 `.eprj3`、三张 SVG 和外壳 JSON/SCAD。 |
+| `eda-persona run-cases --case case01_555_breathing_led` | 555 锂电充电板端到端闭环通过，Type-C 侧壁开孔与 LED 顶面窗口合规，0 重叠、0 标题栏侵入，输出 `.eprj3`、三张 SVG 预览与结构接口清单。 |
 | `eda-persona run-cases --case case02_stm32_style_transfer` | STM32 最小系统分别重构为 `modular_netlabel` 与 `compact_signal_flow` 并可逆回抽风格，前后网表 100% 等价、0 标题栏侵入。 |
-| `eda-persona run-cases --case case03_buck_control_placement` | 26 器件 `65 × 42 mm` 控制板优化布局，飞线降幅 ≥25%（当前实测 51.1%），接口/去耦/微集群 100% 达标，接口聚合在 ≤2 条边，输出外壳 JSON 与 SCAD。 |
+| `eda-persona run-cases --case case03_buck_control_placement` | 26 器件 `65 × 42 mm` 控制板优化布局，飞线降幅 ≥25%（当前实测 51.1%），接口/去耦/微集群 100% 达标，接口聚合在 ≤2 条边，输出结构约束预览与接口坐标清单。 |
 | `eda-persona run-cases --case edge01_small_enclosure_conflict` | `7 × 5 mm` 固定板框触发契约冲突（退出码 `2`）并给扩容建议；`12 × 12 mm` 紧凑板开启双面回退后低矮被动件翻面且双层 0 重叠。 |
 | `eda-persona run-cases --case edge02_sparse_profile_fallback` | 残缺风格 JSON 保留有效字段并回退默认栅格 `2.54 mm`；缺失封装和网标的参考工程不崩溃并输出非空 `warnings` 与 `fallback_fields`。 |
 | `eda-persona run-cases --case edge03_critic_self_heal` | 注入 E6 极性反接、E3 I²C 缺上拉、去耦超距和 USB 错边错向后，初审全部检出，经 Critic 一轮闭环自动修复后回读复检为 0 违例。 |

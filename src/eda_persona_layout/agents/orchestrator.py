@@ -158,12 +158,25 @@ class HardwareWorkflowOrchestrator:
         return self._run(brief, Path(output_dir), None, on_trace, on_event)
 
     def run_revision(
-        self, current_design: CircuitDesign, instruction: str, brief: DesignBrief,
-        output_dir: Path, *, history=None, on_trace=None, on_event=None,
+        self,
+        current_design: CircuitDesign,
+        instruction: str,
+        brief: DesignBrief,
+        output_dir: Path,
+        *,
+        history=None,
+        on_trace=None,
+        on_event=None,
     ) -> WorkflowResult:
         return self._run(
-            brief, Path(output_dir), None, on_trace, on_event,
-            current_design=current_design, instruction=instruction, history=history,
+            brief,
+            Path(output_dir),
+            None,
+            on_trace,
+            on_event,
+            current_design=current_design,
+            instruction=instruction,
+            history=history,
         )
 
     def run_upgrade(
@@ -191,8 +204,18 @@ class HardwareWorkflowOrchestrator:
             brief, Path(output_dir), _directory(Path(project_dir)).resolve(), on_trace, on_event
         )
 
-    def _run(self, brief, output_dir, source, on_trace=None, on_event=None, *,
-             current_design=None, instruction=None, history=None):
+    def _run(
+        self,
+        brief,
+        output_dir,
+        source,
+        on_trace=None,
+        on_event=None,
+        *,
+        current_design=None,
+        instruction=None,
+        history=None,
+    ):
         out = output_dir.resolve()
         cfg = self.primary_client.config
         labels = dict(self.role_models)
@@ -204,6 +227,7 @@ class HardwareWorkflowOrchestrator:
             style_profile=get_builtin_profile("modular_netlabel"),
             critic_report=CriticReport(exit_code=3, passed=False),
             provider_info={
+                "profile": cfg.redact(cfg.name or cfg.vendor),
                 "vendor": cfg.redact(cfg.vendor),
                 "model": cfg.redact(cfg.model),
                 "api_style": cfg.api_style,
@@ -318,7 +342,8 @@ class HardwareWorkflowOrchestrator:
                 stage_index=2,
                 total_stages=5,
                 message="架构师正在基于当前设计执行增量修改…"
-                if current_design is not None else "架构师正在规划电路拓扑与选型…",
+                if current_design is not None
+                else "架构师正在规划电路拓扑与选型…",
             )
             if source:
                 design = Eprj3IO.read(source)
@@ -334,6 +359,7 @@ class HardwareWorkflowOrchestrator:
                         active = architect.active_client.config
                         labels["architect"] = self.model_label(architect.active_client)
                         result.provider_info.update(
+                            profile=active.redact(active.name or active.vendor),
                             vendor=active.redact(active.vendor),
                             model=active.redact(active.model),
                             api_style=active.api_style,
@@ -345,10 +371,16 @@ class HardwareWorkflowOrchestrator:
 
                 callback = architect_event if self.fallback_clients or on_event else None
                 if current_design is None:
-                    _, design = architect.plan_from_wish(brief, result.style_profile, on_event=callback)
+                    _, design = architect.plan_from_wish(
+                        brief, result.style_profile, on_event=callback
+                    )
                 else:
                     _, design = architect.revise_design(
-                        current_design, instruction, brief, result.style_profile, history,
+                        current_design,
+                        instruction,
+                        brief,
+                        result.style_profile,
+                        history,
                         on_event=callback,
                     )
                 warnings = []
@@ -565,7 +597,9 @@ class HardwareWorkflowOrchestrator:
                     if errors:
                         raise ValueError("Export verification: " + "; ".join(errors))
                 result.enclosure_spec = spec
-                (stage / "design_snapshot.json").write_text(design.model_dump_json(), encoding="utf-8")
+                (stage / "design_snapshot.json").write_text(
+                    design.model_dump_json(), encoding="utf-8"
+                )
                 save_profile(result.style_profile, stage / "style_profile.json")
                 if result.delivery["mode"] != "native" or not (stage / "sch_preview.svg").exists():
                     render_schematic_svg(design, stage / "sch_preview.svg")

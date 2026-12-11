@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from ..core.models import Model
 
@@ -49,6 +49,13 @@ class ProviderPingResult(Model):
 
 
 class ProviderConfig(Model):
+    _redaction_secrets: frozenset[str] = PrivateAttr(default_factory=frozenset)
+
+    def with_redactions(self, secrets: frozenset[str]):
+        config = self.model_copy(deep=True)
+        config._redaction_secrets = secrets
+        return config
+
     model_config = ConfigDict(hide_input_in_errors=True)
     name: str | None = None
     note: str = ""
@@ -109,7 +116,7 @@ class ProviderConfig(Model):
             yield name, self.redact(value) if isinstance(value, str) else value
 
     def redact(self, value: str) -> str:
-        for secret in sorted(self.secrets(), key=len, reverse=True):
+        for secret in sorted(self.secrets() | self._redaction_secrets, key=len, reverse=True):
             # Providers can echo an escaped credential inside a JSON-valued response.
             escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
             value = value.replace(escaped, "[REDACTED]").replace(secret, "[REDACTED]")
@@ -449,7 +456,9 @@ class UnifiedLLMClient:
         path, payload = self._request(messages, max_tokens)
         return self._http(path, payload, attempts, timeout_sec=timeout_sec)
 
-    def _send_stream(self, messages, max_tokens, attempts, on_event, *, timeout_sec=None):
+    def _send_stream(
+        self, messages, max_tokens, attempts, on_event, *, expect_json, timeout_sec=None
+    ):
         path, payload = self._request(messages, max_tokens)
         payload = {**payload, "stream": True}
         url, headers, timeout = self._prepare_http(path, listing=False, timeout_sec=timeout_sec)
@@ -469,8 +478,8 @@ class UnifiedLLMClient:
                             ctype = response.headers.get("content-type", "").lower()
                             if "text/event-stream" not in ctype:
                                 response.read()
-                                return self._content(response, expect_json=True)
-                            return self._consume_openai_stream(response, on_event)
+                                return self._content(response, expect_json)
+                            return self._consume_openai_stream(response, on_event, expect_json)
                     except httpx.DecodingError:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:
@@ -480,7 +489,7 @@ class UnifiedLLMClient:
         except (httpx.InvalidURL, UnicodeError):
             raise LLMError("Invalid provider URL or HTTP header") from None
 
-    def _consume_openai_stream(self, response, on_event):
+    def _consume_openai_stream(self, response, on_event, expect_json):
         cfg = self.config
         thinking_parts: list[str] = []
         content_parts: list[str] = []
@@ -506,8 +515,8 @@ class UnifiedLLMClient:
                     "channel": channel,
                     "thinking_chars": thinking_chars,
                     "output_chars": output_chars,
-                    "thinking_preview": cfg.redact(thinking_text[-1200:]),
-                    "output_preview": cfg.redact(content_text[-800:]),
+                    "thinking_preview": cfg.redact(thinking_text)[-1200:],
+                    "output_preview": cfg.redact(content_text)[-800:],
                 }
             )
 
@@ -564,7 +573,7 @@ class UnifiedLLMClient:
             "usage": usage,
             "model": reported,
         }
-        content, prompt, completion = self._parse(synthetic, expect_json=True)
+        content, prompt, completion = self._parse(synthetic, expect_json)
         if not isinstance(content, str) or not content.strip():
             raise LLMResponseFormatError("Invalid provider response envelope")
         return (
@@ -761,6 +770,7 @@ class UnifiedLLMClient:
                     effective_max_tokens,
                     3,
                     on_event,
+                    expect_json=expect_json,
                     timeout_sec=effective_timeout,
                 )
             else:

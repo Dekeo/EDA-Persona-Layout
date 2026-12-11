@@ -24,20 +24,68 @@ class ArchitectureContractError(LLMResponseFormatError):
 
 
 def design_context(design: CircuitDesign) -> dict:
-    return design.model_dump(
-        include={"project_name": True, "board": True, "power_rails": True, "components": True},
-        exclude={"components": {"__all__": {"pcb_pos": True, "sch_pos": True, "pins": {"__all__": {"offset"}}}}},
+    context = design.model_dump(include={"project_name", "board", "power_rails"})
+    context["components"] = [
+        c.model_dump(
+            include={
+                "designator",
+                "name",
+                "value",
+                "role",
+                "package",
+                "edge_preference",
+                "pins",
+                "module",
+                "width_mm",
+                "height_mm",
+                "footprint_depth_mm",
+            },
+            exclude={"pins": {"__all__": {"offset"}}},
+        )
+        for c in design.components
+    ]
+    return context
+
+
+def _revision_fields(raw, current):
+    # The topology prompt omits editor geometry and project-level engineering settings.
+    # Preserve these domain fields before normalization fills generic part defaults.
+    raw = (
+        current.model_dump(
+            include={"sheet_title", "pcb_title", "schematic_title", "dfm", "metadata"}
+        )
+        | raw
     )
+    if not isinstance(raw.get("components"), list):
+        return raw
+    for part in raw["components"]:
+        if not isinstance(part, dict):
+            continue
+        original = current.get_component(part.get("designator"))
+        if original and original.package == part.get("package"):
+            for key, value in original.model_dump(exclude={"pins"}).items():
+                part.setdefault(key, value)
+            if not isinstance(part.get("pins"), list):
+                continue
+            offsets = {p.number: p.offset.model_dump() for p in original.pins}
+            for pin in part["pins"]:
+                if isinstance(pin, dict) and str(pin.get("number")) in offsets:
+                    pin.setdefault("offset", offsets[str(pin["number"])])
+    return raw
 
 
 def _mock_revision(current_design, instruction):
     plan = ArchitecturePlan.model_validate(current_design.model_dump())
     words = instruction.lower()
     for field, label in (("width_mm", "宽度?|width"), ("height_mm", "高度?|height")):
-        match = re.search(rf"(?:{label})[^\d,，;；。]{{0,16}}?(\d+(?:\.\d+)?)\s*(?:mm|毫米)?", words)
+        match = re.search(
+            rf"(?:{label})[^\d,，;；。]{{0,16}}?(\d+(?:\.\d+)?)\s*(?:mm|毫米)?", words
+        )
         if match:
             setattr(plan.board, field, float(match[1]))
-    if size := re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)", words):
+    if size := re.search(
+        r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)", words
+    ):
         plan.board.width_mm, plan.board.height_mm = map(float, size.groups())
     connector = next((c for c in plan.components if c.role == "connector"), None)
     for edge, term in (("left", "左"), ("right", "右"), ("top", "上"), ("bottom", "下")):
@@ -51,8 +99,10 @@ def _mock_revision(current_design, instruction):
             index += 1
             ref = f"J_TEST{index}"
         nets = {n.net_name: n for n in plan.nets}
-        power = "VCC" if "VCC" in nets else next(
-            (r.net_name for r in plan.power_rails if not r.is_ground), "VCC"
+        power = (
+            "VCC"
+            if "VCC" in nets
+            else next((r.net_name for r in plan.power_rails if not r.is_ground), "VCC")
         )
         ground = next((r.net_name for r in plan.power_rails if r.is_ground), "GND")
         pins = []
@@ -62,10 +112,19 @@ def _mock_revision(current_design, instruction):
                 plan.nets.append(nets[name])
             pins.append(PinDef(number=number, name=name, net=name))
             nets[name].nodes.append((ref, number))
-        plan.components.append(ComponentSpec(
-            designator=ref, name="Test header", package="HDR-1x2", role="connector",
-            width_mm=5.08, footprint_depth_mm=2.54, sch_pos=origin(), pcb_pos=origin(), pins=pins,
-        ))
+        plan.components.append(
+            ComponentSpec(
+                designator=ref,
+                name="Test header",
+                package="HDR-1x2",
+                role="connector",
+                width_mm=5.08,
+                footprint_depth_mm=2.54,
+                sch_pos=origin(),
+                pcb_pos=origin(),
+                pins=pins,
+            )
+        )
     plan.metadata["revision_note"] = instruction
     return plan
 
@@ -88,12 +147,25 @@ class ArchitectAgent:
         return self._with_fallback(brief, style, on_event)
 
     def revise_design(
-        self, current_design: CircuitDesign, instruction: str, brief: DesignBrief,
-        style: StyleProfile, history: list[dict] | None = None, *, on_event=None,
+        self,
+        current_design: CircuitDesign,
+        instruction: str,
+        brief: DesignBrief,
+        style: StyleProfile,
+        history: list[dict] | None = None,
+        *,
+        on_event=None,
     ) -> tuple[ArchitecturePlan, CircuitDesign]:
-        return self._with_fallback(brief, style, on_event, current_design, instruction, history)
+        plan, design = self._with_fallback(
+            brief, style, on_event, current_design, instruction, history
+        )
+        if source := getattr(current_design, "_eprj3_source", None):
+            design._eprj3_source = source
+        return plan, design
 
-    def _with_fallback(self, brief, style, on_event, current_design=None, instruction=None, history=None):
+    def _with_fallback(
+        self, brief, style, on_event, current_design=None, instruction=None, history=None
+    ):
         clients = iter([self.client, *self.fallback_clients])
         self.active_client = next(clients)
         while True:
@@ -227,15 +299,19 @@ class ArchitectAgent:
                 "designators, pin connections and specifications. Apply only the requested "
                 "changes and return the complete valid ArchitecturePlan JSON."
             )
-            messages[1].content = json.dumps({
-                "current_design": design_context(current_design),
-                "recent_history": [
-                    {"role": item["role"], "content": item["content"][:600]}
-                    for item in (history or [])[-6:]
-                ],
-                "instruction": instruction,
-                "preferred_passive_package": style.preferred_passive_package,
-            }, ensure_ascii=False, separators=(",", ":"))
+            messages[1].content = json.dumps(
+                {
+                    "current_design": design_context(current_design),
+                    "recent_history": [
+                        {"role": item["role"], "content": item["content"][:600]}
+                        for item in (history or [])[-6:]
+                    ],
+                    "instruction": instruction,
+                    "preferred_passive_package": style.preferred_passive_package,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         # Ensure legacy saved profiles (e.g. 4096) have enough budget for full circuit JSON,
         # and auto-escalate to 16384 if a reasoning model consumes tokens before outputting JSON.
         current_max_tokens = max(cfg.max_tokens, 8192)
@@ -262,7 +338,10 @@ class ArchitectAgent:
                     max_tokens=current_max_tokens,
                     on_event=on_event,
                 )
-                data = normalize_plan(response.parsed_json)
+                raw = response.parsed_json
+                if current_design is not None:
+                    raw = _revision_fields(raw, current_design)
+                data = normalize_plan(raw)
                 if brief.project_name:
                     data["project_name"] = brief.project_name
                 plan = ArchitecturePlan.model_validate(data)

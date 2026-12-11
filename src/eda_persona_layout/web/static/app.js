@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.10 — local console.
+/* EDA Persona Studio v0.11 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes; no innerHTML, no inline handlers in markup. */
 
@@ -65,7 +65,7 @@ function notice(message = "", kind = "") {
 }
 async function api(path, method = "GET", data) {
   const opts = { method };
-  if (method === "POST") {
+  if (method === "POST" || method === "PATCH") {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(data ?? {});
   }
@@ -151,8 +151,7 @@ window.addEventListener("resize", () => {
 });
 
 let view = "wish";
-let wishMode = "welcome";
-let resultTitle = "";
+let wishMode = "welcome"; // welcome | chat
 function showView(name) {
   view = name;
   for (const id of ["wish", "providers", "eval", "settings"]) $(id).hidden = id !== name;
@@ -161,35 +160,23 @@ function showView(name) {
     else b.removeAttribute("aria-current");
   });
   notice();
-  updateTopbar();
+  closeMenus();
+  syncChrome();
   $("scroll").scrollTop = 0;
   if (name === "settings") {
     markSettingsNav("set-group-models");
     if (!settingsData) loadSettings();
     else renderSettings();
   }
+  if (name !== "wish") renderRuns();
   if (narrow()) setCollapsed(true);
 }
 function setWishMode(mode) {
   wishMode = mode;
   $("welcome").hidden = mode !== "welcome";
-  $("wish-result").hidden = mode !== "result";
-  updateTopbar();
-}
-function updateTopbar() {
-  const inResult = view === "wish" && wishMode === "result";
-  $("topbar-title").textContent =
-    view === "providers"
-      ? "供应商管理"
-      : view === "eval"
-        ? "兼容性评测"
-        : view === "settings"
-          ? "设置"
-          : inResult
-          ? "硬件工作台 · " + (resultTitle || "新设计")
-          : "";
-  $("topbar-new").hidden = !inResult;
-  $("close-wish-result").hidden = !inResult;
+  $("wish-result").hidden = mode !== "chat";
+  $("canvas").classList.toggle("chatting", mode === "chat");
+  syncChrome();
 }
 document.querySelectorAll("[data-view]").forEach((b) => {
   b.onclick = () => showView(b.dataset.view);
@@ -197,9 +184,9 @@ document.querySelectorAll("[data-view]").forEach((b) => {
 $("side-provider").onclick = () => showView("providers");
 
 function newDesign(clear = true) {
-  displayed = null;
-  selectedRun = null;
-  if (clear && !job) {
+  sessionId = null;
+  session = null;
+  if (clear && !pending) {
     wishFields.wish_text.value = "";
     syncComposer();
   }
@@ -210,7 +197,10 @@ function newDesign(clear = true) {
   wishFields.wish_text.focus({ preventScroll: true });
 }
 $("new-design").onclick = $("ws-new").onclick = $("topbar-new").onclick = () => newDesign(true);
-$("close-wish-result").onclick = () => newDesign(false);
+$("close-wish-result").onclick = () => {
+  if (paneShown()) setPaneOpen(false);
+  else newDesign(false);
+};
 
 /* ------------------------------------------------------------------ status */
 const ROLES = ["style_profiler", "architect", "schematic", "placement", "critic"];
@@ -281,6 +271,9 @@ function rebuildModelChoice() {
   }
   const usable = [...sel.options].filter((o) => !o.disabled).map((o) => o.value);
   sel.value = sel.dataset.user === "1" && usable.includes(prev) ? prev : defaultChoice();
+  const mirror = $("chat-model-choice");
+  mirror.replaceChildren(...[...sel.children].map((n) => n.cloneNode(true)));
+  if (session) syncChoiceFromSession(session);
   syncModelLabels();
 }
 function currentChoice() {
@@ -317,6 +310,9 @@ function currentVendor() {
 }
 function syncModelLabels() {
   const c = currentChoice();
+  $("chat-model-choice").value = $("model-choice").value;
+  $("chat-model-hint").textContent = choiceModelLabel(c);
+  $("chat-model-hint").title = choiceVendorLabel(c) + " · " + choiceModelLabel(c);
   $("model-hint").textContent = choiceModelLabel(c);
   $("model-hint").title = choiceVendorLabel(c) + " · " + choiceModelLabel(c);
   $("model-pill").textContent =
@@ -331,6 +327,11 @@ function syncModelLabels() {
           : "Mock · 离线生成";
 }
 $("model-choice").onchange = () => {
+  $("model-choice").dataset.user = "1";
+  syncModelLabels();
+};
+$("chat-model-choice").onchange = () => {
+  $("model-choice").value = $("chat-model-choice").value;
   $("model-choice").dataset.user = "1";
   syncModelLabels();
 };
@@ -445,7 +446,7 @@ function syncComposer() {
   const ta = wishFields.wish_text;
   ta.style.height = "auto";
   ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
-  $("send").classList.toggle("ready", !!ta.value.trim() && !job);
+  $("send").classList.toggle("ready", !!ta.value.trim() && !pending);
 }
 wishFields.wish_text.addEventListener("input", syncComposer);
 wishFields.wish_text.addEventListener("keydown", (e) => {
@@ -498,15 +499,28 @@ TEMPLATES.forEach(([title, text], i) => {
 });
 
 /* ------------------------------------------------------------------ live monitor */
-function createMonitor() {
+const STAGE_SHORT = ["Style", "Architect", "Schematic", "Placement", "Critic"];
+function monitorClass(m) {
+  return (
+    "monitor " +
+    m.state +
+    (m.compact ? " compact" : "") +
+    (m.ask ? " ask" : "") +
+    (m.open ? " term-open" : "")
+  );
+}
+function createMonitor(opts = {}) {
   const m = { base: 0, baseAt: performance.now(), state: "running", open: false, userToggled: false };
+  m.compact = !!opts.compact;
+  m.ask = !!opts.ask;
+  m.thinkingCount = 0;
   m.root = el("section", undefined, "monitor running");
   m.root.setAttribute("aria-label", "模型实时执行监控");
 
   const head = el("div", undefined, "mon-head");
   const title = el("div", undefined, "mon-title");
   m.dot = el("span", undefined, "mon-dot");
-  m.msg = el("span", "正在启动五角色硬件协同工作流…", "mon-msg");
+  m.msg = el("span", m.ask ? "正在思考…" : "正在启动五角色硬件协同工作流…", "mon-msg");
   m.msg.setAttribute("aria-live", "polite");
   title.append(m.dot, m.msg);
   const meta = el("div", undefined, "mon-meta");
@@ -523,7 +537,7 @@ function createMonitor() {
     const text = el("span", undefined, "step-text");
     const time = el("span", "等待中", "step-time");
     const model = el("span", undefined, "step-model");
-    text.append(el("span", i + 1 + ". " + name, "step-name"), time, model);
+    text.append(el("span", m.compact ? STAGE_SHORT[i] : i + 1 + ". " + name, "step-name"), time, model);
     li.append(mark, text, el("span", undefined, "step-bar"));
     stepper.append(li);
     return { li, mark, time, model };
@@ -536,7 +550,7 @@ function createMonitor() {
   m.counts = {};
   for (const [key, label] of [
     ["thinking", "思考过程"],
-    ["output", "电路 JSON 输出"],
+    ["output", m.ask ? "回答输出" : "电路 JSON"],
     ["events", "执行事件流"],
   ]) {
     const t = btn("", "term-tab");
@@ -553,7 +567,8 @@ function createMonitor() {
   }
   m.toggle = btn("展开", "term-toggle", "chevron");
   m.toggle.onclick = () => setOpen(m, !m.open, true);
-  tabs.append(el("span", undefined, "spacer"), m.toggle);
+  if (m.compact) tabs.prepend(m.toggle);
+  else tabs.append(el("span", undefined, "spacer"), m.toggle);
 
   m.body = el("div", undefined, "term-body");
   m.thinking = el("pre", undefined, "term-pane mono");
@@ -584,8 +599,15 @@ function setOpen(m, open, byUser = false) {
   if (byUser) m.userToggled = true;
   m.open = open;
   m.body.hidden = !open;
-  m.toggle.lastChild.textContent = open ? "收起" : "展开";
+  m.toggle.lastChild.textContent = m.compact
+    ? open
+      ? "收起思考过程"
+      : "查看思考过程（已思考 " + num(m.thinkingCount) + " 字）"
+    : open
+      ? "收起"
+      : "展开";
   m.toggle.classList.toggle("open", open);
+  m.root.className = monitorClass(m);
 }
 function tickMonitor(m) {
   if (m.state !== "running") return;
@@ -636,7 +658,7 @@ function renderSteps(m, live, traces, state, roleModels) {
     s.mark.textContent = mark;
     s.time.textContent = time;
     const label = roleModels?.[ROLES[i]];
-    s.model.textContent = label ? shortModel(label) : "";
+    s.model.textContent = label ? roleLabel(label) : "";
     s.model.title = label || "";
     s.model.className = "step-model" + (isLlmLabel(label) ? " llm" : "");
   });
@@ -644,7 +666,7 @@ function renderSteps(m, live, traces, state, roleModels) {
 function updateMonitor(m, live, traces, finalState) {
   const state = finalState || "running";
   m.state = state;
-  m.root.className = "monitor " + state;
+  m.root.className = monitorClass(m);
   if (live?.role_models) m.roleModels = live.role_models;
   renderSteps(m, live, traces, state, m.roleModels);
   if (!live) {
@@ -681,6 +703,10 @@ function updateMonitor(m, live, traces, finalState) {
   m.timer.textContent = (m.base / 1000).toFixed(1) + " s";
 
   m.counts.thinking.textContent = num(live.thinking_chars) + " 字";
+  if (m.thinkingCount !== (live.thinking_chars || 0)) {
+    m.thinkingCount = live.thinking_chars || 0;
+    if (m.compact && !m.open) setOpen(m, false);
+  }
   m.counts.output.textContent = num(live.output_chars) + " 字";
   const running = state === "running";
   if (live.thinking_preview !== m.thinkingText || running !== m.wasRunning) {
@@ -744,64 +770,626 @@ function updateMonitor(m, live, traces, finalState) {
       if (live.channel === "content" && m.tab !== "output") selectTab(m, "output");
       else if (live.channel === "thinking" && m.tab !== "thinking") selectTab(m, "thinking");
     }
-    if (!m.userToggled && !m.open && (live.active_agent === "Architect" || live.channel !== "idle"))
+    if (!m.compact && !m.userToggled && !m.open && (live.active_agent === "Architect" || live.channel !== "idle"))
       setOpen(m, true);
   } else if (!m.userToggled) {
     setOpen(m, false);
   }
 }
 
-/* ------------------------------------------------------------------ run views */
-let job = null; // the in-flight wish (only one at a time)
-let displayed = null; // run view currently mounted in #wish-result
-let selectedRun = null;
+/* ------------------------------------------------------------------ sessions & chat state */
+let pending = null; // the single in-flight request: {kind, sessionId, title, userNode, cardNode, mon}
+let session = null; // full payload of the open session (GET /api/runs/<id>)
+let sessionId = null;
 let runsCache = [];
+let runFilter = ""; // "" | "__pinned__" | tag
+let chatMode = "revise";
+const QUICK_TAGS = ["已验证", "待修改", "给老师看", "外壳待调", "多模型协同"];
+const ROLE_NAMES = {
+  style_profiler: "Style Profiler",
+  architect: "Architect",
+  schematic: "Schematic",
+  placement: "Placement",
+  critic: "Critic",
+};
 
-function buildRunView(meta) {
-  const v = { meta };
-  v.root = el("div", undefined, "run-view");
-  const req = el("div", undefined, "request");
-  const bubble = el("div", undefined, "bubble");
-  bubble.append(el("p", meta.wish_text, "bubble-text"));
-  v.tags = el("div", undefined, "tags");
-  bubble.append(v.tags);
-  req.append(bubble);
-  v.monitor = createMonitor();
-  v.delivery = el("div", undefined, "delivery");
-  v.delivery.id = "delivery";
-  v.root.append(req, v.monitor.root, v.delivery);
-  setTags(v, meta);
-  return v;
+function roleLabel(label) {
+  if (!label) return "";
+  if (label === "确定性算法") return "确定性";
+  return String(label).replace(" / ", " · ");
 }
-function setTags(v, meta) {
-  v.tags.replaceChildren(
-    ...(meta.mode_label ? [el("span", meta.mode_label, "tag accent")] : []),
-    el("span", styleLabel(meta.style_preset), "tag"),
-    el("span", meta.model || "—", "tag"),
-    el("span", meta.vendor || "—", "tag"),
+function collabText(roles) {
+  return Object.entries(ROLE_NAMES)
+    .filter(([role]) => roles && role in roles)
+    .map(([role, name]) => name + "(" + roles[role] + ")")
+    .join(" → ");
+}
+function stripCollab(content, roles) {
+  const tail = collabText(roles);
+  let text = String(content || "");
+  if (tail && text.endsWith(tail)) text = text.slice(0, -tail.length);
+  return text.trim();
+}
+const secs = (ms) => ((Number(ms) || 0) / 1000).toFixed(1) + " s";
+function tracesFromEvents(events) {
+  const starts = {},
+    out = [];
+  for (const ev of events || []) {
+    if (ev.type === "phase_start") starts[ev.agent] = Number(ev.ts_ms) || 0;
+    if (ev.type === "phase_done") {
+      const status = String(ev.text || "").split(" · ")[0];
+      out.push({
+        agent: ev.agent,
+        status: status in SEVERITY_RANK ? status : "ok",
+        duration_ms: ev.agent in starts ? Math.max(0, (Number(ev.ts_ms) || 0) - starts[ev.agent]) : 0,
+        summary: String(ev.text || "").split(" · ").slice(1).join(" · "),
+      });
+    }
+  }
+  return out;
+}
+function revisionOf(rev) {
+  return (session?.revisions || []).find((r) => r.rev === rev) || null;
+}
+function revisionTraces(rev) {
+  if (session && rev === session.revision && session.traces?.length) return session.traces;
+  const msg = (session?.messages || []).find(
+    (m) => m.role === "assistant" && m.mode !== "ask" && m.revision === rev,
   );
+  return tracesFromEvents(msg?.live_summary?.events);
 }
-function mountRunView(v, title) {
-  displayed = v;
-  resultTitle = title;
-  $("wish-result").replaceChildren(v.root);
+function stagesDone(traces) {
+  const ok = new Set();
+  for (const t of traces || [])
+    if (t.status !== "failed" && STAGE_OF[t.agent] !== undefined) ok.add(STAGE_OF[t.agent]);
+  return ok.size;
+}
+
+/* ------------------------------------------------------------------ chrome: topbar + pane visibility */
+function inChat() {
+  return view === "wish" && wishMode === "chat";
+}
+function syncChrome() {
+  const chat = inChat();
+  const title =
+    view === "providers"
+      ? "供应商管理"
+      : view === "eval"
+        ? "兼容性评测"
+        : view === "settings"
+          ? "设置"
+          : chat
+            ? session?.title || pending?.title || "新设计"
+            : "";
+  $("topbar-title").textContent = title;
+  $("topbar-title").title = chat && session ? "双击重命名" : "";
+  $("topbar-rev").hidden = !(chat && session);
+  if (chat && session) $("topbar-rev").textContent = "v" + session.revision;
+  $("topbar-tags").replaceChildren(
+    ...(chat && session ? (session.tags || []).map((t) => el("span", t, "mini-tag")) : []),
+  );
+  $("topbar-new").hidden = !chat;
+  $("close-wish-result").hidden = !chat;
+  $("pane-toggle").hidden = !(chat && session);
+  $("chat-form").hidden = !(chat && sessionId && session);
+  syncChatComposer();
+  syncPane();
+}
+function updateTopbar() {
+  syncChrome();
+}
+
+/* ------------------------------------------------------------------ preview pane */
+const narrowPane = () => window.matchMedia("(max-width: 1023px)").matches;
+let panePref = localStorage.getItem("eda.pane") !== "0";
+let paneOpen = narrowPane() ? false : panePref;
+let paneRev = null;
+let paneTab = "sch";
+function paneShown() {
+  return inChat() && !!session && paneOpen;
+}
+function setPaneOpen(open) {
+  paneOpen = open;
+  if (!narrowPane()) {
+    panePref = open;
+    try {
+      localStorage.setItem("eda.pane", open ? "1" : "0");
+    } catch {
+      /* storage may be unavailable */
+    }
+  }
+  syncPane();
+}
+function syncPane() {
+  const shown = paneShown();
+  $("preview-pane").hidden = !shown;
+  $("pane-resizer").hidden = !shown || narrowPane();
+  $("canvas").classList.toggle("with-pane", shown);
+  $("pane-toggle-label").textContent = shown ? "隐藏预览" : "预览";
+  $("pane-toggle").setAttribute("aria-pressed", String(shown));
+  const width = Number(localStorage.getItem("eda.paneWidth")) || 0;
+  $("preview-pane").style.width = shown && width && !narrowPane() ? width + "px" : "";
+  if (shown) renderPane();
+}
+$("pane-toggle").onclick = () => setPaneOpen(!paneShown());
+$("pane-close").onclick = () => setPaneOpen(false);
+$("pane-rev").onchange = () => {
+  paneRev = Number($("pane-rev").value);
+  renderPane();
+};
+document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
+  b.onclick = () => {
+    paneTab = b.dataset.pane;
+    renderPane();
+  };
+});
+function paneStatus(text, kind = "") {
+  const p = $("pane-status");
+  p.textContent = text;
+  p.className = "action-status" + (kind ? " " + kind : "");
+  p.hidden = !text;
+}
+$("pane-open").onclick = async () => {
+  const rev = revisionOf(paneRev);
+  if (!rev?.project_dir) return;
+  const b = $("pane-open");
+  b.disabled = true;
+  paneStatus("正在调用本机嘉立创EDA…");
+  try {
+    await api("/api/open-project", "POST", { project_dir: rev.project_dir });
+    paneStatus("已在嘉立创EDA中打开 v" + rev.rev, "ok");
+  } catch (e) {
+    paneStatus(e.message, "bad");
+  } finally {
+    b.disabled = false;
+  }
+};
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    paneStatus("已复制" + (label ? label : "") + "：" + text, "ok");
+  } catch {
+    paneStatus(text);
+  }
+}
+$("pane-copy").onclick = () => {
+  const rev = revisionOf(paneRev);
+  if (rev?.project_dir) copyText(rev.project_dir, "工程路径");
+};
+
+function renderPane() {
+  const revs = session?.revisions || [];
+  if (!revs.some((r) => r.rev === paneRev)) paneRev = revs.at(-1)?.rev ?? null;
+  const sel = $("pane-rev");
+  sel.replaceChildren(
+    ...revs
+      .slice()
+      .reverse()
+      .map(
+        (r) =>
+          new Option(
+            "v" + r.rev + (r.rev === session.revision ? " · 最新" : "") + (r.ok ? "" : " · 未通过"),
+            String(r.rev),
+          ),
+      ),
+  );
+  sel.value = String(paneRev);
+  sel.disabled = revs.length < 2;
+  const rev = revisionOf(paneRev);
+  $("pane-open").disabled = $("pane-copy").disabled = !rev?.project_dir;
+  const dl = $("pane-download");
+  if (rev?.project_dir) {
+    dl.href =
+      "/api/download-project?id=" + encodeURIComponent(session.id) + "&rev=" + encodeURIComponent(rev.rev);
+    dl.classList.remove("disabled");
+    dl.removeAttribute("aria-disabled");
+  } else {
+    dl.removeAttribute("href");
+    dl.classList.add("disabled");
+    dl.setAttribute("aria-disabled", "true");
+  }
+  document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
+    const on = b.dataset.pane === paneTab;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", String(on));
+  });
+  $("pane-body").replaceChildren(...paneContent(rev));
+  $("pane-body").scrollTop = 0;
+  $("pane-foot").textContent = rev
+    ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
+    : "";
+  $("pane-foot").title = rev?.output_dir || "";
+}
+const PANE_IMAGES = {
+  sch: ["sch_preview", "原理图"],
+  pcb: ["pcb_preview", "PCB 布局"],
+  enclosure: ["enclosure_preview", "结构约束预览"],
+};
+function paneContent(rev) {
+  if (!rev) return [el("p", "该会话暂无可预览的工程版本。", "pane-empty")];
+  if (paneTab in PANE_IMAGES) {
+    const [key, title] = PANE_IMAGES[paneTab];
+    const nodes = [];
+    if (paneTab === "enclosure")
+      nodes.push(
+        el(
+          "p",
+          "结构约束预览 / 外壳装配预留：板边接口开孔位、M3 安装孔禁布区与限高分区，供后续外壳结构设计对接。",
+          "pane-note",
+        ),
+      );
+    const url = rev.previews?.[key];
+    if (!url) {
+      nodes.push(el("p", "v" + rev.rev + " 没有生成" + title + "（可能在审查阶段中止）。", "pane-empty"));
+      return nodes;
+    }
+    const frame = btn("", "pane-figure");
+    frame.setAttribute("aria-label", "全屏查看" + title);
+    const img = el("img");
+    img.src = url;
+    img.alt = title + " · v" + rev.rev;
+    frame.append(img, el("span", "点击放大", "pane-zoom-hint"));
+    frame.onclick = () => openLightbox(title + " · v" + rev.rev, url);
+    nodes.push(frame);
+    return nodes;
+  }
+  if (paneTab === "metrics") return metricsContent(rev);
+  return filesContent(rev);
+}
+function metricsContent(rev) {
+  const nodes = [];
+  const metrics = rev.metrics || {};
+  const report = rev.critic_report || {};
+  const kpis = el("div", undefined, "kpis");
+  if (metrics.overall_score != null)
+    kpis.append(
+      kpi("布局评分", Number(metrics.overall_score).toFixed(1)),
+      kpi("飞线总长", Math.round(Number(metrics.total_ratline_length_mm) || 0), "mm"),
+      kpi("预计交叉", String(metrics.estimated_ratline_crossings ?? "—")),
+    );
+  else kpis.append(el("p", "该版本未产生布局指标。", "pane-empty"));
+  nodes.push(kpis);
+  const sev = report.summary_by_severity || {};
+  const badges = el("div", undefined, "sev-row");
+  for (const s of ["P0", "P1", "P2", "P3"]) {
+    const n = sev[s] ?? 0;
+    badges.append(el("span", s + ":" + n, "sev " + s.toLowerCase() + (n ? " hit" : "")));
+  }
+  nodes.push(sectionTitle("Critic E0–E6 审查", badges));
+  const findings = Object.entries(report.findings_by_designator || {}).flatMap(([ref, items]) =>
+    items.map((i) => [
+      ref,
+      el("span", i.severity, "sev " + String(i.severity).toLowerCase() + " hit"),
+      i.code,
+      i.message,
+    ]),
+  );
+  if (findings.length) nodes.push(table(["器件", "等级", "规则", "说明"], findings));
+  else nodes.push(el("p", "未发现器件级问题。", "muted small"));
+  const traces = revisionTraces(rev.rev);
+  const agg = STAGES.map(() => ({ ms: 0, rank: -1 }));
+  for (const t of traces) {
+    const i = STAGE_OF[t.agent];
+    if (i === undefined) continue;
+    agg[i].ms += Number(t.duration_ms) || 0;
+    agg[i].rank = Math.max(agg[i].rank, SEVERITY_RANK[t.status] ?? 0);
+  }
+  const statusText = ["通过", "已修复", "警告", "失败"];
+  nodes.push(
+    sectionTitle("五角色耗时与分工"),
+    table(
+      ["角色", "模型", "状态", "耗时"],
+      STAGES.map((name, i) => [
+        name,
+        roleLabel(rev.role_models?.[ROLES[i]]) || "—",
+        agg[i].rank >= 0 ? statusText[agg[i].rank] : "未执行",
+        agg[i].rank >= 0 ? fmtMs(agg[i].ms) : "—",
+      ]),
+    ),
+  );
+  return nodes;
+}
+function filesContent(rev) {
+  const nodes = [];
+  const dl = el("dl", undefined, "paths");
+  for (const [label, value] of [
+    ["工程目录", rev.project_dir],
+    ["输出目录", rev.output_dir],
+    ["保存根目录", session?.saved_root],
+  ]) {
+    if (!value) continue;
+    const row = el("div", undefined, "path-row");
+    const dd = el("dd");
+    const copy = btn("", "icon-btn sm");
+    copy.setAttribute("aria-label", "复制" + label);
+    copy.title = "复制" + label;
+    copy.append(icon("copy"));
+    copy.onclick = () => copyText(value, label);
+    dd.append(el("span", value, "mono-path"), copy);
+    row.append(el("dt", label), dd);
+    dl.append(row);
+  }
+  nodes.push(dl);
+  const links = el("div", undefined, "files");
+  const order = ["enclosure_spec", "critic_report", "workflow_trace", "style_profile"];
+  const entries = Object.entries(rev.previews || {})
+    .filter(([name]) => name !== "enclosure_shell" && !name.endsWith("_preview"))
+    .sort(([a], [b]) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99);
+  for (const [name, url] of entries) {
+    const a = el("a", undefined, "file-link");
+    a.append(icon("file"), document.createTextNode(name === "enclosure_spec" ? "enclosure_spec.json · 结构接口坐标" : name + ".json"));
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    links.append(a);
+  }
+  if (links.children.length) nodes.push(sectionTitle("产物文件"), links);
+  const latest = session && rev.rev === session.revision;
+  if (latest && session.delivery?.mode === "native" && rev.project_dir) {
+    const mfg = btn("导出制造文件（BOM / Gerber / 坐标 / STEP）", "btn", "download");
+    mfg.onclick = async () => {
+      mfg.disabled = true;
+      paneStatus("正在导出 BOM、Gerber、贴片坐标和 STEP…");
+      try {
+        const result = await api("/api/export-mfg", "POST", { run_id: session.id, rev: rev.rev });
+        paneStatus(
+          "制造文件已保存至 " + result.directory + (result.step_scope === "board_only" ? "（STEP 仅含板体）" : ""),
+          "ok",
+        );
+      } catch (e) {
+        paneStatus(e.message, "bad");
+      } finally {
+        mfg.disabled = false;
+      }
+    };
+    nodes.push(sectionTitle("制造输出"), mfg);
+  }
+  const warnings = latest ? [...(session.warnings || []), session.open_warning].filter(Boolean) : [];
+  for (const w of warnings) nodes.push(el("p", String(w), "inline-warn"));
+  return nodes;
+}
+
+/* drag-to-resize divider */
+(() => {
+  const bar = $("pane-resizer");
+  let dragging = false;
+  const apply = (width) => {
+    const total = $("canvas").getBoundingClientRect().width;
+    const w = Math.round(Math.min(Math.max(width, 360), total * 0.62));
+    $("preview-pane").style.width = w + "px";
+    return w;
+  };
+  bar.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (dragging) apply($("canvas").getBoundingClientRect().right - e.clientX);
+  });
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    bar.classList.remove("dragging");
+    try {
+      localStorage.setItem("eda.paneWidth", String(parseInt($("preview-pane").style.width, 10) || 0));
+    } catch {
+      /* ignore */
+    }
+  };
+  bar.addEventListener("pointerup", stop);
+  bar.addEventListener("pointercancel", stop);
+  bar.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const w = apply($("preview-pane").getBoundingClientRect().width + (e.key === "ArrowLeft" ? 24 : -24));
+    try {
+      localStorage.setItem("eda.paneWidth", String(w));
+    } catch {
+      /* ignore */
+    }
+  });
+})();
+window.addEventListener("resize", () => syncPane());
+// Overlay drawer mode: a click on the chat column closes the drawer.
+$("main-col").addEventListener("click", (e) => {
+  if (narrowPane() && paneShown() && !$("pane-toggle").contains(e.target)) setPaneOpen(false);
+});
+
+/* ------------------------------------------------------------------ chat stream */
+function userBubble(text, tags) {
+  const wrap = el("div", undefined, "msg user");
+  const bubble = el("div", undefined, "bubble");
+  bubble.append(el("p", text, "bubble-text"));
+  const row = el("div", undefined, "tags");
+  for (const [label, cls] of tags) row.append(el("span", label, "tag" + (cls ? " " + cls : "")));
+  if (row.children.length) bubble.append(row);
+  wrap.append(bubble);
+  return wrap;
+}
+function userMessage(m) {
+  const tags = [];
+  if (m.mode === "ask") tags.push(["问答", "accent"]);
+  else if (m.mode === "revise") tags.push(["改板 → v" + m.revision, "accent"]);
+  else tags.push(["首次需求 · v" + m.revision, "accent"]);
+  if (m.created_at) tags.push([ago(m.created_at), ""]);
+  return userBubble(m.content, tags);
+}
+function roleBadges(roles) {
+  const row = el("div", undefined, "role-badges");
+  for (const role of ROLES) {
+    const label = roles?.[role];
+    if (!isLlmLabel(label)) continue;
+    const b = el("span", undefined, "role-badge");
+    b.title = ROLE_NAMES[role] + " · " + label;
+    b.append(el("strong", ROLE_NAMES[role] + ":"), document.createTextNode(" " + roleLabel(label)));
+    row.append(b);
+  }
+  if (!row.children.length) row.append(el("span", "全部环节使用确定性算法", "role-badge muted"));
+  return row;
+}
+function assistantMessage(m) {
+  const wrap = el("div", undefined, "msg assistant");
+  const ask = m.mode === "ask";
+  wrap.append(el("div", "助手 · " + (ask ? "问答" : "v" + m.revision), "msg-who"));
+  const card = el("div", undefined, "done-card" + (m.ok === false ? " failed" : ""));
+  const traces = ask ? [] : revisionTraces(m.revision);
+  const done = stagesDone(traces);
+  const summary = btn("", "done-summary");
+  summary.setAttribute("aria-expanded", "false");
+  summary.append(
+    el("span", m.ok === false ? "✕" : "✓", "done-mark"),
+    el(
+      "span",
+      ask
+        ? (m.ok === false ? "问答失败" : "已回答") + " · " + secs(m.elapsed_ms)
+        : (m.ok === false ? "本轮未通过 · 已思考 " : "已思考 ") + secs(m.elapsed_ms) + " · " + done + "/5 环节完成",
+      "done-text",
+    ),
+    el("span", "展开思考过程与事件流", "done-more"),
+    icon("chevron", "ic chev"),
+  );
+  const details = el("div", undefined, "done-details");
+  details.hidden = true;
+  let built = false;
+  summary.onclick = () => {
+    if (!built) {
+      const mon = createMonitor({ compact: true, ask });
+      mon.roleModels = m.role_models || m.live_summary?.role_models;
+      updateMonitor(mon, m.live_summary || null, traces, m.ok === false ? "failed" : "done");
+      setOpen(mon, true, true);
+      details.append(mon.root);
+      built = true;
+    }
+    details.hidden = !details.hidden;
+    summary.setAttribute("aria-expanded", String(!details.hidden));
+    summary.classList.toggle("open", !details.hidden);
+    summary.querySelector(".done-more").textContent = details.hidden ? "展开思考过程与事件流" : "收起";
+  };
+  card.append(summary, details);
+  const body = el("div", undefined, "msg-body");
+  body.append(el("p", stripCollab(m.content, m.role_models), "msg-text"));
+  if (!ask) {
+    const rev = revisionOf(m.revision);
+    const sev = rev?.critic_report?.summary_by_severity;
+    if (sev) {
+      const row = el("div", undefined, "sev-row");
+      row.append(el("span", "Critic", "sev-label"));
+      for (const s of ["P0", "P1", "P2", "P3"]) {
+        const n = sev[s] ?? 0;
+        row.append(el("span", s + ":" + n, "sev " + s.toLowerCase() + (n ? " hit" : "")));
+      }
+      body.append(row);
+      const serious = Object.entries(rev.critic_report.findings_by_designator || {})
+        .flatMap(([ref, items]) => items.map((i) => ({ ref, ...i })))
+        .filter((i) => i.severity === "P0" || i.severity === "P1")
+        .slice(0, 5);
+      if (serious.length) {
+        const ul = el("ul", undefined, "issue-list");
+        serious.forEach((i) => ul.append(el("li", i.severity + " · " + i.ref + " · " + i.code + "：" + i.message)));
+        body.append(ul);
+      }
+    }
+  }
+  body.append(roleBadges(m.role_models));
+  if (!ask && revisionOf(m.revision)) {
+    const open = btn("打开 v" + m.revision + " 工程预览", "btn sm preview-link", "pane");
+    open.onclick = () => {
+      paneRev = m.revision;
+      paneTab = revisionOf(m.revision)?.ok ? "sch" : "metrics";
+      setPaneOpen(true);
+    };
+    body.append(open);
+  }
+  card.append(body);
+  wrap.append(card);
+  return wrap;
+}
+function pendingCard(ask) {
+  const wrap = el("div", undefined, "msg assistant");
+  wrap.append(el("div", "助手 · " + (ask ? "问答中…" : "思考中…"), "msg-who"));
+  const mon = createMonitor({ compact: true, ask });
+  wrap.append(mon.root);
+  return { node: wrap, mon };
+}
+function chatStream() {
+  const stream = el("div", undefined, "chat-stream");
+  stream.id = "chat-stream";
+  return stream;
+}
+function scrollChatToEnd() {
+  requestAnimationFrame(() => {
+    $("scroll").scrollTop = $("scroll").scrollHeight;
+  });
+}
+function renderChat() {
+  const stream = chatStream();
+  for (const m of session?.messages || [])
+    stream.append(m.role === "user" ? userMessage(m) : assistantMessage(m));
+  if (pending && pending.sessionId && pending.sessionId === sessionId)
+    stream.append(pending.userNode, pending.cardNode);
+  $("wish-result").replaceChildren(stream);
+  scrollChatToEnd();
+}
+function showPendingNew() {
+  if (!pending || pending.kind !== "wish") return;
+  sessionId = null;
+  session = null;
+  const stream = chatStream();
+  stream.append(pending.userNode, pending.cardNode);
+  $("wish-result").replaceChildren(stream);
   showView("wish");
-  setWishMode("result");
+  setWishMode("chat");
+  renderRuns();
+  scrollChatToEnd();
 }
-function finishRunView(v, r) {
-  const info = r.provider_info || {};
-  const live = r.live_summary;
-  v.meta.model = live?.model || info.model || v.meta.model;
-  v.meta.vendor = live?.vendor || info.vendor || v.meta.vendor;
-  setTags(v, v.meta);
-  if (r.role_models && Object.keys(r.role_models).length) v.monitor.roleModels = r.role_models;
-  updateMonitor(v.monitor, live, r.traces, r.ok ? "done" : "failed");
-  showDelivery(v.delivery, r);
+
+/* poll /api/progress while a request is in flight */
+async function runTracked(mon, progressId, request) {
+  const ticker = setInterval(() => tickMonitor(mon), 100);
+  let running = true;
+  const poll = async () => {
+    if (!running) return;
+    try {
+      const p = await api("/api/progress?id=" + encodeURIComponent(progressId));
+      if (running) {
+        if (p.live) updateMonitor(mon, p.live, p.traces);
+        else if (p.traces?.length) renderSteps(mon, null, p.traces, "running", mon.roleModels);
+      }
+    } catch {
+      /* the final response carries the complete record */
+    }
+    if (running) setTimeout(poll, 350);
+  };
+  poll();
+  try {
+    return await request();
+  } finally {
+    running = false;
+    clearInterval(ticker);
+  }
+}
+function setSending(on) {
+  for (const id of ["send", "chat-send"]) {
+    $(id).classList.toggle("loading", on);
+    $(id).setAttribute("aria-label", on ? "正在生成" : "发送");
+  }
+  syncComposer();
+  syncChatComposer();
+}
+function choicePayload(target) {
+  const c = currentChoice();
+  target.model_mode = c.mode;
+  if (c.mode === "single") {
+    target.profile = c.profile;
+    target.model = c.model;
+  }
+  return c;
 }
 
 async function submitWish() {
-  if (job) {
-    notice("已有一个设计正在生成，请等待完成。", "warn");
+  if (pending) {
+    toast("已有一个任务正在生成，请等待完成。", "warn");
     return;
   }
   const text = wishFields.wish_text.value.trim();
@@ -811,155 +1399,317 @@ async function submitWish() {
   }
   closeTemplateMenu();
   notice();
-  const choice = currentChoice();
   const data = {
     wish_text: text,
     style_preset: wishFields.style_preset.value || "modular_netlabel",
-    model_mode: choice.mode,
     progress_id: crypto.randomUUID(),
   };
-  if (choice.mode === "single") {
-    data.profile = choice.profile;
-    data.model = choice.model;
-  }
+  const choice = choicePayload(data);
   if (sessionOutputRoot) data.output_root = sessionOutputRoot;
-  const v = buildRunView({
-    wish_text: text,
-    style_preset: data.style_preset,
-    model:
-      choice.mode === "role_routing"
-        ? "架构师 · " + (shortModel(status?.role_models?.architect) || "主模型")
-        : choiceModelLabel(choice),
-    vendor: choiceVendorLabel(choice),
-    mode_label: choice.mode === "role_routing" ? "五角色协同" : "",
-  });
-  if (choice.mode === "role_routing" && status?.role_models) v.monitor.roleModels = status.role_models;
-  const title = text.length > 22 ? text.slice(0, 22) + "…" : text;
-  job = { view: v, title, started: Date.now() };
-  selectedRun = null;
-  mountRunView(v, title);
-  setSending(true);
-  renderRuns();
-  const m = v.monitor;
-  const ticker = setInterval(() => tickMonitor(m), 100);
-  let running = true;
-  const poll = async () => {
-    if (!running) return;
-    try {
-      const p = await api("/api/progress?id=" + encodeURIComponent(data.progress_id));
-      if (running) {
-        if (p.live) updateMonitor(m, p.live, p.traces);
-        else if (p.traces?.length) renderSteps(m, null, p.traces, "running");
-      }
-    } catch {
-      /* The final response carries the complete trace. */
-    }
-    if (running) setTimeout(poll, 350);
+  const title = text.length > 24 ? text.slice(0, 24) + "…" : text;
+  const card = pendingCard(false);
+  if (choice.mode === "role_routing" && status?.role_models) card.mon.roleModels = status.role_models;
+  pending = {
+    kind: "wish",
+    sessionId: null,
+    title,
+    userNode: userBubble(text, [
+      ["首次需求", "accent"],
+      [styleLabel(data.style_preset), ""],
+      [choiceModelLabel(choice), ""],
+    ]),
+    cardNode: card.node,
+    mon: card.mon,
   };
-  poll();
+  showPendingNew();
+  setSending(true);
   try {
-    const r = await api("/api/wish", "POST", data);
-    running = false;
-    finishRunView(v, r);
-    v.runId = r.run_id;
-    const shown = displayed === v;
-    job = null;
-    await loadRuns();
-    const summary = runsCache.find((x) => x.id === r.run_id);
+    const r = await runTracked(card.mon, data.progress_id, () => api("/api/wish", "POST", data));
+    const shown = inChat() && sessionId === null && $("wish-result").contains(card.node);
+    pending = null;
+    wishFields.wish_text.value = "";
+    syncComposer();
     if (shown) {
-      selectedRun = r.run_id;
-      resultTitle = summary?.title || title;
-      updateTopbar();
-      renderRuns();
+      session = r;
+      sessionId = r.id;
+      paneRev = r.revision;
+      paneTab = r.ok ? "sch" : "metrics";
+      if (!narrowPane()) paneOpen = true;
+      renderChat();
+      syncChrome();
     } else {
-      notice("设计「" + (summary?.title || title) + "」已" + (r.ok ? "完成" : "中止") + "，可在左侧工作区查看。", r.ok ? "ok" : "warn");
+      toast("设计「" + r.title + "」已" + (r.ok ? "完成" : "中止"), r.ok ? "ok" : "warn", [
+        ["查看", () => openSession(r.id)],
+      ]);
     }
+    await loadRuns();
   } catch (e) {
-    running = false;
-    updateMonitor(m, null, [], "failed");
-    m.msg.textContent = "已中止 · " + e.message;
-    showError(v.delivery, e.message, text);
-    job = null;
+    pending = null;
+    updateMonitor(card.mon, null, [], "failed");
+    card.mon.msg.textContent = "已中止 · " + e.message;
+    card.node.append(abortCard("生成请求失败：" + e.message, text));
     renderRuns();
   } finally {
-    clearInterval(ticker);
     setSending(false);
   }
 }
-function setSending(on) {
-  $("send").classList.toggle("loading", on);
-  $("send").setAttribute("aria-label", on ? "正在生成" : "开始生成");
-  syncComposer();
-}
 
-async function openRun(id) {
-  if (job && job.view.runId === undefined && id === "__job__") {
-    mountRunView(job.view, job.title);
-    selectedRun = null;
-    renderRuns();
+/* bottom composer for follow-up turns */
+const chatForm = $("chat-form"),
+  chatText = chatForm.elements.message;
+function syncChatComposer() {
+  chatText.style.height = "auto";
+  chatText.style.height = Math.min(chatText.scrollHeight, 180) + "px";
+  $("chat-send").classList.toggle("ready", !!chatText.value.trim() && !pending);
+  const next = session ? "🔧 改板 v" + ((session.revision || 1) + 1) : "🔧 改板迭代";
+  $("chat-mode").querySelector('[data-chat-mode="revise"]').textContent = next;
+  chatText.placeholder =
+    chatMode === "ask"
+      ? "直接提问当前板子的问题（不会生成新版本），例如：VBAT 电源轨经过哪些器件？"
+      : "继续对话调整当前板子（如：把 USB-C 挪到左边缘、增加测试排针），或直接提问…";
+}
+chatText.addEventListener("input", syncChatComposer);
+chatText.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    submitChat();
+  }
+});
+chatForm.onsubmit = (e) => {
+  e.preventDefault();
+  submitChat();
+};
+$("chat-mode")
+  .querySelectorAll("button")
+  .forEach((b) => {
+    b.onclick = () => {
+      chatMode = b.dataset.chatMode;
+      $("chat-mode")
+        .querySelectorAll("button")
+        .forEach((x) => {
+          const on = x === b;
+          x.classList.toggle("on", on);
+          x.setAttribute("aria-checked", String(on));
+        });
+      syncChatComposer();
+      chatText.focus();
+    };
+  });
+
+async function submitChat() {
+  if (pending) {
+    toast("已有一个任务正在生成，请等待完成。", "warn");
     return;
   }
-  selectedRun = id;
+  if (!sessionId || !session) return;
+  const text = chatText.value.trim();
+  if (!text) {
+    chatText.focus();
+    return;
+  }
+  const sid = sessionId;
+  const mode = chatMode;
+  const body = { message: text, chat_mode: mode, progress_id: crypto.randomUUID() };
+  const choice = choicePayload(body);
+  const nextRev = (session.revision || 1) + 1;
+  const card = pendingCard(mode === "ask");
+  if (choice.mode === "role_routing" && status?.role_models) card.mon.roleModels = status.role_models;
+  pending = {
+    kind: "chat",
+    sessionId: sid,
+    title: session.title,
+    userNode: userBubble(text, [
+      [mode === "ask" ? "问答" : "改板 → v" + nextRev, "accent"],
+      [choiceModelLabel(choice), ""],
+    ]),
+    cardNode: card.node,
+    mon: card.mon,
+  };
+  chatText.value = "";
+  renderChat();
+  setSending(true);
+  renderRuns();
+  try {
+    const r = await runTracked(card.mon, body.progress_id, () =>
+      api("/api/runs/" + encodeURIComponent(sid) + "/chat", "POST", body),
+    );
+    pending = null;
+    if (sessionId === sid && inChat()) {
+      session = r;
+      if (mode !== "ask") {
+        paneRev = r.revision;
+        paneTab = r.ok ? "sch" : "metrics";
+        if (!narrowPane()) paneOpen = true;
+      }
+      renderChat();
+      syncChrome();
+    } else {
+      toast("「" + r.title + "」已" + (mode === "ask" ? "回答" : "更新至 v" + r.revision), "ok", [
+        ["查看", () => openSession(sid)],
+      ]);
+    }
+    await loadRuns();
+  } catch (e) {
+    pending = null;
+    updateMonitor(card.mon, null, [], "failed");
+    card.mon.msg.textContent = "已中止 · " + e.message;
+    if (sessionId === sid && inChat() && card.node.isConnected) {
+      const retry = el("div", undefined, "abort-card");
+      retry.append(el("strong", "本轮请求失败"), el("p", e.message));
+      const again = btn("恢复输入内容", "btn sm", "edit");
+      again.onclick = () => {
+        chatText.value = text;
+        syncChatComposer();
+        chatText.focus();
+      };
+      retry.append(again);
+      card.node.after(retry);
+      scrollChatToEnd();
+    }
+    renderRuns();
+  } finally {
+    setSending(false);
+  }
+}
+
+async function openSession(id) {
+  closeMenus();
+  if (id === "__pending__") {
+    showPendingNew();
+    return;
+  }
+  sessionId = id;
   renderRuns();
   try {
     const r = await api("/api/runs/" + encodeURIComponent(id));
-    if (selectedRun !== id) return;
-    const summary = runsCache.find((x) => x.id === id);
-    const v = buildRunView({
-      wish_text: r.wish_text || summary?.wish_text || summary?.title || id,
-      style_preset: r.style_preset,
-      model: summary?.model,
-      vendor: summary?.vendor,
-      mode_label: summary?.provider === "role_routing" ? "五角色协同" : "",
-    });
-    v.runId = id;
-    finishRunView(v, r);
-    mountRunView(v, summary?.title || String(r.wish_text || id).slice(0, 22));
+    if (sessionId !== id) return;
+    session = r;
+    paneRev = r.revision;
+    paneTab = r.ok ? "sch" : "metrics";
+    paneOpen = narrowPane() ? false : panePref;
+    syncChoiceFromSession(r);
+    showView("wish");
+    setWishMode("chat");
+    renderChat();
+    renderRuns();
   } catch (e) {
     notice(e.message, "bad");
+    sessionId = null;
     await loadRuns();
   }
 }
+function syncChoiceFromSession(r) {
+  const sel = $("model-choice");
+  if (sel.dataset.user === "1") return;
+  let value = "";
+  if (r.provider === "single" && r.provider_info?.profile)
+    value = "single:" + JSON.stringify({ profile: r.provider_info.profile, model: r.provider_info.model });
+  else if (["mock", "active", "role_routing"].includes(r.provider)) value = "mode:" + r.provider;
+  const opt = [...sel.options].find((o) => o.value === value && !o.disabled);
+  if (opt) {
+    sel.value = value;
+    syncModelLabels();
+  }
+}
 
-/* ------------------------------------------------------------------ history */
+/* ------------------------------------------------------------------ workspace list */
 async function loadRuns() {
   try {
     runsCache = (await api("/api/runs")).runs || [];
   } catch {
     /* keep the last known list */
   }
+  if (session) {
+    const fresh = runsCache.find((r) => r.id === session.id);
+    if (fresh) Object.assign(session, { title: fresh.title, pinned: fresh.pinned, tags: fresh.tags, note: fresh.note });
+  }
   renderRuns();
+  syncChrome();
 }
-function runItem(title, timeText, dotCls, selected, onClick, tip) {
-  const li = el("li");
-  const b = btn("", "run-item" + (selected ? " on" : ""));
-  if (selected) b.setAttribute("aria-current", "true");
-  b.title = tip || title;
+function sessionItem(r) {
+  const li = el("li", undefined, "run-li");
+  const selected = inChat() && sessionId === r.id;
+  const row = el("div", undefined, "run-row" + (selected ? " on" : ""));
+  const main = btn("", "run-item");
+  if (selected) main.setAttribute("aria-current", "true");
+  main.title = [r.title, r.wish_text, r.note].filter(Boolean).join("\n");
+  const top = el("span", undefined, "run-top");
+  if (r.pinned) top.append(el("span", "📌", "run-pin"));
+  top.append(el("span", r.title || "未命名设计", "run-title ellipsis"));
+  const running = pending && pending.sessionId === r.id;
   const meta = el("span", undefined, "run-meta");
-  meta.append(el("span", undefined, "dot " + dotCls), el("span", timeText));
-  b.append(el("span", title, "run-title ellipsis"), meta);
-  b.onclick = onClick;
-  li.append(b);
+  meta.append(
+    el("span", undefined, "dot " + (running ? "live" : r.ok ? "ok" : "bad")),
+    el("span", running ? "生成中" : ago(r.updated_at || r.created_at)),
+  );
+  top.append(meta);
+  main.append(top);
+  if ((r.tags || []).length || r.note) {
+    const sub = el("span", undefined, "run-sub");
+    for (const t of r.tags || []) sub.append(el("span", t, "mini-tag"));
+    if (r.note) sub.append(el("span", r.note, "run-note ellipsis"));
+    main.append(sub);
+  }
+  main.onclick = () => openSession(r.id);
+  const more = btn("", "run-more");
+  more.setAttribute("aria-label", "会话操作：" + (r.title || ""));
+  more.setAttribute("aria-haspopup", "menu");
+  more.append(icon("dots"));
+  more.onclick = (e) => {
+    e.stopPropagation();
+    const rect = more.getBoundingClientRect();
+    openSessionMenu(r, rect.left, rect.bottom + 4);
+  };
+  row.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    openSessionMenu(r, e.clientX, e.clientY);
+  });
+  row.append(main, more);
+  li.append(row);
   return li;
 }
 function renderRuns() {
   const q = $("run-search").value.trim().toLowerCase();
-  const list = $("run-list");
   const items = [];
-  if (job && !q)
-    items.push(runItem(job.title, "生成中", "live", displayed === job.view, () => openRun("__job__"), job.title));
+  if (pending?.kind === "wish" && !q && !runFilter) {
+    const li = el("li", undefined, "run-li");
+    const row = el("div", undefined, "run-row" + (inChat() && sessionId === null ? " on" : ""));
+    const main = btn("", "run-item");
+    const top = el("span", undefined, "run-top");
+    const meta = el("span", undefined, "run-meta");
+    meta.append(el("span", undefined, "dot live"), el("span", "生成中"));
+    top.append(el("span", pending.title, "run-title ellipsis"), meta);
+    main.append(top);
+    main.onclick = () => openSession("__pending__");
+    row.append(main);
+    li.append(row);
+    items.push(li);
+  }
   for (const r of runsCache) {
-    const hay = (r.title + " " + r.wish_text + " " + r.model).toLowerCase();
+    const hay = [r.title, r.wish_text, (r.tags || []).join(" "), r.note].join(" ").toLowerCase();
     if (q && !hay.includes(q)) continue;
-    const tip =
-      r.wish_text + "\n" + (r.ok ? "✓ 通过" : "✕ 中止") + " · " + r.model + " · " + fmtMs(r.elapsed_ms);
-    items.push(
-      runItem(r.title, ago(r.created_at), r.ok ? "ok" : "bad", selectedRun === r.id, () => openRun(r.id), tip),
-    );
+    if (runFilter === "__pinned__" && !r.pinned) continue;
+    if (runFilter && runFilter !== "__pinned__" && !(r.tags || []).includes(runFilter)) continue;
+    items.push(sessionItem(r));
   }
   if (!items.length)
-    items.push(el("li", q ? "没有匹配的设计记录" : "新建一条硬件需求开始设计", "run-empty"));
-  list.replaceChildren(...items);
+    items.push(el("li", q || runFilter ? "没有匹配的会话" : "新建一条硬件需求开始设计", "run-empty"));
+  $("run-list").replaceChildren(...items);
+  const chip = $("run-filter-chip");
+  chip.hidden = !runFilter;
+  if (runFilter) {
+    const clear = btn("", "chip-x");
+    clear.setAttribute("aria-label", "清除筛选");
+    clear.append(icon("x"));
+    clear.onclick = () => {
+      runFilter = "";
+      renderRuns();
+    };
+    chip.replaceChildren(
+      el("span", "筛选：" + (runFilter === "__pinned__" ? "📌 置顶" : runFilter)),
+      clear,
+    );
+  }
 }
 $("search-toggle").onclick = () => {
   const box = $("run-search");
@@ -972,7 +1722,220 @@ $("search-toggle").onclick = () => {
 $("run-search").oninput = renderRuns;
 setInterval(renderRuns, 30000);
 
-/* ------------------------------------------------------------------ delivery */
+/* floating menus */
+let menuRun = null;
+function closeMenus() {
+  $("session-menu").hidden = true;
+  $("tag-filter-menu").hidden = true;
+  $("tag-filter-btn").setAttribute("aria-expanded", "false");
+}
+function placeMenu(menu, x, y) {
+  menu.hidden = false;
+  const w = menu.offsetWidth,
+    h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";
+  menu.style.top = Math.max(8, Math.min(y, innerHeight - h - 8)) + "px";
+}
+function openSessionMenu(r, x, y) {
+  closeMenus();
+  menuRun = r;
+  const menu = $("session-menu");
+  menu.querySelector('[data-act="pin"] span').textContent = r.pinned ? "取消置顶" : "置顶";
+  placeMenu(menu, x, y);
+  menu.querySelector("button").focus();
+}
+document.addEventListener("click", (e) => {
+  if (!$("session-menu").contains(e.target) && !$("tag-filter-menu").contains(e.target)) closeMenus();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMenus();
+});
+$("scroll").addEventListener("scroll", closeMenus, { passive: true });
+$("session-menu")
+  .querySelectorAll("[data-act]")
+  .forEach((b) => {
+    b.onclick = () => {
+      const r = menuRun;
+      closeMenus();
+      if (!r) return;
+      const act = b.dataset.act;
+      if (act === "pin") togglePin(r);
+      else if (act === "rename") openRename(r);
+      else if (act === "tags") openTags(r);
+      else if (act === "delete") openDelete(r);
+    };
+  });
+$("tag-filter-btn").onclick = (e) => {
+  e.stopPropagation();
+  const menu = $("tag-filter-menu");
+  if (!menu.hidden) return closeMenus();
+  closeMenus();
+  const counts = new Map();
+  for (const r of runsCache) for (const t of r.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
+  const pinned = runsCache.filter((r) => r.pinned).length;
+  const option = (value, label, count) => {
+    const b = btn("", "menu-item" + (runFilter === value ? " on" : ""));
+    b.setAttribute("role", "menuitemradio");
+    b.setAttribute("aria-checked", String(runFilter === value));
+    b.append(el("span", label, "ellipsis"));
+    if (count !== undefined) b.append(el("small", String(count)));
+    b.onclick = () => {
+      runFilter = value;
+      closeMenus();
+      renderRuns();
+    };
+    return b;
+  };
+  const items = [option("", "全部会话", runsCache.length), option("__pinned__", "📌 仅看置顶", pinned)];
+  if (counts.size) items.push(el("div", "标签", "menu-label"));
+  for (const [t, n] of [...counts].sort((a, b) => b[1] - a[1])) items.push(option(t, "🏷 " + t, n));
+  menu.replaceChildren(...items);
+  const rect = e.currentTarget.getBoundingClientRect();
+  placeMenu(menu, rect.left, rect.bottom + 4);
+  e.currentTarget.setAttribute("aria-expanded", "true");
+};
+
+/* session edits */
+async function patchSession(id, changes) {
+  const r = await api("/api/runs/" + encodeURIComponent(id), "PATCH", changes);
+  if (session && session.id === id) Object.assign(session, r.run);
+  await loadRuns();
+  return r.run;
+}
+async function togglePin(r) {
+  try {
+    await patchSession(r.id, { pinned: !r.pinned });
+    toast(r.pinned ? "已取消置顶" : "已置顶「" + r.title + "」", "ok");
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+}
+document.querySelectorAll("dialog [data-close]").forEach((b) => {
+  b.onclick = () => b.closest("dialog").close();
+});
+let editRun = null;
+function openRename(r) {
+  editRun = r;
+  $("rename-input").value = r.title || "";
+  $("rename-error").textContent = "";
+  $("rename-dialog").showModal();
+  $("rename-input").select();
+}
+$("rename-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const title = $("rename-input").value.trim();
+  if (!title) {
+    $("rename-error").textContent = "标题不能为空";
+    return;
+  }
+  try {
+    await patchSession(editRun.id, { title });
+    $("rename-dialog").close();
+  } catch (err) {
+    $("rename-error").textContent = err.message;
+  }
+};
+$("topbar-title").addEventListener("dblclick", () => {
+  if (inChat() && session) openRename(session);
+});
+let tagDraft = [];
+function renderTagEditor() {
+  $("quick-tags").replaceChildren(
+    ...QUICK_TAGS.map((t) => {
+      const on = tagDraft.includes(t);
+      const b = btn((on ? "✓ " : "") + t, "quick-tag" + (on ? " on" : ""));
+      b.setAttribute("aria-pressed", String(on));
+      b.onclick = () => {
+        if (on) tagDraft = tagDraft.filter((x) => x !== t);
+        else if (tagDraft.length < 8) tagDraft.push(t);
+        else $("tags-error").textContent = "最多 8 个标签";
+        renderTagEditor();
+      };
+      return b;
+    }),
+  );
+  const custom = tagDraft.filter((t) => !QUICK_TAGS.includes(t));
+  $("custom-tags").replaceChildren(
+    ...custom.map((t) => {
+      const chip = el("span", undefined, "ref-chip");
+      chip.append(el("span", t, "ellipsis"));
+      const x = btn("", "ref-chip-x");
+      x.setAttribute("aria-label", "移除标签 " + t);
+      x.append(icon("x"));
+      x.onclick = () => {
+        tagDraft = tagDraft.filter((v) => v !== t);
+        renderTagEditor();
+      };
+      chip.append(x);
+      return chip;
+    }),
+  );
+}
+function openTags(r) {
+  editRun = r;
+  tagDraft = [...(r.tags || [])];
+  $("note-input").value = r.note || "";
+  $("tag-input").value = "";
+  $("tags-error").textContent = "";
+  renderTagEditor();
+  $("tags-dialog").showModal();
+}
+$("tag-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault();
+  const t = $("tag-input").value.trim();
+  if (!t) return;
+  if (t.length > 20) {
+    $("tags-error").textContent = "单个标签最多 20 个字符";
+    return;
+  }
+  if (!tagDraft.includes(t)) {
+    if (tagDraft.length >= 8) {
+      $("tags-error").textContent = "最多 8 个标签";
+      return;
+    }
+    tagDraft.push(t);
+  }
+  $("tag-input").value = "";
+  $("tags-error").textContent = "";
+  renderTagEditor();
+});
+$("tags-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const pendingTag = $("tag-input").value.trim();
+  if (pendingTag && !tagDraft.includes(pendingTag) && tagDraft.length < 8 && pendingTag.length <= 20)
+    tagDraft.push(pendingTag);
+  try {
+    await patchSession(editRun.id, { tags: tagDraft, note: $("note-input").value.trim() });
+    $("tags-dialog").close();
+    toast("标注已保存", "ok");
+  } catch (err) {
+    $("tags-error").textContent = err.message;
+  }
+};
+function openDelete(r) {
+  editRun = r;
+  $("delete-text").textContent = "确定删除会话「" + (r.title || "未命名设计") + "」？会话将从工作区移除。";
+  $("delete-files").checked = false;
+  $("delete-error").textContent = "";
+  $("delete-dialog").showModal();
+}
+$("delete-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const r = editRun;
+  const files = $("delete-files").checked;
+  try {
+    await api("/api/runs/" + encodeURIComponent(r.id) + "?delete_files=" + (files ? "1" : "0"), "DELETE");
+    $("delete-dialog").close();
+    if (sessionId === r.id) newDesign(false);
+    await loadRuns();
+    toast("已删除「" + r.title + "」" + (files ? "及本地工程文件夹" : ""), "ok");
+  } catch (err) {
+    $("delete-error").textContent = err.message;
+  }
+};
+
+/* ------------------------------------------------------------------ lightbox */
 const lightbox = $("lightbox");
 let zoom = 1;
 function setZoom(value) {
@@ -1003,64 +1966,6 @@ function openLightbox(title, src) {
   setZoom(1);
   lightbox.showModal();
 }
-
-function deliveryActions(r) {
-  const bar = el("div", undefined, "delivery-actions");
-  const msg = el("span", undefined, "action-status");
-  msg.setAttribute("role", "status");
-  const open = btn("在嘉立创EDA中打开工程", "btn primary", "open");
-  open.onclick = async () => {
-    open.disabled = true;
-    msg.className = "action-status";
-    msg.textContent = "正在调用本机嘉立创EDA…";
-    try {
-      await api("/api/open-project", "POST", { project_dir: r.project_dir });
-      msg.textContent = "已在嘉立创EDA中打开工程";
-      msg.classList.add("ok");
-    } catch (e) {
-      msg.textContent = e.message;
-      msg.classList.add("bad");
-    } finally {
-      open.disabled = false;
-    }
-  };
-  const download = el("a", undefined, "btn");
-  download.append(icon("download"), document.createTextNode("下载 .eprj3 工程包"));
-  download.href = "/api/download-project?id=" + encodeURIComponent(r.run_id);
-  download.download = "";
-  const copy = btn("复制工程路径", "btn", "copy");
-  copy.onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(r.project_dir);
-      msg.className = "action-status ok";
-      msg.textContent = "已复制：" + r.project_dir;
-    } catch {
-      msg.className = "action-status";
-      msg.textContent = r.project_dir;
-    }
-  };
-  bar.append(open, download, copy);
-  if (r.delivery?.mode === "native") {
-    const manufacture = btn("导出制造文件", "btn", "download");
-    manufacture.onclick = async () => {
-      manufacture.disabled = true;
-      msg.textContent = "正在导出 BOM、Gerber、贴片坐标和 STEP…";
-      try {
-        const result = await api("/api/export-mfg", "POST", {run_id: r.run_id});
-        msg.textContent = "制造文件已保存至 " + result.directory;
-        if (result.step_scope === "board_only") msg.textContent += "（STEP 仅含板体）";
-      } catch (e) {
-        msg.textContent = e.message;
-      } finally {
-        manufacture.disabled = false;
-      }
-    };
-    bar.append(manufacture);
-  }
-  msg.textContent = (r.warnings || []).join(" ");
-  bar.append(msg);
-  return bar;
-}
 function kpi(label, value, unit) {
   const card = el("div", undefined, "kpi");
   const v = el("div", undefined, "kpi-value mono");
@@ -1074,108 +1979,6 @@ function sectionTitle(text, extra) {
   h.append(el("h3", text));
   if (extra) h.append(extra);
   return h;
-}
-function showDelivery(d, r) {
-  const report = r.critic_report || { summary_by_severity: {}, findings_by_designator: {} };
-  d.replaceChildren();
-  if (r.ok && r.project_dir) {
-    const ready = el("div", undefined, "ready-card");
-    const txt = el("div");
-    txt.append(
-      el("strong", "工程已交付"),
-      el("span", "解压后在嘉立创EDA专业版中打开 " + String(r.artifacts?.eprj3 || "").split(/[\\/]/).pop(), "muted"),
-    );
-    if (r.saved_root || r.project_dir)
-      txt.append(el("span", "已保存至 " + (r.project_dir || r.saved_root), "mono-path ready-path"));
-    ready.append(el("span", "✓", "ready-mark"), txt);
-    d.append(ready, deliveryActions(r));
-    if (r.open_warning) d.append(el("p", r.open_warning, "inline-warn"));
-  } else if (!r.ok) {
-    const failed = (r.traces || []).filter((t) => t.status === "failed");
-    const reason = failed.length
-      ? failed.map((t) => t.agent + "：" + t.summary).join("；")
-      : "Critic 退出码 " + report.exit_code + "，未通过交付审查。";
-    d.append(abortCard(reason, r.wish_text));
-  }
-
-  const gallery = el("div", undefined, "gallery");
-  for (const [key, title] of [
-    ["sch_preview", "原理图预览"],
-    ["pcb_preview", "PCB 布局预览"],
-    ["enclosure_preview", "板壳叠加预览"],
-  ]) {
-    if (!r.previews?.[key]) continue;
-    const fig = el("figure", undefined, "preview");
-    const head = el("figcaption");
-    head.append(el("span", title), icon("expand"));
-    const frame = btn("", "preview-frame");
-    frame.setAttribute("aria-label", "放大查看" + title);
-    const img = el("img");
-    img.src = r.previews[key];
-    img.alt = title;
-    img.loading = "lazy";
-    frame.append(img);
-    frame.onclick = () => openLightbox(title, img.src);
-    fig.append(head, frame);
-    gallery.append(fig);
-  }
-  if (gallery.children.length) d.append(sectionTitle("设计预览"), gallery);
-
-  const metrics = r.metrics || {};
-  const sev = report.summary_by_severity || {};
-  const kpis = el("div", undefined, "kpis");
-  if (metrics.overall_score != null) {
-    kpis.append(
-      kpi("布局评分", Number(metrics.overall_score).toFixed(1)),
-      kpi("飞线总长", Math.round(Number(metrics.total_ratline_length_mm) || 0), "mm"),
-      kpi("预计交叉", String(metrics.estimated_ratline_crossings ?? "—")),
-    );
-  }
-  const critic = el("div", undefined, "kpi critic");
-  const badges = el("div", undefined, "sev-row");
-  for (const s of ["P0", "P1", "P2", "P3"]) {
-    const n = sev[s] ?? 0;
-    badges.append(el("span", s + ":" + n, "sev " + s.toLowerCase() + (n ? " hit" : "")));
-  }
-  critic.append(el("div", "Critic E0–E6 审查", "kpi-label"), badges);
-  kpis.append(critic);
-  d.append(sectionTitle("布局指标与审查"), kpis);
-
-  const findings = Object.entries(report.findings_by_designator || {}).flatMap(([ref, items]) =>
-    items.map((i) => [ref, el("span", i.severity, "sev " + String(i.severity).toLowerCase() + " hit"), i.code, i.message]),
-  );
-  if (findings.length) d.append(table(["器件", "等级", "规则", "说明"], findings));
-  const notes = [...(report.title_block_intrusions || []), ...(report.llm_review_notes || [])];
-  if (notes.length) {
-    const ul = el("ul", undefined, "notes");
-    notes.forEach((n) => ul.append(el("li", String(n))));
-    d.append(ul);
-  }
-
-  const links = el("div", undefined, "files");
-  Object.entries(r.previews || {}).forEach(([name, url]) => {
-    const a = el("a", undefined, "file-link");
-    a.append(icon("file"), document.createTextNode(name));
-    a.href = url;
-    a.target = "_blank";
-    a.rel = "noopener";
-    links.append(a);
-  });
-  if (links.children.length) d.append(sectionTitle("产物文件"), links);
-  const paths = [
-    ["保存目录", r.saved_root],
-    ["工程目录", r.project_dir],
-    ["输出目录", r.output_dir],
-  ].filter(([, value]) => value);
-  if (paths.length) {
-    const dl = el("dl", undefined, "paths");
-    for (const [label, value] of paths) {
-      const row = el("div", undefined, "path-row");
-      row.append(el("dt", label), el("dd", value, "mono-path"));
-      dl.append(row);
-    }
-    d.append(sectionTitle("本地保存位置"), dl);
-  }
 }
 function abortCard(reason, wishText) {
   const card = el("div", undefined, "abort-card");
@@ -1191,9 +1994,6 @@ function abortCard(reason, wishText) {
   row.append(again, switchP);
   card.append(row);
   return card;
-}
-function showError(d, message, wishText) {
-  d.replaceChildren(abortCard("生成请求失败：" + message, wishText));
 }
 
 /* ------------------------------------------------------------------ settings */
@@ -1550,6 +2350,7 @@ function renderModelSelector() {
       el("strong", p.profile, "ellipsis"),
     );
     if (p.vendor && p.vendor !== p.profile) title.append(el("small", p.vendor));
+    if (p.note) title.append(el("small", "· " + p.note, "ms-note ellipsis"));
     if (p.is_active) title.append(el("span", "当前激活", "badge ok"));
     title.append(el("span", models.length + " 个模型", "ms-count"));
     const grid = el("div", undefined, "ms-models");
