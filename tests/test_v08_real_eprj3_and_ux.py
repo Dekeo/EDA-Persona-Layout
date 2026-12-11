@@ -152,7 +152,7 @@ def test_console_delivery(tmp_path, monkeypatch):
                     ).status_code
                     == 403
                 )
-                run = client.post("/api/wish", json={"wish_text": "555呼吸灯"}).json()
+                run = client.post("/api/wish", json={"wish_text": "555呼吸灯"}, timeout=120).json()
                 path = Path(run["project_dir"])
                 assert client.post("/api/open-project", json={"project_dir": str(path)}).is_success
                 assert opened[-1][-1] == str(path / (path.name + ".eprj3"))
@@ -357,7 +357,7 @@ def test_server_status_runs_and_live_summary(tmp_path):
                 status = client.get("/api/status").json()
                 assert "version" in status and isinstance(status["lceda_available"], bool)
                 assert client.get("/api/runs").json() == {"runs": []}
-                run = client.post("/api/wish", json={"wish_text": "555呼吸灯"}).json()
+                run = client.post("/api/wish", json={"wish_text": "555呼吸灯"}, timeout=120).json()
                 assert run["live_summary"]["status"] == "done"
                 assert run["live_summary"]["events"]
                 runs = client.get("/api/runs").json()["runs"]

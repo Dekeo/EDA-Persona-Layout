@@ -156,6 +156,8 @@ def _pack_sheet(
     profile: StyleProfile,
     geometry: dict[str, dict[str, Pin]],
     extents: dict[str, tuple[float, float]],
+    *,
+    native_stubs=False,
 ) -> dict[str, BBox]:
     grid = profile.grid_mm
 
@@ -177,7 +179,7 @@ def _pack_sheet(
     vertical = profile.signal_flow == "top_to_bottom"
     stub_lengths: dict[str, float] = defaultdict(float)
     for net in design.nets:
-        length = _stub_length(net.net_name, profile)
+        length = profile.min_pin_stub_mm if native_stubs else _stub_length(net.net_name, profile)
         for ref, _ in net.nodes:
             stub_lengths[ref] = max(stub_lengths[ref], length)
     gap = units(profile.module_gap_mm)
@@ -367,11 +369,11 @@ def _effective_profile(profile, factor):
     )
 
 
-def _place(design, profile, geometry, extents):
+def _place(design, profile, geometry, extents, *, native_stubs=False):
     _group_general(design)
     for factor in (1.0, 0.8, 0.6, 0.4):
         effective = _effective_profile(profile, factor)
-        boxes = _pack_sheet(design, effective, geometry, extents)
+        boxes = _pack_sheet(design, effective, geometry, extents, native_stubs=native_stubs)
         if boxes is not None:
             design.metadata["schematic_spacing_factor"] = factor
             return boxes

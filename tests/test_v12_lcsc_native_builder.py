@@ -190,7 +190,9 @@ def test_transactional_offline_fallback(tmp_path, monkeypatch, installed):
     workflow = orchestrator.HardwareWorkflowOrchestrator(UnifiedLLMClient(resolve_provider("mock")))
     result = workflow.run_wish(DesignBrief(wish_text="555"), tmp_path, on_event=events.append)
     assert result.ok and result.delivery["mode"] == "offline"
-    assert ("UNSUPPORTED" if installed else "未检测") in result.warnings[0]
+    assert ("UNSUPPORTED" if installed else "未检测") in result.delivery["fallback_reason"]
+    assert result.delivery["fallback_reason"] in result.warnings[0]
+    assert result.delivery["track_segments"] > 0
     assert (
         json.loads((tmp_path / "workflow_trace.json").read_bytes())["warnings"] == result.warnings
     )
@@ -218,7 +220,7 @@ def test_case01_live_native(tmp_path):
     assert set(evidence["lcsc_resolution"]) == refs
     assert all(p["lcsc_id"].startswith("C") for p in evidence["lcsc_resolution"].values())
     assert evidence["format_errors"] == 0 and isinstance(evidence["erc"], list)
-    assert not any(finding["type"] in {"error", "fatal"} for finding in evidence["erc"])
+    assert not evidence["erc"]
     assert 4 <= evidence["module_count"] <= 6 and evidence["direct_links"] > 0
     assert evidence["nc_pins"] > 0 and evidence["official_svg"]
     assert evidence["track_segments"] > 0 and evidence["via_count"] > 0
@@ -230,3 +232,17 @@ def test_case01_live_native(tmp_path):
     saved = Eprj3IO.read(project)
     assert {c.designator for c in saved.components} == {c.designator for c in d.components}
     assert not saved.find_pcb_overlaps()
+    pcb = parse_document_blocks(next(project.rglob("*.epcb2")).read_text("utf8"))[-1]
+    assert any(
+        line["layerId"] in (1, 2)
+        and abs(line["endX"] - line["startX"]) > 0.01
+        and abs(line["endX"] - line["startX"]) == pytest.approx(abs(line["endY"] - line["startY"]))
+        for _, line in pcb.active("LINE")
+    )
+    colors = {b["layerType"]: b["activeColor"] for _, b in pcb.active("LAYER")}
+    assert [colors[k] for k in ("TOP", "BOTTOM", "TOP_SILK", "OUTLINE")] == [
+        "#FF0000",
+        "#0055FF",
+        "#FFFF00",
+        "#FF00FF",
+    ]

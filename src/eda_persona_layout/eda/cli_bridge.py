@@ -177,19 +177,15 @@ class LcedaCliBridge:
         if source:
             pcb = json.dumps(source.main("PCB").uuid)
             guard = f"""
-await eda.dmt_Project.waitForReady();
 const target = {pcb};
-if ((await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid !== target) {{
-    for (let attempt = 0; attempt < 40; attempt++) {{
-        const boards = await eda.dmt_Pcb.getAllPcbsInfo();
-        if (boards?.some(board => board.uuid === target)) {{
-            await eda.dmt_EditorControl.openDocument(target);
-            break;
-        }}
-        await new Promise(resolve => setTimeout(resolve, 500));
-    }}
+let tab;
+for (let attempt = 0; attempt < 40 && !tab; attempt++) {{
+    tab = await eda.dmt_EditorControl.openDocument(target);
+    if (!tab) await new Promise(resolve => setTimeout(resolve, 500));
 }}
-if ((await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid !== target)
+if (!tab || !await eda.dmt_EditorControl.activateDocument(tab) ||
+    !await eda.dmt_EditorControl.waitForDocumentReady(tab) ||
+    (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid !== target)
     throw new Error('Could not open target PCB tab');
 """
 

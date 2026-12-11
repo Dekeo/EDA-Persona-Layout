@@ -83,6 +83,7 @@ class EnclosureProfile(Model):
 
 
 NATIVE_COURTYARD_MM = 1.2
+SOLDER_CLEARANCE_MM = 1.8
 
 
 class PlacementConstraintSet(Model):

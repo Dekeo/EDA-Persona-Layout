@@ -13,7 +13,12 @@ from typing import Any
 from pydantic import Field
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
-from .constraints import NATIVE_COURTYARD_MM, EnclosureProfile, PlacementConstraintSet
+from .constraints import (
+    NATIVE_COURTYARD_MM,
+    SOLDER_CLEARANCE_MM,
+    EnclosureProfile,
+    PlacementConstraintSet,
+)
 from .extractor import ConstraintExtractor
 from .metrics import (
     EPS,
@@ -502,7 +507,16 @@ class _Packing:
                 for a, neighbors in self.groups.items()
                 for b, limit, _, _ in neighbors
             )
-            return length + 1.5 * crossings + tightness
+            crowding = (
+                sum(
+                    max(0.0, 1.5 - box_gap(self.boxes[a], self.boxes[b])) ** 2
+                    for a, b in combinations(self.boxes, 2)
+                    if self.parts[a].layer == self.parts[b].layer
+                )
+                if self.space < 1.5
+                else 0.0
+            )
+            return length + 1.5 * crossings + tightness + 12 * crowding
 
         score = cost()
         movable = sorted(self.parts.keys() - self.holes.keys() - self.edges.keys() - self.ui)
@@ -551,10 +565,31 @@ class PhysicsEnclosurePlacer:
         )
         if enclosure is not None and constraints is not None:
             rules.enclosure = enclosure.model_copy(deep=True)
+        floor = rules.min_component_clearance_mm
         if design.metadata.get("lcsc_resolution"):
-            rules.min_component_clearance_mm = max(
-                rules.min_component_clearance_mm, 2 * NATIVE_COURTYARD_MM
+            floor = max(floor, 2 * NATIVE_COURTYARD_MM)
+        # Keep the DFM floor for constrained enclosures, prefer hand-solderable spacing.
+        explicit = (
+            constraints is not None and "min_component_clearance_mm" in constraints.model_fields_set
+        )
+        explicit = explicit or design.dfm.min_component_clearance_mm != 0.25
+        target = floor if explicit and floor < 1.5 else SOLDER_CLEARANCE_MM
+        levels = [floor] if target == floor else [max(floor, n) for n in (target, 1.2, 0.8, floor)]
+        attempts = 0
+        for gap in dict.fromkeys(levels):
+            rules.min_component_clearance_mm = gap
+            result = PhysicsEnclosurePlacer._solve_at_clearance(
+                design, rules, seed, allow_dual_side_fallback
             )
+            attempts += result.solver_stats["attempts"]
+            result.solver_stats.update(effective_clearance_mm=gap, attempts=attempts)
+            if result.feasible:
+                break
+        return result
+
+    @staticmethod
+    def _solve_at_clearance(design, rules, seed, allow_dual_side_fallback):
+        rules = rules.model_copy(deep=True)
         reasons, area, available, movable, size = _preflight(design, rules)
         stats = {
             "seed": seed,

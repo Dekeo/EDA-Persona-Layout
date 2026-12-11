@@ -91,15 +91,7 @@ def _device(title, symbol, fields):
     return block
 
 
-def _footprint(c, numbers, prefix):
-    block = _document("FOOTPRINT")
-    ed = _Editor(block)
-    ed.add("META", {"title": c.package, "description": "", "tags": []}, "META")
-    ed.add(
-        "CANVAS",
-        {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5},
-        "CANVAS",
-    )
+def _pad_geometry(c, numbers):
     w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
     mounting = c.role == "mounting_hole"
     header = any(tag in c.package.upper() for tag in ("HEADER", "TH1", "THT", "DIP", "HDR"))
@@ -123,6 +115,52 @@ def _footprint(c, numbers, prefix):
             x = (-1 if left else 1) * w * 0.40
             y = ((count - 1) / 2 - row) * h / count
             pw, ph, drill = w * 0.25, h / count * 0.65, 0
+        yield num, x, y, pw, ph, drill
+
+
+def offline_routing_pads(design):
+    from ..core.units import oriented_offset, pcb_mil_to_mm
+    from ..placement.autorouter import Pad
+
+    nets = defaultdict(dict)
+    for net in design.nets:
+        for ref, number in net.nodes:
+            nets[ref][number] = net.net_name
+    pads = []
+    for c in design.components:
+        if c.role == "mounting_hole":
+            continue
+        names = dict.fromkeys([p.number for p in c.pins] + list(nets[c.designator]))
+        for num, x, y, w, h, drill in _pad_geometry(c, names):
+            dx, dy = oriented_offset(pcb_mil_to_mm(x), pcb_mil_to_mm(y), c.pcb_rotation, c.layer)
+            if c.pcb_rotation in (90, 270):
+                w, h = h, w
+            pads.append(
+                Pad(
+                    c.designator,
+                    num,
+                    nets[c.designator].get(num),
+                    (c.pcb_pos.x + dx, c.pcb_pos.y + dy),
+                    pcb_mil_to_mm(w),
+                    pcb_mil_to_mm(h),
+                    (1, 2) if drill else (1 if c.layer == "top" else 2,),
+                )
+            )
+    return pads
+
+
+def _footprint(c, numbers, prefix):
+    block = _document("FOOTPRINT")
+    ed = _Editor(block)
+    ed.add("META", {"title": c.package, "description": "", "tags": []}, "META")
+    ed.add(
+        "CANVAS",
+        {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5},
+        "CANVAS",
+    )
+    mounting = c.role == "mounting_hole"
+    w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
+    for i, (num, x, y, pw, ph, drill) in enumerate(_pad_geometry(c, numbers)):
         ed.add(
             "PAD",
             dict(
@@ -175,7 +213,7 @@ def _footprint(c, numbers, prefix):
                 "polyType": "NORMAL",
             },
         )
-    if nums and not mounting:
+    if numbers and not mounting:
         ed.add(
             "POLY",
             {"layerId": 3, "width": 2, "path": ["CIRCLE", -x, y + 4, 2, 1], "polyType": "NORMAL"},

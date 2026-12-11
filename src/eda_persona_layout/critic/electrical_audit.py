@@ -128,6 +128,78 @@ def run_electrical_audit(
             )
         )
 
+    electrical_pins = {
+        (c.designator, p.number): (c, p)
+        for c in design.components
+        if c.role != "mounting_hole" and not re.fullmatch(r"H\d+", c.designator, re.IGNORECASE)
+        for p in c.pins
+        if not re.fullmatch(
+            r"NC\d*|NO[_ -]?CONNECT|MECH(?:ANICAL)?|SHELL|SHIELD", p.name, re.IGNORECASE
+        )
+    }
+    for net in design.nets:
+        if re.fullmatch(r"(?:NC|NO[_ -]?CONNECT|TP|H)[_ -]?\d*", net.net_name, re.IGNORECASE):
+            continue
+        nodes = electrical_pins.keys() & net.nodes
+        if len(nodes) != 1:
+            continue
+        ref, number = nodes.pop()
+        if re.fullmatch(r"TP\d+", ref, re.IGNORECASE):
+            continue
+        c, pin = electrical_pins[ref, number]
+        hint = "Connect the intended return or signal, or explicitly mark the pin NC"
+        if pin.name.upper() == "TEMP" and "TP4056" in c.name.upper():
+            hint = "无 NTC 热敏电阻时，将 TP4056 的 TEMP 接到 GND"
+        flag(
+            "E7_DANGLING_SINGLE_PIN_NET",
+            "P1",
+            [ref],
+            [net.net_name],
+            f"{ref}.{number} is the only terminal on {net.net_name}",
+            hint,
+        )
+
+    sink_nets = {
+        circuit.pins[c.designator][p.number]
+        for c in design.components
+        if c.role in {"power", "ic"}
+        for p in c.pins
+        if p.name.upper().strip("~/#") in {"CHRG", "STDBY"}
+    }
+    for led in (c for c in design.components if c.role == "led"):
+        polar = {p.name.upper(): circuit.pins[led.designator][p.number] for p in led.pins}
+        anode = next((polar[k] for k in ("A", "ANODE", "+") if k in polar), None)
+        cathode = next((polar[k] for k in ("K", "CATHODE", "-") if k in polar), None)
+        if not anode or not cathode or anode == cathode:
+            continue
+        for ref in sorted(circuit.refs[cathode]):
+            if not _resistor(circuit.parts[ref]):
+                continue
+            ends = set(circuit.pins[ref].values())
+            refs = {led.designator, ref}
+            if ends == {anode, cathode} and any(
+                circuit.refs[n] == refs and n not in volts for n in ends
+            ):
+                flag(
+                    "E8_LED_LOOP_OR_POLARITY",
+                    "P1",
+                    refs,
+                    [anode, cathode],
+                    "LED and resistor form a parallel loop with a floating junction",
+                    "Wire the current-limiting resistor in series and connect the return",
+                )
+            elif anode in sink_nets and any(
+                volts.get(n, 0) > 0 or n in {"VBUS", "VCC"} for n in ends - {cathode}
+            ):
+                flag(
+                    "E8_LED_LOOP_OR_POLARITY",
+                    "P1",
+                    refs,
+                    [anode, cathode],
+                    "LED anode is on an active-low sink and cathode is pulled up",
+                    "Connect the cathode to CHRG/STDBY and feed the anode through the resistor",
+                )
+
     for rail in design.power_rails:
         refs = circuit.refs[rail.net_name]
         if rail.nominal_v and not rail.is_ground and not circuit.driven(rail):

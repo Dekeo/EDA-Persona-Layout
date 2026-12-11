@@ -950,6 +950,44 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
                     uid = compact(["PAD_NET", comp_id, pin, pad_ids.get(comp_id, {}).get(pin, "")])
                     body = {}
                 pcb.add("PAD_NET", {**body, "padNet": net.net_name}, uid)
+    if old is None:
+        routing = design.metadata.get("routing", {})
+        for track in routing.get("tracks", []):
+            x1, y1 = map(mm_to_pcb_mil, track["start"])
+            x2, y2 = map(mm_to_pcb_mil, track["end"])
+            pcb.add(
+                "LINE",
+                {
+                    "groupId": 0,
+                    "locked": False,
+                    "zIndex": -1,
+                    "layerId": track["layer"],
+                    "netName": track["net"],
+                    "startX": x1,
+                    "startY": y1,
+                    "endX": x2,
+                    "endY": y2,
+                    "width": mm_to_pcb_mil(track["width"]),
+                },
+            )
+        for via in routing.get("vias", []):
+            x, y = map(mm_to_pcb_mil, via["center"])
+            pcb.add(
+                "VIA",
+                {
+                    "groupId": 0,
+                    "locked": False,
+                    "netName": via["net"],
+                    "ruleName": "",
+                    "centerX": x,
+                    "centerY": y,
+                    "holeDiameter": mm_to_pcb_mil(via["drill"]),
+                    "viaDiameter": mm_to_pcb_mil(via["diameter"]),
+                    "viaType": "NORMAL",
+                    "topSolderExpansion": None,
+                    "bottomSolderExpansion": None,
+                },
+            )
     files = dict(project.extras)
     for kind, rel in paths.items():
         files[rel] = serialize_document_blocks(project.docs[kind]).encode("utf-8")

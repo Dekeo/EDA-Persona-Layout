@@ -90,7 +90,7 @@ def _search(start, goal, allowed, via_allowed):
     return None
 
 
-def route_board(design, pads=None, grid=0.25):
+def route_board(design, pads=None, grid=0.25, *, ground_plane=True):
     if grid not in (0.25, 0.5):
         raise ValueError("Unsupported routing grid")
     board = design.board.bbox()
@@ -141,6 +141,8 @@ def route_board(design, pads=None, grid=0.25):
             obstacle(None, (1, 2), point, point, radius, radius)
     power = {r.net_name for r in design.power_rails}
     grounds = {r.net_name for r in design.power_rails if r.is_ground} | {"GND"}
+    if not ground_plane:
+        grounds.clear()
     drill = max(0.3, rules.min_via_drill_mm)
     diameter = max(0.65, drill + 2 * rules.min_annular_ring_mm)
     spacing = max(0.18, rules.min_trace_spacing_mm)
@@ -192,18 +194,18 @@ def route_board(design, pads=None, grid=0.25):
         def cell(pad):
             return round(pad.center[0] / grid), round(pad.center[1] / grid), pad.layers[0]
 
-        def track(layer, p, q):
+        def track(layer, p, q, trace_width=width):
             if dist(p, q) > 1e-9:
-                result.tracks.append(TrackSegment(net, layer, p, q, width))
-                obstacle(net, (layer,), p, q, width / 2, width / 2)
+                result.tracks.append(TrackSegment(net, layer, p, q, trace_width))
+                obstacle(net, (layer,), p, q, trace_width / 2, trace_width / 2)
 
-        def _aabb_clear(layer, a, b):
-            margin = spacing + width / 2
+        def _aabb_clear(layer, a, b, trace_width=width):
+            margin = spacing + trace_width / 2
             al = min(a[0], b[0]) - margin
             ab = min(a[1], b[1]) - margin
             ar = max(a[0], b[0]) + margin
             at = max(a[1], b[1]) + margin
-            if not (inside(*a, width / 2) and inside(*b, width / 2)):
+            if not (inside(*a, trace_width / 2) and inside(*b, trace_width / 2)):
                 return False
             for owner, layers, left, bottom, right, top in obstacles:
                 if owner == net or layer not in layers:
@@ -284,6 +286,35 @@ def route_board(design, pads=None, grid=0.25):
         def pos(n):
             return n[0] * grid, n[1] * grid
 
+        escapes = {}
+
+        def escape(pad):
+            start = cell(pad)
+            if allowed(start):
+                return start
+            if id(pad) in escapes:
+                return escapes[id(pad)]
+            # Leave a fine-pitch pad along its long axis before snapping to the
+            # routing grid. The neck and its connection to the grid must both clear.
+            axis = 0 if pad.width > pad.height else 1
+            neck = max(rules.min_trace_width_mm, min(width, pad.width, pad.height, 0.25))
+            for steps in range(1, 1 + ceil((max(pad.width, pad.height) / 2 + 2) / grid)):
+                for sign in (1, -1):
+                    x, y, l = start
+                    node = (x + sign * steps, y, l) if axis == 0 else (x, y + sign * steps, l)
+                    point = pos(node)
+                    bend = (point[0], pad.center[1]) if axis == 0 else (pad.center[0], point[1])
+                    if (
+                        allowed(node)
+                        and _aabb_clear(l, pad.center, bend, neck)
+                        and _aabb_clear(l, bend, point, neck)
+                    ):
+                        track(l, pad.center, bend, neck)
+                        track(l, bend, point, neck)
+                        escapes[id(pad)] = node
+                        return node
+            return start
+
         def add_via(node):
             point = pos(node)
             via = ViaSpec(net, point, drill, diameter)
@@ -296,7 +327,7 @@ def route_board(design, pads=None, grid=0.25):
             for pad in nets[net]:
                 if len(pad.layers) == 2:
                     continue
-                start = cell(pad)
+                start = escape(pad)
                 queue = deque([start] if allowed(start) else [])
                 parent = {start: None}
                 while queue:
@@ -308,7 +339,8 @@ def route_board(design, pads=None, grid=0.25):
                         while cur_node is not None:
                             chain.append(pos(cur_node))
                             cur_node = parent[cur_node]
-                        chain.append(pad.center)
+                        if id(pad) not in escapes:
+                            chain.append(pad.center)
                         chain.reverse()
                         emit_polyline(start[2], chain)
                         break
@@ -331,7 +363,7 @@ def route_board(design, pads=None, grid=0.25):
                 key=lambda pair: dist(pair[0].center, pair[1].center),
             )
             remaining.remove(b)
-            start, goal = cell(a), cell(b)
+            start, goal = escape(a), escape(b)
             path = (
                 _search(start, goal, allowed, via_allowed)
                 if allowed(start)
@@ -345,7 +377,7 @@ def route_board(design, pads=None, grid=0.25):
                 continue
             joined.append(b)
             # Split the routed path into same-layer polylines and chamfer 90-degree corners to 45°.
-            layer_chain = [a.center, pos(path[0])]
+            layer_chain = [pos(path[0])] if id(a) in escapes else [a.center, pos(path[0])]
             layer_id = path[0][2]
             for cur, nxt in pairwise(path):
                 if cur[2] != nxt[2]:
@@ -355,7 +387,8 @@ def route_board(design, pads=None, grid=0.25):
                     layer_chain = [pos(nxt)]
                 else:
                     layer_chain.append(pos(nxt))
-            layer_chain.append(b.center)
+            if id(b) not in escapes:
+                layer_chain.append(b.center)
             emit_polyline(layer_id, layer_chain)
         if not failed:
             result.routed_nets.append(net)

@@ -36,7 +36,11 @@ class ConstraintExtractor:
         )
         result = PlacementConstraintSet(
             enclosure=profile,
-            min_component_clearance_mm=design.dfm.min_component_clearance_mm,
+            **(
+                {"min_component_clearance_mm": design.dfm.min_component_clearance_mm}
+                if design.dfm.min_component_clearance_mm != 0.25
+                else {}
+            ),
             min_edge_margin_mm=design.dfm.min_component_to_edge_mm,
         )
         parts = sorted(design.components, key=lambda c: c.designator)
@@ -107,8 +111,11 @@ class ConstraintExtractor:
                 # For a native side-entry USB receptacle the contact row sits at the
                 # rear. Face the mouth outward even when the library uses a different zero.
                 if design.metadata.get("lcsc_resolution") and "usb" in description and c.pins:
-                    xs = [p.offset.x for p in c.pins]
-                    ys = [p.offset.y for p in c.pins]
+                    contacts = [
+                        p for p in c.pins if p.name.upper() in {"GND", "VBUS", "CC1", "CC2"}
+                    ] or c.pins
+                    xs = [p.offset.x for p in contacts]
+                    ys = [p.offset.y for p in contacts]
                     if max(ys) - min(ys) < 0.2 and abs(ys[0]) > 0.5:
                         rotation = (rotation - (90 if ys[0] > 0 else 270)) % 360
                     elif max(xs) - min(xs) < 0.2 and max(xs) < -0.5:

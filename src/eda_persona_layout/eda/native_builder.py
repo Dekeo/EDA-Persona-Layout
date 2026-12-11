@@ -95,7 +95,11 @@ def _schematic_input(design, profile, parts, session):
         extents[ref] = tuple(
             sch_unit_to_mm(max(abs(box["min" + axis]), abs(box["max" + axis]))) for axis in "XY"
         )
-    boxes = _place(design, profile, geometry, extents)
+    try:
+        boxes = _place(design, profile, geometry, extents)
+    except ValueError:
+        # Native power flags and short named wires use the configured pin stub.
+        boxes = _place(design, profile, geometry, extents, native_stubs=True)
     design.metadata["module_boxes"] = (
         {k: v.model_dump() for k, v in boxes.items()} if profile.use_module_boxes else {}
     )
@@ -184,7 +188,11 @@ def _placement_input(design, imported, project_id):
         px, py = map(mm_to_pcb_mil, (c.pcb_pos.x, c.pcb_pos.y))
         if c.role == "mounting_hole":
             drill = re.search(r"NPTH[- ](\d+(?:\.\d+)?)", c.package, re.IGNORECASE)
-            if not drill and c.pins:
+            if (
+                any(p.net for p in c.pins)
+                or any(r == c.designator for net in design.nets for r, _ in net.nodes)
+                or re.match(r"^PTH", c.package, re.IGNORECASE)
+            ):
                 raise ValueError(f"{c.designator}: cannot replace electrical mounting hole by NPTH")
             diameter = mm_to_pcb_mil(
                 float(drill[1]) if drill else min(c.width_mm, c.footprint_depth_mm)
@@ -266,6 +274,7 @@ def _seed_catalog(index, catalog):
         if kind != "DEVICE":
             continue
         for _, meta in block.active("META"):
+            meta.setdefault("images", [])
             attrs = meta.get("attributes", {})
             title = meta.get("title", "")
             if attrs.get("Global Net Name") and title.startswith(("Ground-", "Power-")):
@@ -396,7 +405,16 @@ class NativeLcedaBuilder:
                 next(index.parent.rglob("*.esch2")).read_text("utf8")
             )
             drill_regions = {
-                b.uuid: [fill["path"] for _, fill in b.active("FILL") if fill["layerId"] == 12]
+                b.uuid: [
+                    contour
+                    for _, fill in b.active("FILL")
+                    if fill["layerId"] == 12
+                    for contour in (
+                        fill["path"]
+                        if fill["path"] and isinstance(fill["path"][0], list)
+                        else [fill["path"]]
+                    )
+                ]
                 for b in sheet_blocks
                 if b.doc_type == "FOOTPRINT"
             }

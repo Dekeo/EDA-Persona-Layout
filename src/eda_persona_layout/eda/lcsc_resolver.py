@@ -1,10 +1,11 @@
 """Select orderable devices from the client's LCSC catalogue in bounded batches."""
 
 import re
-from dataclasses import asdict, dataclass
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
 from math import isclose
 
-from ..core.models import CircuitDesign, ComponentSpec
+from ..core.models import CircuitDesign, ComponentSpec, PinDef
 from .cli_bridge import LcedaCliBridge
 
 
@@ -21,6 +22,10 @@ class ResolvedPart:
     is_basic: bool
     matched_by: str
     fallback_used: bool
+    pin_remap: dict[str, str] = field(default_factory=dict)
+    # Additional contacts electrically parallel to the original terminal.
+    parallel_pins: dict[str, list[str]] = field(default_factory=dict)
+    symbol_pins: dict[str, str] = field(default_factory=dict)
 
 
 def valid_lcsc(value):
@@ -45,6 +50,23 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
     ("R", 22000.0, "0603"): "C31850",
     ("R", 47000.0, "0603"): "C25819",
     ("R", 100000.0, "0603"): "C25803",
+    ("C", 1e-06, "0805"): "C28323",
+    ("R", 47.0, "0805"): "C17714",
+    ("R", 100.0, "0805"): "C17408",
+    ("R", 220.0, "0805"): "C17557",
+    ("R", 330.0, "0805"): "C17630",
+    ("R", 470.0, "0805"): "C17710",
+    ("R", 1000.0, "0805"): "C17513",
+    ("R", 1200.0, "0805"): "C17379",
+    ("R", 2000.0, "0805"): "C17604",
+    ("R", 2200.0, "0805"): "C17520",
+    ("R", 3300.0, "0805"): "C26010",
+    ("R", 4700.0, "0805"): "C17673",
+    ("R", 5100.0, "0805"): "C27834",
+    ("R", 10000.0, "0805"): "C17414",
+    ("R", 22000.0, "0805"): "C17560",
+    ("R", 47000.0, "0805"): "C17713",
+    ("R", 100000.0, "0805"): "C149504",
     ("R", 1000.0, "0402"): "C11702",
     ("R", 5100.0, "0402"): "C25905",
     ("R", 10000.0, "0402"): "C25744",
@@ -60,9 +82,70 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
 }
 
 
+_COLORS = (
+    ("red", "红"),
+    ("green", "绿"),
+    ("blue", "蓝"),
+    ("white", "白"),
+    ("yellow", "黄"),
+    ("orange", "橙"),
+)
+
+
+def _size(text):
+    match = re.search(r"(?<!\d)(0201|0402|0603|0805|1206|1210)(?!\d)", text)
+    return match[1] if match else ""
+
+
+def _color(text):
+    return next(
+        (
+            zh
+            for en, zh in _COLORS
+            if re.search(r"\b" + en + r"\b", text, re.IGNORECASE) or zh in text
+        ),
+        "",
+    )
+
+
+def _usb(text):
+    return bool(re.search(r"(?:usb[ -]?c|type[ -]?c)", text, re.IGNORECASE))
+
+
+def _connector_kind(c):
+    if c.role != "connector":
+        return ""
+    # Explicit footprint families take precedence over what a connector powers.
+    for text in (c.package, f"{c.name} {c.value}"):
+        key = _identity(text)
+        if key.startswith("hdr") or "排针" in text or re.fullmatch(r"[234]p", key):
+            return "header"
+        if "ph20" in key or "jstph" in key:
+            return "ph"
+        if "xh254" in key:
+            return "xh"
+        if _usb(text):
+            return "typec"
+        if "usb" in key:
+            return "usb"
+    return ""
+
+
+_COMMON_LEDS = {
+    ("0603", "红"): "C2286",
+    ("0603", "绿"): "C12624",
+    ("0603", "蓝"): "C2288",
+    ("0603", "白"): "C2290",
+    ("0805", "红"): "C84256",
+    ("0805", "绿"): "C2297",
+    ("0805", "蓝"): "C2293",
+    ("0805", "白"): "C34499",
+}
+
+
 def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
     desc = f"{c.name} {c.package} {c.value}".upper()
-    pkg = re.sub(r"^[RC]", "", c.package.strip().upper())
+    pkg = _size(c.package)
     if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and c.value:
         qty = _quantity(c.value)
         if qty is not None:
@@ -70,13 +153,24 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
             for (k, v, p), code in _COMMON_LCSC_BY_PASSIVE.items():
                 if k == kind and p == pkg and isclose(qty, v, rel_tol=0.02):
                     return code
-    if "TYPE-C" in desc or "USB-C" in desc:
-        if "6P" in desc or len(c.pins) <= 8:
-            return "C456012"
-        return "C2765186"
+    if c.role == "led":
+        return _COMMON_LEDS.get((pkg, _color(desc)))
+    kind = _connector_kind(c)
+    if kind == "typec":
+        count = re.search(r"(\d+)\s*P", desc)
+        contacts = int(count[1]) if count else len(c.pins)
+        return {6: "C456012", 16: "C165948"}.get(contacts)
+    if c.role == "connector":
+        if kind == "header":
+            return {2: "C492401", 3: "C49257", 4: "C91552"}.get(len(c.pins))
+        if len(c.pins) == 2 and kind == "ph":
+            return "C265438"
+        if len(c.pins) == 2 and kind == "xh":
+            return "C53201001"
     for model, code in (
         ("TP4056", "C16581"),
         ("TLC555", "C6986"),
+        ("NE555", "C7593"),
         ("BCV47", "C182127"),
         ("MSK12C02", "C431540"),
         ("JSTPH2", "C265438"),
@@ -119,18 +213,21 @@ def search_terms(c: ComponentSpec) -> list[str]:
             ]
         return [f"{value} {c.package} 基础", f"{value} {c.package}"]
     if c.role == "led":
-        color = (
-            "绿光"
-            if any(k in desc for k in ("绿", "GREEN"))
-            else ("蓝光" if any(k in desc for k in ("蓝", "BLUE")) else "红光")
+        color = _color(desc)
+        term = " ".join(
+            filter(None, (_size(c.package) or c.package, color + "光" if color else "", "LED"))
         )
-        term = f"{c.package} {color} LED"
         return [term + " 基础", term]
-    if "TYPE-C" in desc or "USB-C" in desc:
+    kind = _connector_kind(c)
+    if kind == "typec":
         pins = re.search(r"(\d+)\s*P\b", desc)
         return ["TYPE-C " + pins[1] + "P" if pins else "TYPE-C"]
-    if "PH2.0" in desc or "JST-PH-2" in desc:
-        return ["PH2.0 2P", "B2B-PH-K"]
+    if kind == "ph":
+        return [f"PH2.0 {len(c.pins)}P", f"B{len(c.pins)}B-PH-K"]
+    if kind == "xh":
+        return [f"XH2.54 {len(c.pins)}P", f"XH-{len(c.pins)}A"]
+    if kind == "header":
+        return [f"2.54mm 1x{len(c.pins)}P 排针", f"HDR-TH_{len(c.pins)}P-P2.54"]
     if any(k in desc for k in ("拨动", "SLIDE", "SPST", "POWER SWITCH")):
         return ["MSK-12C02", "SS-12D00"]
     for model in _MODELS:
@@ -183,8 +280,63 @@ def _extract_value(attrs: dict, title: str, description: str):
     return None
 
 
+def _pin_role(name, number, usb):
+    name = name.upper().strip().strip("#~/")
+    if usb:
+        if re.fullmatch(r"(?:SHIELD|SHELL|EH|S)\d*", name) or re.fullmatch(r"(?:S|EH)\d+", number):
+            return "SHIELD"
+        for pattern, role in (
+            (r"VBUS\d*", "VBUS"),
+            (r"GND\d*", "GND"),
+            (r"(?:DP|D\+)\d*", "DP"),
+            (r"(?:DN|DM|D-)\d*", "DN"),
+        ):
+            if re.fullmatch(pattern, name):
+                return role
+    return {"ANODE": "A", "+": "A", "CATHODE": "K", "-": "K", "PAD": "EP"}.get(name, name)
+
+
+def _map_pins(c, numbers, usb, charger):
+    roles = defaultdict(list)
+    for n, name in numbers.items():
+        roles[_pin_role(name, n, usb)].append(n)
+    mapped, extras = {}, {}
+    uses = defaultdict(list)
+    for pin in c.pins:
+        role = _pin_role(pin.name, pin.number, usb)
+        if usb and re.fullmatch(r"(?:NC|NO_CONNECT)\d*", role) and not pin.net:
+            continue
+        targets = roles.get(role, [])
+        if usb and role == "SHIELD" and not targets:
+            targets = roles.get("GND", [])
+        if not targets:
+            return None
+        uses[tuple(targets)].append(pin)
+    for targets, pins in uses.items():
+        nets = {p.net for p in pins}
+        if len(nets) > 1:
+            # Distinct nets require individually identifiable contacts.
+            if not all(p.number in targets for p in pins) or len(targets) != len(pins):
+                return None
+            for p in pins:
+                mapped[p.number] = p.number
+            continue
+        for i, p in enumerate(pins):
+            mapped[p.number] = p.number if p.number in targets else targets[i % len(targets)]
+        remaining = [n for n in targets if n not in mapped.values()]
+        if remaining:
+            extras[pins[0].number] = remaining
+    if charger and roles.get("EP") and not any(n in mapped.values() for n in roles["EP"]):
+        ground = next((p.number for p in c.pins if p.name.upper() == "GND"), None)
+        if not ground:
+            return None
+        extras.setdefault(ground, []).extend(roles["EP"])
+    return mapped, extras
+
+
 def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=False):
     ranked = []
+    kind = _connector_kind(c)
     for device in devices:
         attrs = device.get("attributes") or {}
         code = attrs.get("Supplier Part") or device.get("supplierId")
@@ -209,15 +361,26 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             or attrs.get("3D Model Title")
             or ""
         )
-        package_match = _identity(c.package) in _identity(package) or _identity(
-            c.package
-        ) in _identity(title)
-        specified_package = re.fullmatch(
-            r"(0201|0402|0603|0805|1206|1210|(?:E?SOP|SOIC|TSSOP|QFN|LQFP|DIP|SOT)-?\d+)",
-            c.package.upper(),
-        )
-        if specified_package and not package_match:
+        package_match = _identity(c.package) in _identity(package)
+        requested_size = _size(c.package)
+        if requested_size and requested_size != _size(package):
             continue
+        requested_ic = re.fullmatch(
+            r"(E?SOP|SOIC|TSSOP|QFN|LQFP|DIP|SOT)-?(\d+)(?:-EP)?", c.package.upper()
+        )
+        if requested_ic:
+            family, count = requested_ic.groups()
+            if (
+                c.role in {"ic", "mcu", "power"}
+                and family in {"ESOP", "SOP", "SOIC"}
+                and count in {"8", "16"}
+            ):
+                family = "(?:ESOP|SOP|SOIC)"
+            package_match = bool(
+                re.search(r"(?<![A-Z])" + family + "-?" + count + r"(?!\d)", package.upper())
+            )
+            if not package_match:
+                continue
         if re.fullmatch(r"[RC]\d+", c.designator):
             requested = _quantity(c.value)
             actual = _extract_value(attrs, title, description)
@@ -297,10 +460,29 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         ):
             continue
         if c.role == "connector":
-            if "usbc" in request or "typec" in request:
+            if kind not in {"typec", "usb"} and any(
+                k in info + _identity(package) for k in ("usb", "typec")
+            ):
+                continue
+            if kind == "typec":
+                contacts = re.search(r"(\d+)\s*P", c.package, re.IGNORECASE)
+                actual = attrs.get("Number of Contacts")
+                if contacts and actual and str(actual).upper() != contacts[1] + "P":
+                    continue
                 family = ("typec", "usbc")
-            elif "jstph" in request or "ph20" in request:
+            elif kind == "usb":
+                if _usb(info + _identity(package)):
+                    continue
+                family = ("usb",)
+            elif kind == "ph":
                 family = ("ph20", "ph2", "b2bph")
+            elif kind == "header":
+                family = ("hdr", "header", "排针", "排母")
+            elif kind == "xh":
+                pitch = attrs.get("Pitch") or attrs.get("Supplier Footprint") or package
+                if not re.search(r"(?:P(?:itch)?[= -]?)?2\.54(?:mm|\b)", pitch, re.IGNORECASE):
+                    continue
+                family = ("xh254", "xh2", "b2bxh")
             else:
                 family = ("connector", "连接器", "端子", "header", "usb", "排针", "排母")
             if not any(k in info + _identity(package) for k in family):
@@ -310,16 +492,34 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         ):
             continue
         if c.role == "led":
-            colors = (("red", "红"), ("green", "绿"), ("blue", "蓝"))
-            if any(
-                any(k in request for k in pair) and not any(k in info for k in pair)
-                for pair in colors
-            ):
+            color = _color(f"{c.name} {c.value}")
+            actual_color = str(
+                attrs.get("Illumination Color")
+                or attrs.get("发光颜色")
+                or f"{description} {attrs.get('LCSC Part Name', '')} {title}"
+            )
+            if color and _color(actual_color) != color:
                 continue
         pins = device.get("pins") or []
-        numbers = {str(p.get("pinNumber")): str(p.get("pinName", "")).upper() for p in pins}
-        if not pins or any(p.number not in numbers for p in c.pins):
+        if not pins or len(pins) > max(len(c.pins) + 4, 2 * len(c.pins)):
             continue
+        numbers = {str(p["pinNumber"]): str(p.get("pinName", "")).upper() for p in pins}
+        if kind in {"header", "ph", "xh"} and len(numbers) != len(c.pins):
+            continue
+        usb = kind == "typec"
+        charger = "tp4056" in request
+        polar = c.role == "led" or (
+            c.designator.startswith("D")
+            and any(_pin_role(p.name, p.number, False) in {"A", "K"} for p in c.pins)
+        )
+        mapping = (None, {})
+        if usb or charger or polar:
+            mapping = _map_pins(c, numbers, usb, charger)
+            if mapping is None:
+                continue
+        elif any(p.number not in numbers for p in c.pins):
+            continue
+        remap, parallel = mapping
         aliases = {
             "ANODE": "A",
             "CATHODE": "K",
@@ -339,7 +539,7 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             {"G", "D"},
             {"G", "S"},
         ]
-        if any(
+        if remap is None and any(
             {
                 aliases.get(p.name.upper(), p.name.upper()),
                 aliases.get(numbers[p.number], numbers[p.number]),
@@ -366,6 +566,9 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                     basic,
                     term,
                     fallback,
+                    remap or {},
+                    parallel,
+                    numbers if remap else {},
                 ),
             )
         )
@@ -379,27 +582,16 @@ for (const id of input.ids) {
     try { hit = await eda.lib_Device.getByLcscIds(id, input.library); }
     catch (_err) { continue; }
     for (const row of Array.isArray(hit) ? hit : hit ? [hit] : []) {
-        const d = await eda.lib_Device.get(row.uuid, input.library);
-        if (!d?.association?.symbol || !d.association.footprint) continue;
-        let symPins = null;
-        try {
-            const g = await eda.lib_Symbol.getGeometry(d.association.symbol.uuid, input.library);
-            symPins = (g?.pins || []).map(({ pinNumber, pinName }) => ({ pinNumber, pinName }));
-        } catch (_e) {
-            symPins = null;
-        }
+        if (!row.symbol?.uuid || !row.footprint?.uuid) continue;
+        const attrs = row.otherProperty || {};
+        let g;
+        try { g = await eda.lib_Symbol.getGeometry(row.symbol.uuid, input.library); }
+        catch (_err) { continue; }
         result.push({
-            uuid: d.uuid,
-            displayTitle: d.name,
-            description: d.description || '',
-            symbol: d.association.symbol,
-            footprint: {
-                ...d.association.footprint,
-                title: d.property?.otherProperty?.Package || d.property?.otherProperty?.['Supplier Footprint'] || d.property?.otherProperty?.['3D Model Title'],
-            },
-            supplierId: d.property?.supplierId,
-            attributes: d.property?.otherProperty || {},
-            ...(symPins ? { pins: symPins } : {}),
+            uuid: row.uuid, displayTitle: row.name, description: row.description || '',
+            symbol: row.symbol, footprint: {...row.footprint,
+                title: row.footprint.name || attrs.Package || attrs['3D Model Title'] || attrs['Supplier Footprint']},
+            attributes: attrs, pins: (g?.pins || []).map(({pinNumber,pinName})=>({pinNumber,pinName})),
         });
     }
 }
@@ -518,6 +710,31 @@ return groups;
 """
 
 
+def apply_pin_remaps(design, parts):
+    """Replace logical terminals and netlist nodes together, including parallel contacts."""
+    for c in design.components:
+        part = parts.get(c.designator)
+        if not part or not part.pin_remap:
+            continue
+        actual = {n: PinDef(number=n, name=name) for n, name in part.symbol_pins.items()}
+        for net in design.nets:
+            nodes = []
+            for ref, n in net.nodes:
+                if ref != c.designator:
+                    nodes.append((ref, n))
+                    continue
+                for target in [part.pin_remap[n], *part.parallel_pins.get(n, [])]:
+                    if actual[target].net not in (None, net.net_name):
+                        raise ValueError(f"{ref}.{target}: conflicting nets after pin remap")
+                    actual[target].net = net.net_name
+                    nodes.append((ref, target))
+            net.nodes = list(dict.fromkeys(nodes))
+        c.pins = list(actual.values())
+        if "1" in actual and c.role == "led":
+            polarity = _pin_role(actual["1"].name, "1", False)
+            c.polarity = {"K": "pin1_cathode", "A": "pin1_anode"}.get(polarity, "none")
+
+
 def resolve_parts(
     design: CircuitDesign, session: LcedaCliBridge, *, project_devices=()
 ) -> dict[str, ResolvedPart]:
@@ -607,5 +824,6 @@ def resolve_parts(
     for c in parts:
         verified = found.get(c.designator)
         c.lcsc_part = verified.lcsc_id if verified else None
+    apply_pin_remaps(design, found)
     design.metadata["lcsc_resolution"] = {ref: asdict(p) for ref, p in found.items()}
     return found

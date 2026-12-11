@@ -3,6 +3,7 @@
 import json
 import os
 from concurrent.futures import Future, wait
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -12,6 +13,7 @@ from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
 from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import Eprj3IO, publish_files
+from ..eda.library_synth import offline_routing_pads
 from ..eda.native_builder import NativeLcedaBuilder
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
 from ..llm.provider import LLMMessage, UnifiedLLMClient
@@ -22,6 +24,7 @@ from ..persona.schematic_restyler import (
     verify_netlist_equivalence,
     verify_pin_connections,
 )
+from ..placement.autorouter import route_board
 from ..placement.constraints import EnclosureProfile
 from ..placement.enclosure_handoff import (
     build_enclosure_spec,
@@ -595,6 +598,7 @@ class HardwareWorkflowOrchestrator:
 
         executable = self.lceda_path or discover_lceda_executable()
         if not executable:
+            result.delivery["fallback_reason"] = "未检测到嘉立创EDA客户端"
             result.warnings.append("未检测到嘉立创EDA客户端，已生成离线工程")
             progress(result.warnings[-1])
             return None
@@ -619,6 +623,7 @@ class HardwareWorkflowOrchestrator:
                     svg.replace(stage / svg.name)
                 project = project.rename(stage / project.name)
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            result.delivery["fallback_reason"] = str(exc)
             result.warnings.append(f"已降级为离线工程：{exc}")
             progress(result.warnings[-1])
             return None
@@ -647,6 +652,20 @@ class HardwareWorkflowOrchestrator:
                 design = result.design
                 spec = build_enclosure_spec(design, result.placement_result.constraints)
                 if project is None:
+                    if result.delivery["mode"] == "offline":
+                        routed = route_board(
+                            design, offline_routing_pads(design), ground_plane=False
+                        )
+                        design.metadata["routing"] = asdict(routed)
+                        result.delivery.update(
+                            track_segments=len(routed.tracks),
+                            via_count=len(routed.vias),
+                            unrouted_pairs=routed.unrouted_pairs,
+                        )
+                        if routed.unrouted_pairs:
+                            result.warnings.append(
+                                f"离线 PCB 有 {len(routed.unrouted_pairs)} 对焊盘未布通"
+                            )
                     project = Eprj3IO.write(design, stage)
                     written = Eprj3IO.read(project)
                     equivalent = verify_netlist_equivalence(design, written, {})

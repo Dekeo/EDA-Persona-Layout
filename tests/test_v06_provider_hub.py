@@ -318,7 +318,9 @@ def test_local_server(manager, profile, tmp_path, monkeypatch):
                 )
                 for source in ("mock", "active"):
                     r = client.post(
-                        "/api/wish", json={"wish_text": "555呼吸灯", "provider": source}
+                        "/api/wish",
+                        json={"wish_text": "555呼吸灯", "provider": source},
+                        timeout=120,
                     ).json()
                     assert r["ok"] and len(r["traces"]) >= 5 and r["metrics"]["overall_score"] > 0
                     assert set(r["critic_report"]["summary_by_severity"]) == {

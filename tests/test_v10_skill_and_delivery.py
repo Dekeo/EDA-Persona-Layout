@@ -330,12 +330,10 @@ def test_acceptance_sync(tmp_path):
         "## 三、全球模型厂商兼容性实测矩阵\n\n"
         "| 厂商 | 模型 |\n"
         "| --- | --- |\n"
-        "| mock | deterministic |\n"
+        "| mock | deterministic |\n\n"
+        "## 四、交付记录\n\n保留这一节。\n"
     )
-    source = ROOT / "ACCEPTANCE.md"
-    original = (source.read_text(encoding="utf8") if source.exists() else template).replace(
-        "\n", "\r\n"
-    )
+    original = template.replace("\n", "\r\n")
     acceptance.write_bytes(original.encode())
     secret = "synthetic-report-credential"
 

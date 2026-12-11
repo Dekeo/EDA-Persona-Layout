@@ -162,6 +162,7 @@ def test_e0_e6_and_negative_topology_exception():
         ("E4_LOGIC_LEVEL_MISMATCH", "P1"),
         ("E5_PROTECTION_NO_GND", "P1"),
         ("E6_REVERSE_POLARITY", "P0"),
+        ("E7_DANGLING_SINGLE_PIN_NET", "P1"),
     }
     level = next(i for i in f if i.code.startswith("E4"))
     assert level.net_names == ["SDA"] and level.designators == ["U2", "U3"]
