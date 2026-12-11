@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <a href="ACCEPTANCE.md"><img src="https://img.shields.io/badge/Version-v0.7.0-blue" alt="Version"></a>
+  <a href="ACCEPTANCE.md"><img src="https://img.shields.io/badge/Version-v0.8.0-blue" alt="Version"></a>
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -70,16 +70,16 @@ eda-persona ui
 
 浏览器会自动打开 `http://127.0.0.1:8765/`（仅监听本机，密钥只存在用户目录 `~/.eda-persona/providers.json`，不进入 Git 仓库）：
 - **供应商管理**：填名称、Key、请求地址就能直接测速；展开「高级选项」可切换上游格式（含 `Responses (原生)`）、一键**获取模型列表**并搜索勾选多个模型；
-- **硬件工作台**：输入自然语言需求、选画图风格（支持离线 Mock 或已激活真实模型），页面直接展示五角色过程、Critic 分级结果和原理图 / PCB / 板壳叠加三张 SVG；
+- **硬件工作台**：输入自然语言需求、选画图风格（支持离线 Mock 或已激活真实模型），页面直接展示五角色过程、Critic 分级结果和原理图 / PCB / 板壳叠加三张 SVG。点击预览图可在页内缩放，按 Esc 关闭灯箱。「关闭预览」返回表单。交付栏支持打开本机工程、复制路径和下载含板壳文件的完整工程 ZIP。
 - **多厂商评测**：展开中转站勾选不同厂商模型，一键跑同版本对比并按真实归属厂商自动去重计分。
 
 ### 方式二：一键跑通 6 个标准测试案例（3 正常 + 3 异常）
 
 ```powershell
-eda-persona run-cases --out outputs/v07_cases
+eda-persona run-cases --out outputs/v08_cases
 ```
 
-汇总报告位于 `outputs/v07_cases/suite_report.json`。每个案例都可以单独复现：
+汇总报告位于 `outputs/v08_cases/suite_report.json`。每个案例都可以单独复现：
 
 | 单案命令 | 预期结果 |
 | :--- | :--- |
@@ -135,14 +135,14 @@ eda-persona sync-acceptance $summary.FullName --acceptance ACCEPTANCE.md
 ## 当前实测表现与坦诚边界
 
 **已经跑通并有自动化证据的部分：**
-- **135 项测试全部通过**（屏蔽 EDA 客户端和外网时 131 项通过，4 项官方 CLI 测试按预期跳过），`ruff check` 与 `format --check` 全绿；
+- **150 项测试通过**，包括官方格式校验与 headless 摆件测试。客户端相关测试在未安装客户端时自动跳过。Ruff 规则与格式检查通过。
 - **官方格式强校验**：6 个标准案例共 27 份 `.esch2` / `.ecfg` / `.epcb2` 经 Windows 嘉立创EDA专业版 `4.1.128` `format validate` 实测 **0 error、0 warning**；
 - **布局量化提升（Case 03，26 器件 `65 × 42 mm`）**：相对均匀网格基线，估算飞线总长从 `1004.28 mm` 降到 `490.78 mm`（**-51.1%**），交叉数从 `96` 降到 `31`（**-67.7%**），所有接口/去耦/微集群 100% 达标；
 - **3D 外壳联动**：生成的 `enclosure_shell.scad` 经 OpenSCAD 实测编译为 4,296 个三角面的完整底壳与顶盖。
 
 **当前边界与已知限制（绝不夸大）：**
 - 目前交付到 **原理图 + PCB 物理/板壳布局 + 外壳草图** 阶段，不含自动布线；离线模板使用抽象符号与封装包络，投板前需在嘉立创EDA中核对具体库封装、完成布线并跑客户端 DRC；
-- 实测真机 `live-apply` 在**含真实封装库**的工程上可正常事务提交摆件与健康探测；纯离线生成的独立副本因未内嵌官方 `FOOTPRINT` 库区块，客户端会读到 0 个可摆件器件并安全拦截写回（详见 [ACCEPTANCE.md](ACCEPTANCE.md)）；
+- v0.8 离线工程内嵌符号、器件和封装库。Case 01 在客户端读到 25 个 PCB 器件，摆件事务提交 25 件。客户端导出的原理图网表与设计的 59 个引脚网络分配逐项一致。布局阶段的健康探测仍报 44 条飞线和 67 项 DRC 叶项，`live-apply` 因此返回 1。[验收记录](ACCEPTANCE.md#v080-交付验收)
 - 在线 6~10 家真实云端/本地模型厂商实测榜单与三位电子信息老师的审图反馈正在收集与整理中。
 
 相关文档：[目标验收表与实测矩阵 (ACCEPTANCE.md)](ACCEPTANCE.md) · [专家规则与 DFM 基线](docs/expert_knowledge_baseline.md) · [演示视频脚本](docs/demo_script.md) · [老师与社区反馈记录表](docs/expert_review_log.md)

@@ -18,6 +18,7 @@ from ..core.units import (
     sch_unit_to_mm,
 )
 from ..eda.eprj3 import schematic_library_geometry
+from ..eda.library_synth import abstract_pins
 from .profile import StyleProfile
 from .profiler import GROUND, VOLTAGE, is_passive, stage
 
@@ -138,11 +139,7 @@ def _pin_layout(
                 raise ValueError(f"{c.designator}: unresolved symbol pins {sorted(missing)}")
         else:
             # A new abstract symbol has its own schematic geometry, independent of PCB pad offsets.
-            pins = {}
-            rows = (len(numbers) + 1) // 2
-            for i, number in enumerate(numbers):
-                side = -1 if i % 2 == 0 else 1
-                pins[number] = (side * 7.62, ((rows - 1) / 2 - i // 2) * 5.08, side, 0)
+            pins = abstract_pins(numbers)
         result[c.designator] = pins
     return result, extents
 

@@ -73,6 +73,6 @@ def complete_record(doc_type: str, kind: str, body: dict[str, Any]) -> None:
     if kind == "META":
         body.setdefault("source", "")
         body.setdefault("zIndex", 1)
-    table = _PCB if doc_type == "PCB" else _SCH
+    table = _PCB if doc_type in ("PCB", "FOOTPRINT") else _SCH
     for key, default in table.get(kind, {}).items():
         body.setdefault(key, default)

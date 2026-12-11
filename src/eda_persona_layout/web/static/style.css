@@ -58,6 +58,10 @@ header strong {
   min-height: calc(100vh - 68px);
 }
 nav {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  z-index: 2;
   background: #fafcfb;
   border-right: 1px solid var(--line);
   padding: 36px 16px;
@@ -417,3 +421,11 @@ a {
     grid-template-columns: 1fr;
   }
 }
+
+.delivery-actions, .lightbox-tools { display:flex; align-items:center; flex-wrap:wrap; gap:.8rem; padding:1rem; background:#eaf5ef; }
+#lightbox { width:min(94vw, 90rem); max-height:94vh; border:0; padding:0; border-radius:.6rem; }
+#lightbox::backdrop { background:rgb(16 28 24 / .75); }
+.lightbox-image { overflow:auto; max-height:75vh; }
+.lightbox-image img { display:block; width:100%; max-width:none; }
+.gallery figure button { width:100%; padding:0; cursor:zoom-in; }
+#close-wish-result { margin-block:1rem; }

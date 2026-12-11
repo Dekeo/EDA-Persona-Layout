@@ -60,7 +60,7 @@ class ProviderConfig(Model):
     api_key_env: str | None = None
     timeout_sec: float = Field(default=60, gt=0)
     temperature: float = Field(default=0.2, ge=0)
-    max_tokens: int = Field(default=4096, gt=0)
+    max_tokens: int = Field(default=8192, gt=0)
 
     @field_validator("models")
     @classmethod
@@ -257,6 +257,28 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raise LLMResponseFormatError("Expected one valid JSON object in the model response")
 
 
+def _transport_message(exc):
+    if isinstance(exc, httpx.TimeoutException):
+        return "Request timed out"
+    cause = exc
+    details = []
+    while cause is not None:
+        details.append(str(cause).lower())
+        cause = cause.__cause__
+    diagnostic = " ".join(details)
+    for markers, message in (
+        (("ssl", "tls", "certificate"), "SSL/TLS handshake failed"),
+        (("refused", "10061", "errno 111"), "Connection refused"),
+        (
+            ("dns", "getaddrinfo", "name resolution", "name or service", "unreachable", "nodename"),
+            "DNS/Host unreachable",
+        ),
+    ):
+        if any(marker in diagnostic for marker in markers):
+            return message
+    return "Provider transport failed"
+
+
 class UnifiedLLMClient:
     def __init__(
         self,
@@ -326,7 +348,7 @@ class UnifiedLLMClient:
             {"model": cfg.model, "messages": all_messages, **options},
         )
 
-    def _parse(self, data):
+    def _parse(self, data, expect_json=False):
         usage = data.get("usage") or {}
         if self.config.api_style == "openai_responses":
             content = data.get("output_text") or "".join(
@@ -353,8 +375,30 @@ class UnifiedLLMClient:
                 data.get("prompt_eval_count", 0),
                 data.get("eval_count", 0),
             )
+        message = data["choices"][0]["message"]
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                block["text"]
+                for block in content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        if content is None or isinstance(content, str) and not content.strip():
+            if expect_json:
+                for field in ("reasoning_content", "reasoning"):
+                    reasoning = message.get(field)
+                    if isinstance(reasoning, str):
+                        try:
+                            content = json.dumps(extract_json_object(reasoning), ensure_ascii=False)
+                            break
+                        except LLMResponseFormatError:
+                            pass
+            if not content or not content.strip():
+                raise LLMResponseFormatError(
+                    "Model returned empty content (reasoning may have consumed output tokens; try higher max_tokens or a non-reasoning model)"
+                )
         return (
-            data["choices"][0]["message"]["content"],
+            content,
             usage.get("prompt_tokens", 0),
             usage.get("completion_tokens", 0),
         )
@@ -481,12 +525,7 @@ class UnifiedLLMClient:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:
                         if attempt + 1 == attempts:
-                            message = (
-                                "Request timed out"
-                                if isinstance(exc, httpx.TimeoutException)
-                                else "Provider transport failed"
-                            )
-                            raise LLMError(message) from None
+                            raise LLMError(_transport_message(exc)) from None
                     else:
                         if (
                             response.is_success
@@ -498,10 +537,10 @@ class UnifiedLLMClient:
         except (httpx.InvalidURL, UnicodeError):
             raise LLMError("Invalid provider URL or HTTP header") from None
 
-    def _content(self, response):
+    def _content(self, response, expect_json=False):
         try:
             data = response.json()
-            content, prompt, completion = self._parse(data)
+            content, prompt, completion = self._parse(data, expect_json)
             if not isinstance(content, str) or not content.strip():
                 raise ValueError
             return (
@@ -510,6 +549,8 @@ class UnifiedLLMClient:
                 int(completion),
                 data.get("modelVersion") or data.get("model"),
             )
+        except LLMResponseFormatError:
+            raise
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             raise LLMResponseFormatError("Invalid provider response envelope") from None
 
@@ -547,10 +588,19 @@ class UnifiedLLMClient:
                 else '{"review": "Offline deterministic review"}'
             )
         else:
+            if cfg.api_style == "openai_compatible" and expect_json:
+                hint = "Return only the requested JSON object. Omit reasoning and commentary."
+                messages = list(messages)
+                if messages and messages[0].role == "system":
+                    messages[0] = messages[0].model_copy(
+                        update={"content": messages[0].content + "\n" + hint}
+                    )
+                else:
+                    messages.insert(0, LLMMessage(role="system", content=hint))
             response = self._send(messages, cfg.max_tokens, 3)
             if not response.is_success:
                 raise LLMError(f"Provider returned HTTP {response.status_code}")
-            content, prompt, completion, reported = self._content(response)
+            content, prompt, completion, reported = self._content(response, expect_json)
             if isinstance(reported, str):
                 self.reported_models.add(cfg.redact(reported))
         self.total_prompt_tokens += prompt

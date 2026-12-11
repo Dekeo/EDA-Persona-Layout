@@ -55,7 +55,7 @@ def test_responses(output):
             "model": "gpt-small",
             "input": [{"role": "user", "content": "question"}],
             "instructions": "rules",
-            "max_output_tokens": 4096,
+            "max_output_tokens": 8192,
         }
         return httpx.Response(
             200,

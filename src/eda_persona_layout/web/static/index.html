@@ -61,6 +61,7 @@
             </div>
           </form>
           <div id="wish-result" hidden>
+            <button id="close-wish-result" type="button">✕ 关闭预览</button>
             <h2>五角色工作记录</h2>
             <div id="traces" aria-live="polite"></div>
             <div id="delivery"></div>
@@ -156,6 +157,14 @@
           <button type="button" id="cancel">取消</button><button class="primary">保存供应商</button>
         </div>
       </form>
+    </dialog>
+  <dialog id="lightbox" aria-labelledby="lightbox-title">
+      <div class="lightbox-tools"><strong id="lightbox-title"></strong>
+        <button id="zoom-in">放大</button><button id="zoom-out">缩小</button>
+        <button id="zoom-reset">100% 重置</button>
+        <a id="lightbox-original" target="_blank" rel="noopener">新标签打开原图</a>
+        <button id="lightbox-close" autofocus>× 关闭 (ESC)</button></div>
+      <div class="lightbox-image"><img id="lightbox-img" alt=""></div>
     </dialog>
   </body>
 </html>

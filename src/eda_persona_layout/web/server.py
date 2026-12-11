@@ -1,7 +1,9 @@
 """Same-origin loopback HTTP interface to the provider store and design workflow."""
 
+import io
 import json
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -12,6 +14,7 @@ from pydantic import ValidationError
 
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
+from ..eda.cli_bridge import LcedaCliBridge
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, ProviderConfig, UnifiedLLMClient
@@ -41,6 +44,7 @@ def create_server(
     manager = manager or ProviderStoreManager()
     root = Path(output_root).resolve()
     previews = set()
+    projects = {}
     progress = {}
     lock = Lock()
 
@@ -49,11 +53,15 @@ def create_server(
             # Paths may contain private profile names or query parameters.
             pass
 
-        def send_data(self, data, media="application/json", status=200):
+        def send_data(self, data, media="application/json", status=200, filename=None):
             if media == "application/json" and not isinstance(data, bytes):
                 data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
-            self.send_header("Content-Type", media + "; charset=utf-8")
+            self.send_header("Content-Type", media if filename else media + "; charset=utf-8")
+            if filename:
+                self.send_header(
+                    "Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename)
+                )
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -128,6 +136,21 @@ def create_server(
                 with lock:
                     traces = list(progress.get(query.get("id", [""])[0], []))
                 return self.send_data({"traces": traces})
+            if path == "/api/download-project":
+                with lock:
+                    published = projects.get(query.get("id", [""])[0])
+                if not published:
+                    return self.send_data({"error": "未知工程"}, status=404)
+                project, files = published
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for file, relative in files:
+                        if file.resolve() != file or not file.is_file():
+                            return self.send_data({"error": "工程文件已变更"}, status=403)
+                        archive.write(file, Path(project.name) / relative)
+                return self.send_data(
+                    buffer.getvalue(), "application/zip", filename=project.name + ".zip"
+                )
             if path == "/api/artifact":
                 # Only hand out exact files published by wishes in this server session.
                 candidate = root / query.get("path", [""])[0]
@@ -143,6 +166,22 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body):
+            if self.command == "POST" and path == "/api/open-project":
+                candidate = Path(body.get("project_dir", ""))
+                with lock:
+                    allowed = any(project == candidate for project, _ in projects.values())
+                if not allowed:
+                    return self.send_data({"error": "无权打开该工程"}, status=403)
+                index = candidate / (candidate.name + ".eprj3")
+                if index.resolve() != index or not index.is_file():
+                    return self.send_data({"error": "工程索引已变更"}, status=403)
+                bridge = LcedaCliBridge(dry_run=False)
+                result = bridge.run_command(bridge.build_open_project_cmd(index))
+                if not result.ok:
+                    return self.send_data(
+                        {"error": "嘉立创EDA 打开失败，请检查本机客户端。"}, status=502
+                    )
+                return self.send_data({"ok": True})
             if self.command == "POST" and path in {"/api/providers/models", "/api/providers/ping"}:
                 saved = manager.load().profiles.get(body.get("name"))
                 values = (
@@ -297,6 +336,20 @@ def create_server(
                     with lock:
                         previews.add(file)
                     links[name] = "/api/artifact?path=" + quote(file.relative_to(root).as_posix())
+            if result.ok and (filename := result.artifacts.get("eprj3")):
+                index = Path(filename)
+                project = index.parent
+                if project.parent != run_dir or index.resolve() != index:
+                    raise ValueError("Unexpected project location")
+                files = [(f, f.relative_to(project)) for f in project.rglob("*") if f.is_file()]
+                for name in ("enclosure_spec", "enclosure_shell"):
+                    file = Path(result.artifacts[name])
+                    if file.parent != run_dir:
+                        raise ValueError("Unexpected enclosure location")
+                    files.append((file, Path(file.name)))
+                with lock:
+                    projects[run_dir.name] = project, files
+                data.update(project_dir=str(project), run_id=run_dir.name)
             data["previews"] = links
             return self.send_data(data)
 

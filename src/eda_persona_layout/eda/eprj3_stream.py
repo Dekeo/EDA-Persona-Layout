@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
+
+from .record_defaults import complete_record
+
+Body = dict[str, Any]
 
 
 class Eprj3FormatError(ValueError):
@@ -114,3 +119,48 @@ def serialize_document_blocks(blocks: list[DocumentBlock]) -> str:
             parts.append("\n")
         parts.append(part)
     return "".join(parts)
+
+
+def _new_id() -> str:
+    return uuid4().hex[:16]
+
+
+def _document(kind: str) -> DocumentBlock:
+    uid = _new_id()
+    return DocumentBlock(
+        kind,
+        uid,
+        [
+            StreamRecord(
+                {"type": "DOCHEAD", "ticket": 1},
+                {
+                    "docType": kind,
+                    "uuid": uid,
+                    "client": "eda-persona-layout",
+                    "editVersion": "4.1.93",
+                },
+            )
+        ],
+    )
+
+
+class _Editor:
+    def __init__(self, block: DocumentBlock) -> None:
+        self.block = block
+        self.ticket = max(int(r.header.get("ticket", 0)) for r in block.records)
+
+    def add(self, kind: str, body: Body, uid: str | None = None) -> str:
+        complete_record(self.block.doc_type, kind, body)
+        self.ticket += 1
+        uid = uid or _new_id()
+        header = {"type": kind, "ticket": self.ticket, "id": uid}
+        self.block.records.append(StreamRecord(header, body))
+        return uid
+
+    def remove(self, predicate: Callable[[str, str, Body], bool]) -> None:
+        self.block.records[:] = [
+            r
+            for r in self.block.records
+            if r.body is None
+            or not predicate(r.header["type"], str(r.header.get("id", "")), r.body)
+        ]

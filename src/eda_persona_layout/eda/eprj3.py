@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
-from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -34,11 +33,14 @@ from ..core.units import (
 from .eprj3_stream import (
     DocumentBlock,
     Eprj3FormatError,
-    StreamRecord,
+    _document,
+    _Editor,
+    _new_id,
     compact,
     parse_document_blocks,
     serialize_document_blocks,
 )
+from .library_synth import embed_libraries, global_port
 from .record_defaults import complete_record
 
 Body = dict[str, Any]
@@ -62,51 +64,6 @@ def _name(value: str) -> str:
     ):
         raise Eprj3FormatError(f"Invalid project or document name: {value!r}")
     return value
-
-
-def _new_id() -> str:
-    return uuid4().hex[:16]
-
-
-def _document(kind: str) -> DocumentBlock:
-    uid = _new_id()
-    return DocumentBlock(
-        kind,
-        uid,
-        [
-            StreamRecord(
-                {"type": "DOCHEAD", "ticket": 1},
-                {
-                    "docType": kind,
-                    "uuid": uid,
-                    "client": "eda-persona-layout",
-                    "editVersion": "4.1.93",
-                },
-            )
-        ],
-    )
-
-
-class _Editor:
-    def __init__(self, block: DocumentBlock) -> None:
-        self.block = block
-        self.ticket = max(int(r.header.get("ticket", 0)) for r in block.records)
-
-    def add(self, kind: str, body: Body, uid: str | None = None) -> str:
-        complete_record(self.block.doc_type, kind, body)
-        self.ticket += 1
-        uid = uid or _new_id()
-        header = {"type": kind, "ticket": self.ticket, "id": uid}
-        self.block.records.append(StreamRecord(header, body))
-        return uid
-
-    def remove(self, predicate: Callable[[str, str, Body], bool]) -> None:
-        self.block.records[:] = [
-            r
-            for r in self.block.records
-            if r.body is None
-            or not predicate(r.header["type"], str(r.header.get("id", "")), r.body)
-        ]
 
 
 def _coordinates(body: Body, convert: Callable[[float], float], **values: float) -> Body:
@@ -369,7 +326,7 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
             device_name = descriptor.get("name") or ref
         vendor = library.get(device_id, {}).get("attributes", {})
         package = attrs.get("Footprint") or vendor.get("Footprint") or ""
-        package = library.get(package, {}).get("title") or package
+        package = library.get(package, {}).get("title", package)
         components.append(
             ComponentSpec(
                 **data,
@@ -444,7 +401,9 @@ def _outline_path(board: BoardOutline) -> list[str | float]:
     ]
 
 
-def _write_wires(editor: _Editor, design: CircuitDesign, keep_ports: bool) -> None:
+def _write_wires(
+    editor: _Editor, design: CircuitDesign, keep_ports: bool, docs: list[DocumentBlock]
+) -> None:
     # A WIRE owns one connected set of LINEs. Separate stubs sharing a net
     # need distinct parents so every visible NET attribute stays on its own stub.
     roots: dict[tuple[str, float, float], tuple[str, float, float]] = {}
@@ -480,14 +439,18 @@ def _write_wires(editor: _Editor, design: CircuitDesign, keep_ports: bool) -> No
                 endY=wire.end.y,
             ),
         )
+    ports = {}
     for label in design.net_labels:
         if label.is_global:
             if not keep_ports:
+                if label.net_name not in ports:
+                    ports[label.net_name] = global_port(label.net_name, docs)
+                part, symbol, device = ports[label.net_name]
                 pos = _xy(label.pos, mm_to_sch_unit)
                 uid = editor.add(
                     "COMPONENT",
                     {
-                        "partId": label.net_name,
+                        "partId": part,
                         **pos,
                         "attrs": {},
                         "rotation": api_angle_to_file_angle(label.rotation),
@@ -495,6 +458,10 @@ def _write_wires(editor: _Editor, design: CircuitDesign, keep_ports: bool) -> No
                         "yAxisDirection": "up",
                     },
                 )
+                for key, value in (("Symbol", symbol), ("Device", device)):
+                    editor.add(
+                        "ATTR", {"key": key, "value": value, "parentId": uid, "valueVisible": False}
+                    )
                 editor.add(
                     "ATTR",
                     {
@@ -703,7 +670,7 @@ def schematic_library_geometry(
     return result, extents
 
 
-def _style_sheet(design: CircuitDesign, project: _Project, sch: _Editor) -> None:
+def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
     profile = design.metadata.get("style_profile")
     if not profile:
         return
@@ -775,62 +742,6 @@ def _style_sheet(design: CircuitDesign, project: _Project, sch: _Editor) -> None
                         "y": body["y"] - 10,
                     },
                 )
-        if data.get("Symbol"):
-            continue
-        # Abstract domain designs have no vendor symbol. Embed a pin-numbered symbol
-        # whose hotspots are the very same local coordinates used by the wire builder.
-        symbol = _document("SYMBOL")
-        editor = _Editor(symbol)
-        editor.add(
-            "META", {"title": refs[ref].name, "description": "", "tags": [], "docType": 2}, "META"
-        )
-        editor.add("CANVAS", {"originX": 0, "originY": 0, "yAxisDirection": "up"}, "CANVAS")
-        pins = design.metadata["sch_pin_layout"][ref]
-        half_y = max([15] + [abs(mm_to_sch_unit(p[1])) + 5 for p in pins.values()])
-        part = editor.add("PART", {"title": refs[ref].name, "BBOX": [-20, -half_y, 20, half_y]})
-        editor.add(
-            "RECT",
-            {
-                "partId": part,
-                "dotX1": -20,
-                "dotY1": -half_y,
-                "dotX2": 20,
-                "dotY2": half_y,
-                "yAxisDirection": "up",
-            },
-        )
-        for number, (x, y, dx, dy) in pins.items():
-            pin = editor.add(
-                "PIN",
-                {
-                    "partId": part,
-                    "locked": False,
-                    "zIndex": 1,
-                    "display": True,
-                    "x": mm_to_sch_unit(x),
-                    "y": mm_to_sch_unit(y),
-                    "length": 10,
-                    "rotation": {(-1, 0): 0, (0, -1): 90, (1, 0): 180, (0, 1): 270}[dx, dy],
-                    "color": None,
-                    "pinShape": "NONE",
-                    "yAxisDirection": "up",
-                },
-            )
-            editor.add(
-                "ATTR",
-                {
-                    "partId": part,
-                    "parentId": pin,
-                    "key": "Pin Number",
-                    "value": number,
-                    "valueVisible": False,
-                },
-            )
-        project.docs["SCH_PAGE"].insert(-1, symbol)
-        body["partId"] = part
-        sch.add(
-            "ATTR", {"parentId": uid, "key": "Symbol", "value": symbol.uuid, "valueVisible": False}
-        )
 
 
 def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
@@ -876,15 +787,55 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
                     rec.header["id"] = compact(parts)
         for n in old.nets:
             n.net_name = renames.get(n.net_name, n.net_name)
-    _update_components(sch, design, old, False)
+    generated = {
+        b.uuid
+        for b in project.docs["PCB"]
+        if b.doc_type == "DEVICE"
+        and any(m.get("metadata", {}).get("edaPersonaSignature") for _, m in b.active("META"))
+    }
+    authored = {
+        a["Designator"]
+        for _, _, a in _parts(pcb.block)
+        if a.get("Designator") and a.get("Device") in generated
+    }
+    sch_refs = _update_components(sch, design, old, False)
     refs = _update_components(pcb, design, old, True)
-    if old is None or old.board != design.board:
+    previous = {c.designator: c for c in old.components} if old else {}
+    targets = refs.keys() - previous.keys()
+    fields = {
+        **dict.fromkeys(("name", "package", "role", "width_mm", "footprint_depth_mm"), True),
+        "pins": {"__all__": {"number", "name"}},
+    }
+    # Only regenerate previously synthesized libraries when their geometry or identity changes.
+    for component in design.components:
+        ref = component.designator
+        if ref in authored and component.model_dump(include=fields) != previous[ref].model_dump(
+            include=fields
+        ):
+            targets.add(ref)
+    # Upgrade legacy offline exports that predate embedded footprints. Preserve native libraries.
+    legacy = (
+        old is not None
+        and not any(b.doc_type == "FOOTPRINT" for b in project.docs["PCB"])
+        and pcb.block.records[0].body.get("client") == "eda-persona-layout"
+    )
+    if legacy:
+        targets = set(refs)
+    if targets or old is None:
+        embed_libraries(
+            design, project.docs, sch, pcb, sch_refs, refs, targets, old is None or legacy
+        )
+    if old is None or legacy or old.board != design.board:
         outlines = [
             b
             for _, b in pcb.block.active("POLY")
             if b.get("layerId") == 11 and b.get("path", [])[:1] == ["R"]
         ]
-        outline = outlines[0] if outlines else {"layerId": 11, "width": 10, "polyType": "NORMAL"}
+        outline = (
+            outlines[0] if outlines else {"layerId": 11, "width": 10, "polyType": "BOARD_OUTLINE"}
+        )
+        if legacy:
+            outline["polyType"] = "BOARD_OUTLINE"
         outline["path"] = _outline_path(design.board)
         outline.setdefault("metadata", {})["edaPersonaBoardMm"] = design.board.model_dump()
         if not outlines:
@@ -909,7 +860,7 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
                 or (k == "ATTR" and b.get("parentId") in groups and b.get("key") == "NET")
             )
         )
-        _write_wires(sch, design, keep_ports)
+        _write_wires(sch, design, keep_ports, project.docs["SCH_PAGE"])
     # A PCB placement pass must not regenerate the schematic's style primitives.
     style_fields = {
         "metadata": {"style_profile", "module_boxes", "module_notes", "sch_pin_layout"},
@@ -921,8 +872,8 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         old is None
         or old.model_dump(include=style_fields) != design.model_dump(include=style_fields)
     ):
-        _style_sheet(design, project, sch)
-    if old is None or old.nets != design.nets:
+        _style_sheet(design, sch)
+    if old is None or old.nets != design.nets or targets:
         native_nets = dict(pcb.block.active("NET"))
         pads: dict[tuple[str, str], list[tuple[str, Body]]] = defaultdict(list)
         for uid, body in pcb.block.active("PAD_NET"):
@@ -930,16 +881,26 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
             if len(parts) >= 3:
                 pads[parts[1], str(parts[2])].append((uid, body))
         pcb.remove(lambda k, uid, b: k in ("NET", "PAD_NET"))
+        footprints = {
+            b.uuid: {p["num"]: uid for uid, p in b.active("PAD")}
+            for b in project.docs["PCB"]
+            if b.doc_type == "FOOTPRINT"
+        }
+        pad_ids = {
+            uid: footprints.get(attrs.get("Footprint"), {}) for uid, _, attrs in _parts(pcb.block)
+        }
+        pcb.add("NET", {"netType": None, "retLine": True}, compact(["NET", ""]))
         for net in design.nets:
             net_id = compact(["NET", net.net_name])
             pcb.add("NET", native_nets.get(net_id, {"netType": None, "retLine": True}), net_id)
+        for net in design.nets:
             for ref, pin in net.nodes:
                 comp_id = refs.get(ref, ref)
                 previous = pads.get((comp_id, pin))
-                if previous:
+                if previous and ref not in targets:
                     uid, body = previous.pop(0)
                 else:
-                    uid = compact(["PAD_NET", comp_id, pin, f"pad-{pin}"])
+                    uid = compact(["PAD_NET", comp_id, pin, pad_ids.get(comp_id, {}).get(pin, "")])
                     body = {}
                 pcb.add("PAD_NET", {**body, "padNet": net.net_name}, uid)
     files = dict(project.extras)

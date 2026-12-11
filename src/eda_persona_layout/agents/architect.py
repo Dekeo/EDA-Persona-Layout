@@ -66,7 +66,7 @@ class ArchitectAgent:
             LLMMessage(
                 role="system",
                 content=(
-                    "Return one circuit topology JSON object. Example of a valid plan: "
+                    "Return one circuit topology JSON object without commentary or reasoning. Example of a valid plan: "
                     + json.dumps(example, separators=(",", ":"))
                     + ". For the requested circuit omit coordinates, wires, labels, and nets "
                     "(derived from pins). Include project_name and board width_mm/height_mm. "

@@ -363,10 +363,55 @@ function showTraces(traces) {
     ),
   );
 }
+const lightbox = $("lightbox");
+let zoom = 1;
+function setZoom(value) {
+  zoom = Math.min(6, Math.max(0.25, value));
+  $("lightbox-img").style.width = (zoom * 100) + "%";
+}
+$("zoom-in").onclick = () => setZoom(zoom * 1.25);
+$("zoom-out").onclick = () => setZoom(zoom / 1.25);
+$("zoom-reset").onclick = () => setZoom(1);
+$("lightbox-close").onclick = () => lightbox.close();
+lightbox.onclick = (event) => {
+  if (event.target === lightbox) {
+    const box = lightbox.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) lightbox.close();
+  }
+};
+$("close-wish-result").onclick = () => {
+  $("wish-result").hidden = true;
+  $("wish-form").querySelector("textarea").focus({preventScroll:true});
+  $("wish-form").scrollIntoView({behavior:"smooth"});
+};
+function deliveryActions(r) {
+  const bar = el("div", undefined, "delivery-actions");
+  const status = el("span");
+  status.setAttribute("role", "status");
+  const open = action("🚀 在嘉立创EDA中打开工程", async () => {
+    try {
+      await api("/api/open-project", "POST", {project_dir:r.project_dir});
+      status.textContent = "已在嘉立创EDA中打开工程";
+    } catch (e) { status.textContent = e.message; }
+  });
+  open.classList.add("primary");
+  const download = el("a", "📦 下载 .eprj3 工程包 (.zip)");
+  download.href = "/api/download-project?id=" + encodeURIComponent(r.run_id);
+  download.download = "";
+  const copy = action("📂 复制工程路径", async () => {
+    await navigator.clipboard.writeText(r.project_dir);
+    copy.textContent = "已复制";
+  });
+  bar.append(open, download, copy, status);
+  return bar;
+}
 function showDelivery(r) {
   const d = $("delivery"),
     report = r.critic_report;
-  d.replaceChildren(el("h2", r.ok ? "设计预览" : "生成中止"));
+  d.replaceChildren();
+  if (r.project_dir) d.append(deliveryActions(r));
+  d.append(el("h2", r.ok ? "设计预览" : "生成中止"));
   const gallery = el("div", undefined, "gallery");
   for (const [key, title] of [
     ["sch_preview", "原理图"],
@@ -376,12 +421,16 @@ function showDelivery(r) {
     if (!r.previews[key]) continue;
     const fig = el("figure"),
       img = el("img"),
-      link = el("a");
+      link = el("button");
     img.src = r.previews[key];
     img.alt = title;
-    link.href = img.src;
-    link.target = "_blank";
-    link.rel = "noopener";
+    link.onclick = () => {
+      $("lightbox-title").textContent = title;
+      $("lightbox-img").src = $("lightbox-original").href = img.src;
+      $("lightbox-img").alt = title;
+      setZoom(1);
+      lightbox.showModal();
+    };
     link.append(img);
     fig.append(el("figcaption", title), link);
     gallery.append(fig);
@@ -414,6 +463,7 @@ function showDelivery(r) {
   if (findings.length) d.append(table(["器件", "等级", "规则", "说明"], findings));
   d.append(el("p", "输出目录 · " + r.output_dir, "muted"));
   const links = el("div", undefined, "gridlinks");
+  if (r.project_dir) links.append(el("p", "解压工程包后，在工程目录打开 " + r.artifacts.eprj3.split(/[\\/]/).pop()));
   Object.entries(r.previews).forEach(([name, url]) => {
     const a = el("a", name);
     a.href = url;
