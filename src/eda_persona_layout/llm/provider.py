@@ -565,7 +565,13 @@ class UnifiedLLMClient:
                 status = response.status_code
                 if not response.is_success:
                     raise LLMError(f"HTTP {status}")
-                self._content(response)
+                try:
+                    self._content(response)
+                except LLMResponseFormatError as exc:
+                    if "reasoning" in str(exc).lower():
+                        message = "OK（推理模型已连通）"
+                    else:
+                        raise
         except LLMError as exc:
             ok, message = False, str(exc)
         return ProviderPingResult(

@@ -220,3 +220,17 @@ def test_transport_diagnosis(exc, expected):
     with pytest.raises(LLMError) as error:
         client_for(handle).chat([])
     assert str(error.value) == expected
+
+
+def test_ping_accepts_reasoning_model_empty_content():
+    def handle(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 64},
+            },
+        )
+
+    result = client_for(handle).ping()
+    assert result.ok and result.status_code == 200 and "推理模型" in result.message
