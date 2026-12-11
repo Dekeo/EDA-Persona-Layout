@@ -145,18 +145,4 @@ eda-persona sync-acceptance $summary.FullName --acceptance ACCEPTANCE.md
 - 实测真机 `live-apply` 在**含真实封装库**的工程上可正常事务提交摆件与健康探测；纯离线生成的独立副本因未内嵌官方 `FOOTPRINT` 库区块，客户端会读到 0 个可摆件器件并安全拦截写回（详见 [ACCEPTANCE.md](ACCEPTANCE.md)）；
 - 在线 6~10 家真实云端/本地模型厂商实测榜单与三位电子信息老师的审图反馈正在收集与整理中。
 
----
-
-## 迭代路线与相关文档
-
-- [x] **v0.1** `.eprj3` 双竖线流读写解析、真实 88 器件工程往返无损、`lceda-pro` CLI 桥接与 SVG 预览
-- [x] **v0.2** 官方 `format validate` 0-Error 合规、个人习惯 DNA 提取（`Style Profiler`）与网表等价原理图重构
-- [x] **v0.3** 物理约束 + 板壳机电协同 PCB 布局求解器、量化评测与外壳三件套导出（JSON / SVG / SCAD）
-- [x] **v0.4** 五角色许愿与改造编排、十家主流厂商统一适配层、E0–E6 电气算术 Critic 与闭环自愈
-- [x] **v0.5** 6 个可运行标准案例库 `cases/`、小模型 JSON 归一化、同版本多厂商评测矩阵与真机命令
-- [x] **v0.6** CC Switch 风格本机供应商配置中心、一键测速与零依赖本地 Web 控制台
-- [x] **v0.7** 极简表单 + OpenAI Responses 原生协议 + 模型列表拉取、Agent Skill 安装、`live-apply` 与验收表同步
-- [ ] **v1.0** 真实 6~10 家全球模型厂商同版本榜单、嘉立创真机与 3D 外壳截图、完整演示视频
-- [ ] **v1.1+** 落地三位电子信息老师审图迭代、立创基础库省钱替代与功耗降额检查、GitHub Pages 在线展示页
-
-更多材料：[目标验收表与实测矩阵 (ACCEPTANCE.md)](ACCEPTANCE.md) · [专家规则与 DFM 基线](docs/expert_knowledge_baseline.md) · [演示视频脚本](docs/demo_script.md) · [老师与社区反馈记录表](docs/expert_review_log.md)
+相关文档：[目标验收表与实测矩阵 (ACCEPTANCE.md)](ACCEPTANCE.md) · [专家规则与 DFM 基线](docs/expert_knowledge_baseline.md) · [演示视频脚本](docs/demo_script.md) · [老师与社区反馈记录表](docs/expert_review_log.md)
