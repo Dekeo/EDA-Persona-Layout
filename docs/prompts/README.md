@@ -24,4 +24,6 @@
 | 07 | `v0.7` | [07_v1.0_skill_and_polish.md](07_v1.0_skill_and_polish.md) | 极简 CC Switch 表单 + 获取模型列表/Responses API + `SKILL.md` 生态封装 + 真机写回与验收同步 | 已完成 (`v0.7.0`) |
 | 08 | `v0.8` | [08_v0.8_real_eprj3_and_ui_ux.md](08_v0.8_real_eprj3_and_ui_ux.md) | **真·可打开编辑的嘉立创 `.eprj3`（内嵌真实 SYMBOL/FOOTPRINT/DEVICE）** + Web 灯箱退出/一键在立创打开/下载 ZIP + 推理模型兼容修复 | 已完成 (`v0.8.0`) |
 | 09 | `v0.9` | [09_v0.9_harness_ui_and_live_monitor.md](09_v0.9_harness_ui_and_live_monitor.md) | **前端交给 Claude**：DeepSeek HARNESS 极简桌面工作台风格重构 + 模型实时思考/生成可视化面板 + 侧栏历史设计记录 | 已完成 (`v0.9.0`) |
-| 10 | `v1.0+` | 实测榜单、老师审图反馈与 `v1.1 / v1.2` 持续迭代 | 真实 6–10 家厂商榜单 + 真机截图 + 演示视频 → 后续 `v1.1` 基础库省钱/降额、`v1.2` GitHub Pages 展示页 | 待启动 |
+| 10A | `v0.10-A` | [10a_v0.10_codex_backend_routing_workspace_desktop.md](10a_v0.10_codex_backend_routing_workspace_desktop.md) | **后端交给 Codex**：修 E5 串联保险丝误报 + 五角色分模型编排与自动回退链 + 自定义本地保存目录 & 原生弹窗 + `eda-persona desktop` 独立桌面端入口 | 待 Codex 执行 |
+| 10B | `v0.10-B` | [10b_v0.10_claude_settings_and_routing_ui.md](10b_v0.10_claude_settings_and_routing_ui.md) | **前端交给 Claude**：AstrBot 风格设置页（五角色分模型路由 + 回退链 + 本地保存目录）+ 工作台多模型直选与目录胶囊 | 待 10A 完成后执行 |
+| 11 | `v1.0+` | 实测榜单、老师审图反馈与 `v1.1 / v1.2` 持续迭代 | 真实 6–10 家厂商榜单 + 真机截图 + 演示视频 → 后续 `v1.1` 基础库省钱/降额、`v1.2` GitHub Pages 展示页 | 待启动 |
