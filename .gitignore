@@ -17,6 +17,7 @@ venv/
 
 # Generated artifacts & local EDA scratch outputs
 outputs/
+benchmarks/runs/
 *.log
 
 # Local reference materials (do NOT commit copyrighted PDFs or raw teacher logs)

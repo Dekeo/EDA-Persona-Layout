@@ -1,0 +1,20 @@
+{
+  "case_id": "case02_stm32_style_transfer",
+  "kind": "normal",
+  "title": "STM32 双风格迁移",
+  "description": "重构同一最小系统，回读网表并从工程辨识画像。",
+  "mode": "style_transfer",
+  "input": {
+    "presets": [
+      "modular_netlabel",
+      "compact_signal_flow"
+    ]
+  },
+  "expected": {
+    "exit_code": 0,
+    "equivalent": true,
+    "recognized": true,
+    "distinct_styles": true,
+    "title_intrusions": 0
+  }
+}

@@ -50,7 +50,7 @@ flowchart LR
 - [x] **v0.2（痛点一攻克）**：官方 `lceda-pro format validate` 0-Error 合规补齐 + `Style Profiler` 个人习惯 DNA 提取器 + `SchematicRestyler` 原理图风格化重构引擎（58 项测试通过，网表 100% 电气等价，0 侵入 A4 标题栏）
 - [x] **v0.3（痛点二攻克）**：物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 布局门禁 + 外壳联动交接包（`enclosure_spec.json` / SVG / `.scad`）
 - [x] **v0.4** 五角色许愿与工程改造、十家模型配置、E0–E6 算术审查、限轮修复和交付前网表回读。
-- [ ] **v0.5（多模型实测与真机验证）**：3 个正常案例 + 3 个异常案例全量验证、多厂商模型实测记录与嘉立创EDA真机联调
+- [x] **v0.5** 六个标准案例、厂商评测引擎、官方格式校验与工程打开命令。离线基线 6/6，在线成绩按实测记录。
 - [ ] **v1.0（最终交付）**：Agent Skill 封装、一键复现脚本、A/B 对比演示视频与完整文档
 
 ---
@@ -65,7 +65,7 @@ flowchart LR
 | 核心模块 | M2 | `Style Profiler` 个人习惯提取与风格化原理图生成 | 已完成 (`v0.2.0`) |
 | 核心模块 | M3 | 物理约束 + 板壳协同确定性 PCB 布局求解器（飞线降幅 ≥25%，0 重叠，外壳联动） | 已完成 (`v0.3.0`) |
 | 核心模块 | M4 | Multi-Agent 协同闭环 + Critic 自动检错修复 | 已完成 (`v0.4.0`) |
-| 核心模块 | M5 | 统一多模型适配层与同版本同样例自动化评测 | 四种 HTTP 协议已离线验证，厂商同题实测待 v0.5 |
+| 核心模块 | M5 | 统一多模型适配层与同版本同样例自动化评测 | v0.5 矩阵与离线基线已验证，在线厂商成绩待测 |
 | 正常测试 | T1 | 案例 1：Type-C 供电 555/LED 呼吸灯充电板端到端闭环 | 已验证 (`v0.4.0`) |
 | 正常测试 | T2 | 案例 2：STM32/ESP32 最小系统板双风格迁移对比 | 已验证 (`v0.2.0`) |
 | 正常测试 | T3 | 案例 3：带 Type-C + Buck DC-DC + 晶振控制板物理与板壳协同布局优化 | 已验证 (`v0.3.0`) |
@@ -88,6 +88,33 @@ pip install -e ".[dev]"
 # 3. 运行测试套件（随版本迭代持续扩充）
 pytest
 ```
+
+### v0.5 六个标准案例
+
+在仓库根目录激活 `.venv` 后，执行 `eda-persona run-cases --out outputs/v05_cases`。总表在 `outputs/v05_cases/suite_report.json`，包含每个案例的实测指标、产物路径及逐文件官方校验计数。重复运行保留上一轮工程。任一案例失败时命令返回非零。
+
+| 单案命令 | 预期结果 |
+| --- | --- |
+| `eda-persona run-cases --case case01_555_breathing_led` | 555 锂电充电板通过审查，Type-C 侧壁开口和 LED 顶盖窗口合规。0 重叠、0 标题栏侵入，交付工程、三张 SVG 和外壳规格及 SCAD。 |
+| `eda-persona run-cases --case case02_stm32_style_transfer` | 从两份 STM32 工程回抽出各自的连线与电源命名风格，逐脚网表等价，标题栏侵入为 0。 |
+| `eda-persona run-cases --case case03_buck_control_placement` | 26 器件、65 × 42 mm 控制板飞线降幅 ≥25%，接口、去耦和微集群全部达标，接口最多占两条边，交付外壳 JSON 与 SCAD。 |
+| `eda-persona run-cases --case edge01_small_enclosure_conflict` | 7 × 5 mm 板框触发退出码 2 并建议扩容。12 × 12 mm 单面排不下，启用双面后低矮被动件翻面，0 重叠。两阶段均符合预期时案例返回 0。 |
+| `eda-persona run-cases --case edge02_sparse_profile_fallback` | 画像保留有效的 VSS 偏好，网格回退为 2.54 mm。缺封装和网标的参考工程产生非空 warnings 与 fallback_fields。 |
+| `eda-persona run-cases --case edge03_critic_self_heal` | 初审定位 E6 反接、E3 缺上拉、去耦超距、USB 错边错向。修复后回读工程复检，退出码 0、违例 0。 |
+
+### 同版本模型评测与真机命令
+
+默认使用 mock。Case 01 的 Architect 调用选定模型生成拓扑，Case 02 至 Edge 03 使用固定输入复核设计工具链。报告逐案列出模型请求次数。配置文件可在顶层用 `case_ids` 指定子集，也可重复传入 `--case`。各模型共用一次选定的案例集合。
+
+```powershell
+eda-persona eval-models --config benchmarks/models.example.json --out benchmarks/runs --only-vendor mock
+eda-persona format-check outputs/v05_cases/case01_555_breathing_led/555-Breathing-Light
+eda-persona open-in-eda outputs/v05_cases/case01_555_breathing_led/555-Breathing-Light
+```
+
+十个云端或本地厂商模板与 mock 配置见 [models.example.json](benchmarks/models.example.json)。按账号实际可用的模型标识填写 `model`。中转站可覆盖 `base_url`、`api_style`、`api_key_env`，密钥由对应环境变量提供。Ollama 需在本机运行并已加载所配置模型。运行后查看 `benchmarks/runs/<run_id>/summary.json`、各厂商 JSON 与 `benchmarks/MODEL_COMPATIBILITY.md`。报告保留配置模型名及服务端返回的版本，同一厂商多个通过模型计一次。[离线基线示例](benchmarks/baseline_mock_report.md)
+
+`format-check` 对每个源文件列出 error、warning、info 计数。客户端可通过 `LCEDA_PRO_PATH` 指定。未安装时案例表将官方校验标为 SKIP，也可显式传入 `--skip-official-validate`。`open-in-eda` 默认打印命令，加 `--live` 打开工程，加 `--headless` 选择隐藏窗口。
 
 ### v0.4 许愿、审查与工程改造
 

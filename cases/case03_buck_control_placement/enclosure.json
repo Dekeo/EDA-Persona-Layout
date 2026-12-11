@@ -1,0 +1,14 @@
+{
+  "height_keepout_zones": [
+    {
+      "name": "battery",
+      "bbox": {
+        "min_x": 6,
+        "min_y": 19,
+        "max_x": 16,
+        "max_y": 29
+      },
+      "max_height_mm": 1.3
+    }
+  ]
+}

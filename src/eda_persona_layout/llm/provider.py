@@ -169,6 +169,10 @@ class UnifiedLLMClient:
         self.config = config
         self.transport = transport
         self.handler = handler
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self.request_count = 0
+        self.reported_models: set[str] = set()
 
     def _request(self, messages, key):
         cfg = self.config
@@ -266,6 +270,7 @@ class UnifiedLLMClient:
             path, headers, payload = self._request(messages, key)
             with httpx.Client(timeout=cfg.timeout_sec, transport=self.transport) as client:
                 for attempt in range(3):
+                    self.request_count += 1
                     try:
                         response = client.post(
                             cfg.base_url.rstrip("/") + path, headers=headers, json=payload
@@ -285,12 +290,22 @@ class UnifiedLLMClient:
                             raise LLMError(f"{cfg.vendor} returned HTTP {status}")
                     time.sleep(0.25 * 2**attempt)
             try:
-                content, prompt, completion = self._parse(response.json())
+                data = response.json()
+                content, prompt, completion = self._parse(data)
+                reported = data.get("modelVersion") or data.get("model")
+                if isinstance(reported, str):
+                    self.reported_models.add(
+                        reported.replace(key, "[REDACTED]") if key else reported
+                    )
                 if not isinstance(content, str) or not content.strip():
                     raise ValueError
                 prompt, completion = int(prompt), int(completion)
             except (ValueError, KeyError, IndexError, AttributeError, TypeError):
                 raise LLMResponseFormatError(f"Invalid {cfg.api_style} response envelope") from None
+            if key:
+                content = content.replace(key, "[REDACTED]")
+        self.total_prompt_tokens += prompt
+        self.total_completion_tokens += completion
         return LLMResponse(
             vendor=cfg.vendor,
             model=cfg.model,

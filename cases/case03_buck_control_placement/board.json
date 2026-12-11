@@ -1,0 +1,1129 @@
+{
+  "project_name": "Control-03",
+  "board": {
+    "width_mm": 65.0,
+    "height_mm": 42.0,
+    "origin": {
+      "x": -8.0,
+      "y": 3.0
+    }
+  },
+  "components": [
+    {
+      "designator": "J1",
+      "name": "Type-C power",
+      "package": "USB-C",
+      "role": "connector",
+      "module": "input",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 35.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 7.5,
+      "footprint_depth_mm": 9.0,
+      "height_mm": 3.0,
+      "plug_clearance_mm": 1.2,
+      "pins": [
+        {
+          "number": "1",
+          "name": "VBUS",
+          "net": "VBUS"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "U1",
+      "name": "Buck converter",
+      "package": "SOT-23-6",
+      "role": "power",
+      "module": "power",
+      "sch_pos": {
+        "x": 50.0,
+        "y": 35.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.0,
+      "footprint_depth_mm": 3.0,
+      "height_mm": 1.2,
+      "pins": [
+        {
+          "number": "1",
+          "name": "VBUS",
+          "net": "VBUS"
+        },
+        {
+          "number": "2",
+          "name": "SW",
+          "net": "SW"
+        },
+        {
+          "number": "3",
+          "name": "FB",
+          "net": "FB"
+        },
+        {
+          "number": "4",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "L1",
+      "name": "Power inductor",
+      "package": "SMD",
+      "role": "passive",
+      "module": "power",
+      "sch_pos": {
+        "x": 85.0,
+        "y": 35.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 5.0,
+      "footprint_depth_mm": 5.0,
+      "height_mm": 4.5,
+      "pins": [
+        {
+          "number": "1",
+          "name": "SW",
+          "net": "SW"
+        },
+        {
+          "number": "2",
+          "name": "3V3",
+          "net": "3V3"
+        }
+      ]
+    },
+    {
+      "designator": "D1",
+      "name": "Schottky diode",
+      "package": "SMA",
+      "role": "protection",
+      "module": "power",
+      "sch_pos": {
+        "x": 120.0,
+        "y": 35.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.0,
+      "footprint_depth_mm": 2.0,
+      "height_mm": 1.2,
+      "pins": [
+        {
+          "number": "1",
+          "name": "GND",
+          "net": "GND"
+        },
+        {
+          "number": "2",
+          "name": "SW",
+          "net": "SW"
+        }
+      ]
+    },
+    {
+      "designator": "C1",
+      "name": "Input filter",
+      "package": "0805",
+      "role": "passive",
+      "module": "power",
+      "sch_pos": {
+        "x": 155.0,
+        "y": 35.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 2.0,
+      "footprint_depth_mm": 1.25,
+      "height_mm": 1.0,
+      "pins": [
+        {
+          "number": "1",
+          "name": "VBUS",
+          "net": "VBUS"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "C2",
+      "name": "Output filter",
+      "package": "0805",
+      "role": "passive",
+      "module": "power",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 63.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 2.0,
+      "footprint_depth_mm": 1.25,
+      "height_mm": 1.0,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "R1",
+      "name": "Feedback upper",
+      "package": "0603",
+      "role": "passive",
+      "module": "power",
+      "sch_pos": {
+        "x": 50.0,
+        "y": 63.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "FB",
+          "net": "FB"
+        }
+      ]
+    },
+    {
+      "designator": "R2",
+      "name": "Feedback lower",
+      "package": "0603",
+      "role": "passive",
+      "module": "power",
+      "sch_pos": {
+        "x": 85.0,
+        "y": 63.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "FB",
+          "net": "FB"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "U2",
+      "name": "Controller",
+      "package": "QFN-48",
+      "role": "mcu",
+      "module": "logic",
+      "sch_pos": {
+        "x": 120.0,
+        "y": 63.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 6.0,
+      "footprint_depth_mm": 6.0,
+      "height_mm": 1.2,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        },
+        {
+          "number": "3",
+          "name": "OSC_IN",
+          "net": "OSC_IN"
+        },
+        {
+          "number": "4",
+          "name": "OSC_OUT",
+          "net": "OSC_OUT"
+        },
+        {
+          "number": "5",
+          "name": "KEY_A",
+          "net": "KEY_A"
+        },
+        {
+          "number": "6",
+          "name": "KEY_B",
+          "net": "KEY_B"
+        },
+        {
+          "number": "7",
+          "name": "LED_A",
+          "net": "LED_A"
+        },
+        {
+          "number": "8",
+          "name": "LED_B",
+          "net": "LED_B"
+        },
+        {
+          "number": "9",
+          "name": "SCL",
+          "net": "SCL"
+        },
+        {
+          "number": "10",
+          "name": "SDA",
+          "net": "SDA"
+        }
+      ]
+    },
+    {
+      "designator": "Y1",
+      "name": "8 MHz crystal",
+      "package": "3225",
+      "role": "crystal",
+      "module": "logic",
+      "sch_pos": {
+        "x": 155.0,
+        "y": 63.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.2,
+      "footprint_depth_mm": 2.5,
+      "height_mm": 0.9,
+      "pins": [
+        {
+          "number": "1",
+          "name": "OSC_IN",
+          "net": "OSC_IN"
+        },
+        {
+          "number": "2",
+          "name": "OSC_OUT",
+          "net": "OSC_OUT"
+        }
+      ]
+    },
+    {
+      "designator": "C3",
+      "name": "18 pF load",
+      "package": "0603",
+      "role": "passive",
+      "module": "logic",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 91.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "OSC_IN",
+          "net": "OSC_IN"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "C4",
+      "name": "18 pF load",
+      "package": "0603",
+      "role": "passive",
+      "module": "logic",
+      "sch_pos": {
+        "x": 50.0,
+        "y": 91.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "OSC_OUT",
+          "net": "OSC_OUT"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "C5",
+      "name": "0.1 uF",
+      "package": "0603",
+      "role": "decoupling",
+      "module": "logic",
+      "sch_pos": {
+        "x": 85.0,
+        "y": 91.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "C6",
+      "name": "0.1 uF",
+      "package": "0603",
+      "role": "decoupling",
+      "module": "logic",
+      "sch_pos": {
+        "x": 120.0,
+        "y": 91.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "C7",
+      "name": "0.1 uF",
+      "package": "0603",
+      "role": "decoupling",
+      "module": "logic",
+      "sch_pos": {
+        "x": 155.0,
+        "y": 91.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "J2",
+      "name": "Sensor header",
+      "package": "JST",
+      "role": "connector",
+      "module": "sensor",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 119.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 4.0,
+      "footprint_depth_mm": 7.0,
+      "height_mm": 2.8,
+      "edge_preference": "right",
+      "pins": [
+        {
+          "number": "1",
+          "name": "3V3",
+          "net": "3V3"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        },
+        {
+          "number": "3",
+          "name": "SCL",
+          "net": "SCL"
+        },
+        {
+          "number": "4",
+          "name": "SDA",
+          "net": "SDA"
+        }
+      ]
+    },
+    {
+      "designator": "K1",
+      "name": "Pushbutton",
+      "package": "SMD",
+      "role": "button",
+      "module": "logic",
+      "sch_pos": {
+        "x": 50.0,
+        "y": 119.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.0,
+      "footprint_depth_mm": 3.0,
+      "height_mm": 2.0,
+      "is_user_facing": true,
+      "pins": [
+        {
+          "number": "1",
+          "name": "KEY_A",
+          "net": "KEY_A"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "R3",
+      "name": "LED current limit",
+      "package": "0603",
+      "role": "passive",
+      "module": "logic",
+      "sch_pos": {
+        "x": 85.0,
+        "y": 119.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "LED_A",
+          "net": "LED_A"
+        },
+        {
+          "number": "2",
+          "name": "LED_KA",
+          "net": "LED_KA"
+        }
+      ]
+    },
+    {
+      "designator": "D2",
+      "name": "Status LED",
+      "package": "0805",
+      "role": "led",
+      "module": "logic",
+      "sch_pos": {
+        "x": 120.0,
+        "y": 119.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 2.0,
+      "footprint_depth_mm": 1.25,
+      "height_mm": 0.8,
+      "pins": [
+        {
+          "number": "1",
+          "name": "LED_KA",
+          "net": "LED_KA"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "K2",
+      "name": "Pushbutton",
+      "package": "SMD",
+      "role": "button",
+      "module": "logic",
+      "sch_pos": {
+        "x": 155.0,
+        "y": 119.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.0,
+      "footprint_depth_mm": 3.0,
+      "height_mm": 2.0,
+      "is_user_facing": true,
+      "pins": [
+        {
+          "number": "1",
+          "name": "KEY_B",
+          "net": "KEY_B"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "R4",
+      "name": "LED current limit",
+      "package": "0603",
+      "role": "passive",
+      "module": "logic",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 147.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 1.6,
+      "footprint_depth_mm": 0.8,
+      "height_mm": 0.6,
+      "pins": [
+        {
+          "number": "1",
+          "name": "LED_B",
+          "net": "LED_B"
+        },
+        {
+          "number": "2",
+          "name": "LED_KB",
+          "net": "LED_KB"
+        }
+      ]
+    },
+    {
+      "designator": "D3",
+      "name": "Status LED",
+      "package": "0805",
+      "role": "led",
+      "module": "logic",
+      "sch_pos": {
+        "x": 50.0,
+        "y": 147.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 2.0,
+      "footprint_depth_mm": 1.25,
+      "height_mm": 0.8,
+      "pins": [
+        {
+          "number": "1",
+          "name": "LED_KB",
+          "net": "LED_KB"
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "net": "GND"
+        }
+      ]
+    },
+    {
+      "designator": "H1",
+      "name": "Mounting hole",
+      "package": "M3",
+      "role": "mounting_hole",
+      "module": "logic",
+      "sch_pos": {
+        "x": 85.0,
+        "y": 147.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.2,
+      "footprint_depth_mm": 3.2,
+      "height_mm": 0.0,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H2",
+      "name": "Mounting hole",
+      "package": "M3",
+      "role": "mounting_hole",
+      "module": "logic",
+      "sch_pos": {
+        "x": 120.0,
+        "y": 147.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.2,
+      "footprint_depth_mm": 3.2,
+      "height_mm": 0.0,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H3",
+      "name": "Mounting hole",
+      "package": "M3",
+      "role": "mounting_hole",
+      "module": "logic",
+      "sch_pos": {
+        "x": 155.0,
+        "y": 147.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.2,
+      "footprint_depth_mm": 3.2,
+      "height_mm": 0.0,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H4",
+      "name": "Mounting hole",
+      "package": "M3",
+      "role": "mounting_hole",
+      "module": "logic",
+      "sch_pos": {
+        "x": 15.0,
+        "y": 175.0
+      },
+      "pcb_pos": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "width_mm": 3.2,
+      "footprint_depth_mm": 3.2,
+      "height_mm": 0.0,
+      "keepout_radius_mm": 3.2
+    }
+  ],
+  "nets": [
+    {
+      "net_name": "VBUS",
+      "nodes": [
+        [
+          "J1",
+          "1"
+        ],
+        [
+          "U1",
+          "1"
+        ],
+        [
+          "C1",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "GND",
+      "nodes": [
+        [
+          "J1",
+          "2"
+        ],
+        [
+          "U1",
+          "4"
+        ],
+        [
+          "D1",
+          "1"
+        ],
+        [
+          "C1",
+          "2"
+        ],
+        [
+          "C2",
+          "2"
+        ],
+        [
+          "R2",
+          "2"
+        ],
+        [
+          "U2",
+          "2"
+        ],
+        [
+          "C3",
+          "2"
+        ],
+        [
+          "C4",
+          "2"
+        ],
+        [
+          "C5",
+          "2"
+        ],
+        [
+          "C6",
+          "2"
+        ],
+        [
+          "C7",
+          "2"
+        ],
+        [
+          "J2",
+          "2"
+        ],
+        [
+          "K1",
+          "2"
+        ],
+        [
+          "D2",
+          "2"
+        ],
+        [
+          "K2",
+          "2"
+        ],
+        [
+          "D3",
+          "2"
+        ]
+      ]
+    },
+    {
+      "net_name": "SW",
+      "nodes": [
+        [
+          "U1",
+          "2"
+        ],
+        [
+          "L1",
+          "1"
+        ],
+        [
+          "D1",
+          "2"
+        ]
+      ]
+    },
+    {
+      "net_name": "FB",
+      "nodes": [
+        [
+          "U1",
+          "3"
+        ],
+        [
+          "R1",
+          "2"
+        ],
+        [
+          "R2",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "3V3",
+      "nodes": [
+        [
+          "L1",
+          "2"
+        ],
+        [
+          "C2",
+          "1"
+        ],
+        [
+          "R1",
+          "1"
+        ],
+        [
+          "U2",
+          "1"
+        ],
+        [
+          "C5",
+          "1"
+        ],
+        [
+          "C6",
+          "1"
+        ],
+        [
+          "C7",
+          "1"
+        ],
+        [
+          "J2",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "OSC_IN",
+      "nodes": [
+        [
+          "U2",
+          "3"
+        ],
+        [
+          "Y1",
+          "1"
+        ],
+        [
+          "C3",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "OSC_OUT",
+      "nodes": [
+        [
+          "U2",
+          "4"
+        ],
+        [
+          "Y1",
+          "2"
+        ],
+        [
+          "C4",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "KEY_A",
+      "nodes": [
+        [
+          "U2",
+          "5"
+        ],
+        [
+          "K1",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "KEY_B",
+      "nodes": [
+        [
+          "U2",
+          "6"
+        ],
+        [
+          "K2",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "LED_A",
+      "nodes": [
+        [
+          "U2",
+          "7"
+        ],
+        [
+          "R3",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "LED_B",
+      "nodes": [
+        [
+          "U2",
+          "8"
+        ],
+        [
+          "R4",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "SCL",
+      "nodes": [
+        [
+          "U2",
+          "9"
+        ],
+        [
+          "J2",
+          "3"
+        ]
+      ]
+    },
+    {
+      "net_name": "SDA",
+      "nodes": [
+        [
+          "U2",
+          "10"
+        ],
+        [
+          "J2",
+          "4"
+        ]
+      ]
+    },
+    {
+      "net_name": "LED_KA",
+      "nodes": [
+        [
+          "R3",
+          "2"
+        ],
+        [
+          "D2",
+          "1"
+        ]
+      ]
+    },
+    {
+      "net_name": "LED_KB",
+      "nodes": [
+        [
+          "R4",
+          "2"
+        ],
+        [
+          "D3",
+          "1"
+        ]
+      ]
+    }
+  ],
+  "power_rails": [
+    {
+      "net_name": "VBUS",
+      "nominal_v": 5.0
+    },
+    {
+      "net_name": "3V3",
+      "nominal_v": 3.3
+    },
+    {
+      "net_name": "GND",
+      "nominal_v": 0.0,
+      "is_ground": true
+    }
+  ]
+}

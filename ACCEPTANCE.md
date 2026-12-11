@@ -15,8 +15,8 @@
 | G2 | 个人习惯 DNA 提取器（Style Profiler）与风格化原理图生成 | 20% | 58 项测试全过、本机 `lceda-pro format validate` 12 份文件均 0-Error、STM32 最小系统三风格对比且网表 100% 等价、残缺工程安全降级告警 | 已完成 | v0.2.0 |
 | G3 | 物理约束 + 板壳机电协同确定性 PCB 布局求解器 | 25% | 0 器件重叠、板边接口与螺丝柱禁布 100% 合规、关键去耦距离 100% 达标、飞线总长较基线下降 ≥25%、导出 `enclosure_spec.json`/`.scad`（`tests/test_v03_placement.py`） | 已完成 | v0.3.0 |
 | G4 | 多 Agent 协同闭环与 Critic 异常自愈机制 | 20% | `tests/test_v04_agents_critic.py` 验证五角色追踪、E0–E6、故障注入、限轮修复、写盘回读与四态退出码 | 已完成 | v0.4.0 |
-| G5 | 3 正常 + 3 异常可运行测试案例与一键复现脚本 | 10% | `cases/` 目录全部案例一键运行通过并输出预期报告 | 待开发 | v0.5 |
-| G6 | 多模型厂商统一适配与同版本同样例实测 | 10% | `benchmarks/` 目录下各厂商完整运行日志与评测汇总表 | 待开发 | v0.5 |
+| G5 | 3 正常 + 3 异常可运行测试案例与一键复现脚本 | 10% | `cases/` 目录全部案例一键运行通过，3 正常 + 3 异常，27 份源文件官方校验 0 error | 已完成 | v0.5.0 |
+| G6 | 多模型厂商统一适配与同版本同样例实测 | 10% | `benchmarks/` 模型矩阵、逐案记录、服务端模型版本、脱敏命令与厂商去重 | 引擎及离线基线已验证，在线成绩待测 | v0.5.0 |
 
 ---
 
@@ -59,7 +59,34 @@ v0.4.0 已在离线测试中覆盖十家厂商的配置注册及四类 HTTP 协�
 | 9 | ByteDance (Doubao) | 待填（扩展） | - | - | - | - | - | - | 计划中 |
 | 10 | Local / Ollama | 待填（扩展） | - | - | - | - | - | - | 计划中 |
 
-## 四、 v0.4.0 复现
+## 四、v0.5.0 实测与复现
+
+在仓库根目录执行以下 PowerShell 命令。单案入口及六项预期见 [README](README.md#v05-六个标准案例)，评测输出格式见 [mock 实测报告](benchmarks/baseline_mock_report.md)。
+
+```powershell
+.\.venv\Scripts\eda-persona.exe run-cases --out outputs/v05_cases
+.\.venv\Scripts\eda-persona.exe eval-models --config benchmarks/models.example.json --out benchmarks/runs --only-vendor mock
+.\.venv\Scripts\pytest.exe -q
+.\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\ruff.exe format --check src tests
+```
+
+| 案例 | v0.5.0 本机 mock 基线 |
+| --- | --- |
+| Case 01 | 555 工程交付成功，USB 在指定板边、LED 对应顶盖窗口，0 重叠、0 标题栏侵入。 |
+| Case 02 | 两份落盘工程均与 STM32 原始网表等价。回抽分别识别模块化网标与直接信号流、电源前缀与裸电压命名。 |
+| Case 03 | 26 器件，65 × 42 mm。飞线估算总长下降 51.13%，接口、去耦和微集群达标率均为 100%，接口占两条边。 |
+| Edge 01 | 固定内腔返回 2，建议板框 15 × 10 mm。同组六个低矮元件在 12 × 12 mm 板上经双面回退后零重叠。 |
+| Edge 02 | 非法画像和稀疏工程合计记录 23 条告警，工程回抽给出 4 个回退字段。 |
+| Edge 03 | 初审定位电解电容反接（P0）、SDA 缺上拉（P1）、去耦超距、USB 错边错向。一轮修复后，落盘工程复检为 0 违例。 |
+
+嘉立创EDA专业版 4.1.128.eafc08c8 实际校验了 27 份 `.esch2`、`.ecfg` 和 `.epcb2` 文件，合计 0 error、0 warning。每份文件的计数可从 `suite_report.json` 的 `metrics.official_files` 核对。
+
+全量回归 101 项通过，Ruff 静态检查和格式检查通过。屏蔽真实客户端探测与外网连接后，97 项通过、4 项官方校验跳过。`format-check` 已在 555 工程上实跑；`open-in-eda --headless --live` 已打开同一工程并返回会话编号，本次验证会话已关闭。
+
+MockTransport 在三家模拟厂商、四条模型配置上检查请求、用量、版本记录、按厂商去重及密钥脱敏。离线基线与模拟协议结果均单列，在线厂商覆盖数待实际调用后更新。
+
+## 五、 v0.4.0 复现
 
 ```powershell
 .\.venv\Scripts\pytest.exe -q tests/test_v04_agents_critic.py

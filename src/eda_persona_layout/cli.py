@@ -1,6 +1,7 @@
 """Command-line entry points for offline EasyEDA Pro projects."""
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Annotated
 
@@ -31,6 +32,8 @@ from .eda.svg_preview import (
     render_pcb_svg,
     render_schematic_svg,
 )
+from .eval.cases import run_all_cases
+from .eval.model_matrix import ModelMatrixEvaluator
 from .llm.provider import BUILTIN_PROVIDERS, UnifiedLLMClient, resolve_provider
 from .persona.profile import (
     get_builtin_profile,
@@ -56,6 +59,126 @@ from .placement.solver import PhysicsEnclosurePlacer, generate_baseline_layout
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
+
+
+@app.command("run-cases")
+def run_cases_command(
+    cases_dir: Path = Path("cases"),
+    out: Path = Path("outputs/cases"),
+    case_ids: Annotated[list[str] | None, typer.Option("--case")] = None,
+    provider: str = "mock",
+    model: str | None = None,
+    base_url: str | None = None,
+    skip_official_validate: bool = False,
+):
+    """Run the selected standard acceptance cases and write suite_report.json."""
+    try:
+        client = UnifiedLLMClient(resolve_provider(provider, model, base_url))
+        report = run_all_cases(
+            cases_dir,
+            out,
+            client,
+            case_ids=case_ids,
+            verify_official_format=not skip_official_validate,
+        )
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    table = Table("Case", "Kind", "Result", "Exit", "Official", "ms")
+    for r in report.results:
+        table.add_row(
+            r.case_id,
+            r.kind,
+            "PASS" if r.passed else "FAIL",
+            str(r.exit_code),
+            {True: "PASS", False: "FAIL", None: "SKIP"}[r.official_validate_ok],
+            f"{r.duration_ms:.0f}",
+        )
+    console.print(table)
+    for r in report.results:
+        for error in r.errors:
+            console.print(f"{r.case_id} · {error}", markup=False)
+    passed = report.passed_normal + report.passed_edge
+    console.print(
+        f"{passed}/{len(report.results)} passed · {out / 'suite_report.json'}", markup=False
+    )
+    if passed != len(report.results):
+        raise typer.Exit(1)
+
+
+@app.command("eval-models")
+def eval_models_command(
+    config: Annotated[Path, typer.Option()],
+    out: Path = Path("benchmarks/runs"),
+    cases_dir: Path = Path("cases"),
+    only_vendor: str | None = None,
+    only_model: str | None = None,
+    case_ids: Annotated[list[str] | None, typer.Option("--case")] = None,
+    markdown_out: Path = Path("benchmarks/MODEL_COMPATIBILITY.md"),
+    skip_official_validate: bool = False,
+):
+    """Benchmark configured models on the same cases and generate a Chinese report."""
+    try:
+        report = ModelMatrixEvaluator().run(
+            config,
+            out,
+            cases_dir=cases_dir,
+            only_vendor=only_vendor,
+            only_model=only_model,
+            case_ids=case_ids,
+            markdown_out=markdown_out,
+            verify_official_format=not skip_official_validate,
+        )
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    for m in report.models:
+        console.print(f"{m.vendor} · {m.model} · {m.passed_cases}/{m.total_cases}", markup=False)
+    console.print(str(out / report.run_id / "summary.json"), markup=False)
+    console.print(str(markdown_out), markup=False)
+    if not all(m.passed_all for m in report.models):
+        raise typer.Exit(1)
+
+
+@app.command("format-check")
+def format_check(project_dir: Path):
+    """Run the official validator on every schematic, configuration and PCB stream."""
+    root = (
+        project_dir.parent
+        if project_dir.is_file() and project_dir.suffix.lower() == ".eprj3"
+        else project_dir
+    )
+    try:
+        results = LcedaCliBridge(dry_run=False).validate_project_official(root)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    table = Table("File", "Result", "error", "warning", "info")
+    for path, r in results:
+        summary = (r.parsed_json or {}).get("value", {}).get("summary", {})
+        table.add_row(
+            str(path.relative_to(root)),
+            "PASS" if r.ok else "FAIL",
+            *(str(summary.get(k, "—")) for k in ("error", "warning", "info")),
+        )
+        if not r.ok:
+            console.print(r.stderr or r.stdout, markup=False)
+    console.print(table)
+    if not all(r.ok for _, r in results):
+        raise typer.Exit(1)
+
+
+@app.command("open-in-eda")
+def open_in_eda(project_dir: Path, headless: bool = False, live: bool = False):
+    """Preview the open command, or launch the local editor with --live."""
+    paths = list(project_dir.glob("*.eprj3")) if project_dir.is_dir() else [project_dir]
+    if len(paths) != 1 or not paths[0].is_file() or paths[0].suffix.lower() != ".eprj3":
+        raise typer.BadParameter("Specify a project index or a directory with one .eprj3 file")
+    bridge = LcedaCliBridge(dry_run=not live)
+    cmd = bridge.build_open_project_cmd(paths[0], headless)
+    console.print(subprocess.list2cmdline(cmd), markup=False, soft_wrap=True)
+    result = bridge.run_command(cmd)
+    if live:
+        console.print(result.stdout or result.stderr, markup=False, soft_wrap=True)
+    if not result.ok:
+        raise typer.Exit(1)
 
 
 def _enclosure(path):
@@ -497,7 +620,7 @@ def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
     if result.dry_run:
         console.print("Dry run: lceda-pro doctor (use --live to check the installation)")
     else:
-        console.print(result.stdout or result.stderr, markup=False)
+        console.print(result.stdout or result.stderr, markup=False, soft_wrap=True)
     if not result.ok:
         console.print("Check that lceda-pro is on PATH and the EasyEDA Pro client is running.")
         raise typer.Exit(1)

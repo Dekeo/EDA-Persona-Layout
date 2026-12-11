@@ -1,0 +1,34 @@
+{
+  "case_id": "edge01_small_enclosure_conflict",
+  "kind": "edge",
+  "title": "固定内腔与双面回退",
+  "description": "对同一组六个低矮器件先测试过小内腔，再在紧凑板框双面放置。",
+  "mode": "small_enclosure",
+  "input": {
+    "tiny_mm": [
+      7,
+      5
+    ],
+    "compact_mm": [
+      12,
+      12
+    ],
+    "part_count": 6,
+    "part_size_mm": [
+      4,
+      4,
+      0.6
+    ]
+  },
+  "expected": {
+    "exit_code": 0,
+    "blocked_exit_code": 2,
+    "blocked_without_project": true,
+    "recommended_expansion": true,
+    "single_side_infeasible": true,
+    "both_layers": true,
+    "low_passives_flipped": true,
+    "overlaps": 0,
+    "violations": 0
+  }
+}

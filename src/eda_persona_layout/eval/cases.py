@@ -1,0 +1,164 @@
+"""Discover, execute and verify the shared acceptance cases."""
+
+from pathlib import Path
+from tempfile import mkdtemp
+from time import perf_counter
+from typing import Any, Literal
+
+from pydantic import Field
+
+from ..agents.orchestrator import HardwareWorkflowOrchestrator
+from ..core.models import Model
+from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.eprj3 import publish_files
+from ..llm.provider import UnifiedLLMClient
+from .scenarios import SCENARIOS
+
+Kind = Literal["normal", "edge"]
+
+
+class CaseDefinition(Model):
+    case_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    kind: Kind
+    title: str
+    description: str
+    mode: str
+    input: dict[str, Any]
+    expected: dict[str, Any] = Field(min_length=1)
+    directory: Path = Field(default=Path("."), exclude=True)
+
+    def asset(self, key):
+        path = (self.directory / self.input[key]).resolve()
+        if not path.is_relative_to(self.directory.resolve()):
+            raise ValueError(f"Asset outside case directory: {key}")
+        return path
+
+
+class CaseRunResult(Model):
+    case_id: str
+    kind: Kind
+    title: str
+    passed: bool = False
+    exit_code: int = 0
+    duration_ms: float = 0
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    artifacts: dict[str, str] = Field(default_factory=dict)
+    official_validate_ok: bool | None = None
+    errors: list[str] = Field(default_factory=list)
+
+
+class SuiteRunReport(Model):
+    results: list[CaseRunResult]
+    passed_normal: int
+    passed_edge: int
+    duration_ms: float
+
+
+def discover_cases(cases_dir: Path) -> list[CaseDefinition]:
+    cases = []
+    for path in sorted(cases_dir.glob("*/case.json")):
+        case = CaseDefinition.model_validate_json(path.read_bytes())
+        case.directory = path.parent.resolve()
+        cases.append(case)
+    if not cases:
+        raise ValueError(f"No case.json found under {cases_dir}")
+    if len({c.case_id.casefold() for c in cases}) != len(cases):
+        raise ValueError("Duplicate case IDs")
+    return cases
+
+
+def select_cases(cases, case_ids=None):
+    if not case_ids:
+        return cases
+    missing = set(case_ids) - {c.case_id for c in cases}
+    if missing:
+        raise ValueError(f"Unknown cases: {', '.join(sorted(missing))}")
+    return [c for c in cases if c.case_id in case_ids]
+
+
+def _matches(actual, expected):
+    if isinstance(expected, dict):
+        if not expected or expected.keys() - {"min", "max"} or not isinstance(actual, (float, int)):
+            return False
+        return expected.get("min", float("-inf")) <= actual <= expected.get("max", float("inf"))
+    return actual == expected
+
+
+def run_case(
+    case_def: CaseDefinition,
+    output_root: Path,
+    client: UnifiedLLMClient,
+    critic_client: UnifiedLLMClient | None = None,
+    verify_official_format: bool = True,
+) -> CaseRunResult:
+    start = perf_counter()
+    result = CaseRunResult(**case_def.model_dump(include={"case_id", "kind", "title"}))
+    calls = client.request_count
+    try:
+        root = output_root.resolve() / case_def.case_id
+        try:
+            root.mkdir(parents=True)
+        except FileExistsError:
+            # Preserve prior evidence and avoid editing a project opened in the GUI.
+            root = Path(mkdtemp(prefix=case_def.case_id + "-", dir=output_root.resolve()))
+        scenario = SCENARIOS.get(case_def.mode)
+        if not scenario:
+            raise ValueError(f"Unknown case mode: {case_def.mode}")
+        scenario(case_def, root, HardwareWorkflowOrchestrator(client, critic_client), result)
+        for key, expected in case_def.expected.items():
+            actual = result.exit_code if key == "exit_code" else result.metrics.get(key)
+            if not _matches(actual, expected):
+                result.errors.append(f"{key}: expected {expected}, observed {actual}")
+        for name, path in result.artifacts.items():
+            if not Path(path).is_file() or Path(path).stat().st_size == 0:
+                result.errors.append(f"Missing artifact: {name}")
+        if verify_official_format and (exe := discover_lceda_executable()):
+            result.official_validate_ok = False
+            reports = {}
+            valid = True
+            for path, validation in LcedaCliBridge(exe, dry_run=False).validate_project_official(
+                root
+            ):
+                rel = path.relative_to(root).as_posix()
+                reports[rel] = (validation.parsed_json or {}).get("value", {}).get("summary", {})
+                if not validation.ok:
+                    valid = False
+                    result.errors.append(
+                        f"format validate {rel}: {validation.stderr or validation.stdout}"
+                    )
+            result.metrics["official_files"] = reports
+            result.official_validate_ok = valid
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        result.errors.append(str(exc))
+    result.passed = not result.errors
+    if result.errors and result.exit_code == 0:
+        result.exit_code = 1
+    result.metrics["model_requests"] = client.request_count - calls
+    result.duration_ms = round((perf_counter() - start) * 1000, 2)
+    return result
+
+
+def run_all_cases(
+    cases_dir: Path,
+    output_root: Path,
+    client: UnifiedLLMClient,
+    critic_client: UnifiedLLMClient | None = None,
+    verify_official_format: bool = True,
+    case_ids: list[str] | None = None,
+) -> SuiteRunReport:
+    start = perf_counter()
+    cases = select_cases(discover_cases(cases_dir), case_ids)
+    results = [
+        run_case(case, output_root, client, critic_client, verify_official_format) for case in cases
+    ]
+    report = SuiteRunReport(
+        results=results,
+        passed_normal=sum(r.passed and r.kind == "normal" for r in results),
+        passed_edge=sum(r.passed and r.kind == "edge" for r in results),
+        duration_ms=round((perf_counter() - start) * 1000, 2),
+    )
+    output_root.mkdir(parents=True, exist_ok=True)
+    publish_files(
+        output_root, {Path("suite_report.json"): report.model_dump_json(indent=2).encode()}
+    )
+    return report

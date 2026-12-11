@@ -1,0 +1,30 @@
+{
+  "case_id": "case03_buck_control_placement",
+  "kind": "normal",
+  "title": "Buck 晶振控制板布局",
+  "description": "比较 26 个器件的布局与基线，并交接机壳。",
+  "mode": "placement",
+  "input": {
+    "design": "board.json",
+    "enclosure": "enclosure.json"
+  },
+  "expected": {
+    "exit_code": 0,
+    "components": 26,
+    "board_mm": [
+      65,
+      42
+    ],
+    "reduction_pct": {
+      "min": 25
+    },
+    "violations": 0,
+    "edge_rate": 1,
+    "decoupling_rate": 1,
+    "cluster_rate": 1,
+    "io_edges": {
+      "max": 2
+    },
+    "handoff_valid": true
+  }
+}

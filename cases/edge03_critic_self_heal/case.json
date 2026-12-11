@@ -1,0 +1,21 @@
+{
+  "case_id": "edge03_critic_self_heal",
+  "kind": "edge",
+  "title": "Critic 故障自愈",
+  "description": "在 STM32 工程中反接电解电容、移除 SDA 上拉，移动去耦和翻转 USB。",
+  "mode": "self_heal",
+  "input": {
+    "electrolytic": "C2",
+    "pullup": "R6",
+    "decoupling": "C5",
+    "usb": "J1"
+  },
+  "expected": {
+    "exit_code": 0,
+    "all_faults_detected": true,
+    "repair_rounds": {
+      "min": 1
+    },
+    "violations": 0
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "case_id": "edge02_sparse_profile_fallback",
+  "kind": "edge",
+  "title": "残缺参考风格回退",
+  "description": "读取非法画像及缺封装、缺网标的工程，保留可用偏好。",
+  "mode": "sparse_profile",
+  "input": {
+    "profile": "sparse_profile.json"
+  },
+  "expected": {
+    "exit_code": 0,
+    "profile_defaulted": true,
+    "warning_count": {
+      "min": 1
+    },
+    "fallback_count": {
+      "min": 1
+    },
+    "project_defaulted": true
+  }
+}

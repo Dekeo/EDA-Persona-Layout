@@ -5,6 +5,7 @@ from pydantic import ValidationError
 from ..core.models import CircuitDesign
 from ..llm.provider import LLMError, LLMMessage, LLMResponseFormatError, UnifiedLLMClient
 from ..persona.profile import StyleProfile
+from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
 from .topologies import breathing_light, controller
 
@@ -32,20 +33,60 @@ class ArchitectAgent:
                 plan = controller(brief.project_name, buck=True)
             return plan, plan.to_design()
 
+        example = {
+            "project_name": "Input",
+            "board": {"width_mm": 40, "height_mm": 30},
+            "components": [
+                {
+                    "designator": "J1",
+                    "name": "Power input",
+                    "role": "connector",
+                    "package": "HDR-2",
+                    "edge_preference": "left",
+                    "pins": [
+                        {"number": "1", "name": "VBUS", "net": "VBUS"},
+                        {"number": "2", "name": "GND", "net": "GND"},
+                    ],
+                    "width_mm": 5,
+                    "footprint_depth_mm": 3,
+                    "sch_pos": {"x": 0, "y": 0},
+                    "pcb_pos": {"x": 0, "y": 0},
+                }
+            ],
+            "nets": [
+                {"net_name": "VBUS", "nodes": [["J1", "1"]]},
+                {"net_name": "GND", "nodes": [["J1", "2"]]},
+            ],
+            "power_rails": [
+                {"net_name": "VBUS", "nominal_v": 5, "source_designator": "J1"},
+                {"net_name": "GND", "nominal_v": 0, "is_ground": True},
+            ],
+        }
         messages = [
             LLMMessage(
                 role="system",
-                content="Design a circuit using real pin assignments, rail sources, "
-                "ratings and mechanical dimensions in mm. Match pin nets to net nodes. Return only a JSON "
-                "object satisfying this ArchitecturePlan JSON Schema:\n"
-                + json.dumps(ArchitecturePlan.model_json_schema(), ensure_ascii=False),
+                content=(
+                    "Return one circuit topology JSON object. Example of a valid plan: "
+                    + json.dumps(example, separators=(",", ":"))
+                    + ". For the requested circuit omit coordinates, wires, labels, and nets "
+                    "(derived from pins). Include project_name and board width_mm/height_mm. "
+                    "Use real pin numbers and name every connected net. "
+                    "Group parts by module. Roles: mcu, ic, power, passive, decoupling, crystal, "
+                    "connector, protection, led, button, sensor, analog, mounting_hole, other. "
+                    "Specify voltage/source for rails, capacitor polarity and voltage ratings, "
+                    "user-facing LEDs, connector edge preferences and unusual dimensions in mm."
+                ),
             ),
             LLMMessage(
                 role="user",
                 content=json.dumps(
                     {
-                        "brief": brief.model_dump(mode="json", exclude={"reference_projects"}),
-                        "style": style.model_dump(),
+                        "wish": brief.wish_text,
+                        "project_name": brief.project_name,
+                        "preferred_passive_package": style.preferred_passive_package,
+                        "enclosure": brief.enclosure.model_dump(exclude_defaults=True)
+                        if brief.enclosure
+                        else None,
                     },
                     ensure_ascii=False,
                 ),
@@ -55,9 +96,10 @@ class ArchitectAgent:
             response = None
             try:
                 response = self.client.chat(messages, expect_json=True)
-                plan = ArchitecturePlan.model_validate(response.parsed_json)
+                data = normalize_plan(response.parsed_json)
                 if brief.project_name:
-                    plan.project_name = brief.project_name
+                    data["project_name"] = brief.project_name
+                plan = ArchitecturePlan.model_validate(data)
                 design = plan.to_design()
                 if errors := design.validate_integrity():
                     raise ValueError("; ".join(errors))

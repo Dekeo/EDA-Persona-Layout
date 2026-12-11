@@ -54,6 +54,20 @@ class LcedaCliBridge:
     def build_format_validate_cmd(self, target_path: Path) -> list[str]:
         return [self.executable, "format", "validate", str(target_path)]
 
+    def build_open_project_cmd(self, project_path: Path, headless: bool = False) -> list[str]:
+        cmd = [self.executable, "open", "--path", str(project_path.resolve())]
+        return [*cmd, "--headless", "true"] if headless else cmd
+
+    def validate_project_official(self, project_dir: Path) -> list[tuple[Path, CliExecResult]]:
+        sources = sorted(
+            p
+            for p in project_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".esch2", ".ecfg", ".epcb2"}
+        )
+        if not sources:
+            raise ValueError(f"No EDA source streams in {project_dir}")
+        return [(p, self.validate_file_official(p)) for p in sources]
+
     def build_session_list_cmd(self) -> list[str]:
         return [self.executable, "session", "list"]
 
@@ -73,7 +87,7 @@ class LcedaCliBridge:
         result = self.run_command(self.build_format_validate_cmd(target_path))
         if result.ok and not result.dry_run:
             value = (result.parsed_json or {}).get("value", {})
-            result.ok = value.get("summary", {}).get("error") == 0
+            result.ok = value.get("ok") is not False and value.get("summary", {}).get("error") == 0
         return result
 
     def build_invoke_cmd(

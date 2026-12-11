@@ -1,0 +1,20 @@
+{
+  "case_id": "case01_555_breathing_led",
+  "kind": "normal",
+  "title": "555 锂电呼吸灯",
+  "description": "从许愿生成工程并验证电路、PCB 与外壳窗口。",
+  "mode": "wish",
+  "input": {
+    "wish_text": "做一块锂电池供电的 555 呼吸灯板，要能 Type-C 充电"
+  },
+  "expected": {
+    "exit_code": 0,
+    "overlaps": 0,
+    "title_intrusions": 0,
+    "usb_at_edge": true,
+    "led_windows": true,
+    "timer_555": true,
+    "charging": true,
+    "delivery_complete": true
+  }
+}
