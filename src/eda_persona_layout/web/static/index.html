@@ -92,36 +92,43 @@
         </div>
         <div class="grid">
           <label>供应商名称<input name="name" required placeholder="例如：我的中转站" /></label>
-          <label
-            >厂商归属<input name="vendor" required list="vendors" /><datalist
-              id="vendors"
-            ></datalist
-          ></label>
           <label>备注<input name="note" /></label
-          ><label>官网链接<input name="homepage" type="url" /></label>
-          <label class="wide"
-            >API Key<input name="api_key" type="password" autocomplete="new-password"
-          /></label>
-          <label class="wide"
-            >请求地址<input name="base_url" type="url" placeholder="https://api.example.com/v1"
-          /></label>
-          <label class="check wide"
-            ><input name="full_url" type="checkbox" />完整 URL（直接请求此端点）</label
-          >
+          ><label class="wide">官网链接（可选）<input name="homepage" type="url" /></label>
+          <div class="wide">
+            <label for="key-field">API Key</label>
+            <div class="input-actions"><input id="key-field" name="api_key" type="password" autocomplete="new-password" />
+              <button type="button" id="show-key" aria-label="显示密钥" aria-pressed="false">👁</button></div>
+          </div>
+          <div class="wide">
+            <div class="field-heading"><label for="endpoint">API 请求地址</label>
+              <label class="check"><input name="full_url" type="checkbox" />完整 URL</label></div>
+            <div class="input-actions"><input id="endpoint" name="base_url" type="url" placeholder="https://api.example.com" />
+              <button type="button" id="test-draft">测速</button></div>
+          </div>
+          <p id="protocol-hint" class="wide hint"></p>
         </div>
         <details>
           <summary>高级选项</summary>
           <div class="grid">
             <label
-              >API 格式<select name="api_style">
-                <option>openai_compatible</option>
-                <option>anthropic</option>
-                <option>google_gemini</option>
-                <option>ollama</option>
-                <option>mock</option>
+              >上游格式<select name="api_style">
+                <option value="openai_compatible">Chat Completions</option>
+                <option value="openai_responses">Responses (原生)</option>
+                <option value="anthropic">Anthropic Messages (原生)</option>
+                <option value="google_gemini">Google Gemini (原生)</option>
+                <option value="ollama">Ollama</option>
+                <option value="mock">Mock · 离线</option>
               </select></label
             >
-            <label>模型名称<input name="model" required /></label>
+            <label>厂商归属<input name="vendor" list="vendors" placeholder="custom" /><datalist id="vendors"></datalist></label>
+            <div class="wide mapping">
+              <div class="field-heading"><strong>模型映射</strong><div>
+                <button type="button" id="fetch-models">获取模型列表</button>
+                <button type="button" id="add-model">＋ 添加模型</button></div></div>
+              <label>默认模型<input name="model" required /></label>
+              <label>搜索或输入模型 ID<input id="model-query" type="search" placeholder="按关键词过滤" /></label>
+              <div id="model-list"></div>
+            </div>
             <label>认证请求头<input name="auth_header" placeholder="使用协议默认值" /></label>
             <label
               >认证前缀<select name="prefix_mode">

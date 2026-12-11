@@ -52,7 +52,8 @@ flowchart LR
 - [x] **v0.4** 五角色许愿与工程改造、十家模型配置、E0–E6 算术审查、限轮修复和交付前网表回读。
 - [x] **v0.6** 本机自定义供应商、短请求测速、激活配置、同版本评测与本地 Web 工作台。
 - [x] **v0.5** 六个标准案例、厂商评测引擎、官方格式校验与工程打开命令。离线基线 6/6，在线成绩按实测记录。
-- [ ] **v1.0（最终交付）**：Agent Skill 封装、一键复现脚本、A/B 对比演示视频与完整文档
+- [x] **v0.7** 原生 Responses、模型列表、多模型评测、Agent Skill 安装、PCB 事务写回与健康探测、验收表同步和演示分镜。
+- [ ] **v1.0（最终交付）** 真实多厂商榜单、老师与社区反馈、演示视频。
 
 ---
 
@@ -90,13 +91,37 @@ pip install -e ".[dev]"
 pytest
 ```
 
-### v0.6 本地控制台与自定义供应商
+### v0.7 安装与完整复现（PowerShell）
+
+在仓库根目录使用 Python 3.11+。可通过环境变量 `LCEDA_PRO_PATH` 指向本机嘉立创EDA专业版可执行文件。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\Activate.ps1
+eda-persona install-skill --target codex
+eda-persona run-cases --out outputs/v07_cases
+$suite = Get-Content -Raw -Encoding utf8 outputs/v07_cases/suite_report.json | ConvertFrom-Json
+$board = Split-Path $suite.results[0].artifacts.eprj3
+eda-persona format-check $board
+eda-persona live-apply $board
+.\.venv\Scripts\pytest.exe -q
+.\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\ruff.exe format --check src tests
+```
+
+预期六案全部 PASS。安装了官方 CLI 时检查每份源文件的 error 列。默认 `live-apply` 展示两个待执行命令及 JS 摘要。执行真机写回时，先 `eda-persona open-in-eda $board --live`，在目标工程点选 PCB 页，再运行 `eda-persona live-apply $board --live`；有多个会话时用 `--session ID` 指定。摆件进入同一撤销组，健康表另列器件数、网络数、飞线数与 DRC 叶节点数。任何一步失败，命令返回非零。GUI 打开工程期间严禁从磁盘覆盖同一份源文件。
+
+`install-skill` 还支持 `--target claude`、`--target antigravity`。Cursor 或嘉立创专用 Agent 可用 `--target custom --dest <宿主的skills目录>`，安装器会创建 `eda-persona-layout` 子目录。已有同名技能时用 `--force` 更新。源码与 wheel 均包含技能；自定义资源根可设 `EDA_PERSONA_SKILL_DIR`。命令决策树与参数见[技能包](skills/eda-persona-layout/SKILL.md)。录屏和审图分别使用[演示脚本](docs/demo_script.md)与[反馈记录表](docs/expert_review_log.md)。
+
+### 本地控制台与自定义供应商
 
 从仓库根目录运行 `eda-persona ui`，浏览器会打开 [本地控制台](http://127.0.0.1:8765/)。使用 `eda-persona ui --port 8766 --no-browser` 可指定端口并手动打开页面。按 Ctrl+C 关闭服务。
 
 - **供应商管理**。选择内置预设或添加自定义连接，填写模型、请求地址和凭据。完整 URL 开关适用于中转专用端点。关闭时按协议补全路径。高级选项支持自定义认证头、前缀和评测开关。编辑时留空 API Key 会保留已有密钥。
 - **硬件工作台**。输入需求并选择风格，使用 Mock 可直接离线生成。使用「当前激活供应商」可调用已配置模型。页面显示五角色步骤、布局指标、Critic 分级及三张 SVG。工程和板壳文件保存在 `outputs/ui/` 下的独立运行目录。
-- **兼容性评测**。勾选参与的供应商与案例。表格按通过案例数、总耗时排序。总耗时包含生成、验证和读写。供应商卡片的测速值来自一次短请求。
+- **模型列表**。填写请求地址与凭据即可测速。在「高级选项」选上游格式，可使用 `Responses (原生)`。「获取模型列表」支持保存前拉取、按关键词过滤、点击添加或设为默认，也可手动输入 ID。根域名自动补全生成路径，带版本的中转前缀按原样使用。
+- **兼容性评测**。展开供应商并逐个勾选模型和案例。报告显示推断的厂商、逐模型通过率和耗时。同一中转站可评测多家厂商，多个同厂模型只计一家。
 
 本机配置保存在 `~/.eda-persona/providers.json`。可用 `EDA_PERSONA_CONFIG_DIR` 指向 Git 仓库外的私有目录。直接填写的密钥以明文保存在该文件中。使用环境变量时，文件只需记录变量名。CLI 交互输入密钥时会隐藏输入。直接密钥的优先级高于环境变量。
 
@@ -112,6 +137,19 @@ eda-persona provider-remove "我的模型"
 ```
 
 `wish` 和 `run-cases` 默认使用 Mock。`eval-models --provider active` 只评测当前配置，`--from-saved` 读取所有启用评测的配置。JSON 与 Markdown 报告沿用 `benchmarks/` 输出路径，复现命令引用配置名称。单个配置可用 `--only-profile "我的模型"` 筛选。
+
+### 同一中转站的多厂商实测
+
+单中转站、多模型的六案实测可用以下命令复现。先用实际的中转站域名、模型 ID 与凭据环境变量配置，评测的运行目录由命令打印。验收表会选取每家表现最好的同一模型运行，逐案记录保留所有模型。
+
+```powershell
+eda-persona provider-add --name Relay --vendor custom --model gpt-4.1-mini --api-style openai_responses --url https://relay.example --api-key-env RELAY_API_KEY
+eda-persona provider-models Relay --save
+# 只保存匹配的可选模型时可用 provider-models Relay --filter claude --save
+eda-persona eval-models --from-saved --only-profile Relay --out benchmarks/runs
+$summary = Get-ChildItem benchmarks/runs/*/summary.json | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+eda-persona sync-acceptance $summary.FullName --acceptance ACCEPTANCE.md
+```
 
 ### v0.5 六个标准案例
 

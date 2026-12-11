@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const form = $("provider-form"),
   fields = form.elements;
 let providers, presets;
+let mapped = new Set(), discovered = [], editId = 0;
 const latency = new Map();
 
 function el(tag, text, cls) {
@@ -64,7 +65,13 @@ function check(name, value, label, selected) {
   return node;
 }
 function edit(profile, existing = false) {
+  editId++;
   form.reset();
+  mapped = new Set(profile.models || []);
+  discovered = [];
+  fields.api_key.type = "password";
+  $("show-key").setAttribute("aria-pressed", "false");
+  $("show-key").setAttribute("aria-label", "显示密钥");
   $("form-title").textContent = existing ? "编辑供应商" : "添加新供应商";
   $("form-error").textContent = "";
   for (const key of [
@@ -90,25 +97,69 @@ function edit(profile, existing = false) {
   fields.prefix_mode.value =
     profile.auth_prefix == null ? "auto" : profile.auth_prefix === "" ? "none" : "custom";
   fields.prefix_mode.onchange();
-  form.querySelector("details").open = !fields.model.value;
+  form.querySelector("details").open = false;
+  updateHint();
+  renderModels();
   $("editor").showModal();
   (existing ? fields.note : fields.name).focus();
 }
 fields.prefix_mode.onchange = () => {
   $("custom-prefix").hidden = fields.prefix_mode.value !== "custom";
 };
-fields.vendor.onchange = () => {
-  const p = providers.presets.find((p) => p.vendor === fields.vendor.value);
-  if (p && !fields.name.readOnly) {
-    for (const k of ["model", "base_url", "api_style", "api_key_env"]) fields[k].value = p[k] ?? "";
+function updateHint() {
+  const style = fields.api_style.selectedOptions[0].textContent;
+  $("protocol-hint").textContent = style + " · " + (fields.api_style.value === "mock"
+    ? "离线运行" : fields.full_url.checked ? "生成请求使用完整地址" : "按协议自动补全请求路径");
+}
+fields.full_url.onchange = fields.api_style.onchange = updateHint;
+$("show-key").onclick = () => {
+  const show = fields.api_key.type === "password";
+  fields.api_key.type = show ? "text" : "password";
+  $("show-key").setAttribute("aria-pressed", String(show));
+  $("show-key").setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥");
+};
+function renderModels() {
+  const list = $("model-list"), query = $("model-query").value.trim().toLowerCase();
+  list.replaceChildren();
+  const names = new Set([fields.model.value, ...mapped, ...discovered]);
+  for (const name of names) {
+    if (!name || !name.toLowerCase().includes(query)) continue;
+    const row = el("div", undefined, "model-row");
+    row.append(el("span", name));
+    if (name === fields.model.value) row.append(el("small", "默认模型"));
+    else {
+      row.append(action("设为默认", () => {
+        if (fields.model.value) mapped.add(fields.model.value);
+        fields.model.value = name;
+        mapped.add(name);
+        renderModels();
+      }));
+      row.append(action(mapped.has(name) ? "移除" : "添加", () => {
+        if (mapped.has(name)) mapped.delete(name);
+        else mapped.add(name);
+        renderModels();
+      }));
+    }
+    list.append(row);
   }
+}
+$("model-query").oninput = fields.model.oninput = renderModels;
+$("add-model").onclick = () => {
+  const query = $("model-query"), id = query.value.trim();
+  if (!id) { query.focus(); return; }
+  mapped.add(id);
+  if (!fields.model.value) fields.model.value = id;
+  query.value = "";
+  renderModels();
 };
 fields.model.oninvalid = () => {
   form.querySelector("details").open = true;
 };
-form.onsubmit = async (event) => {
-  event.preventDefault();
+function draft() {
   const data = Object.fromEntries(new FormData(form));
+  data.models = [...mapped];
+  data.vendor ||= "custom";
+  if (!data.model) delete data.model;
   data.full_url = fields.full_url.checked;
   data.enabled_for_eval = fields.enabled_for_eval.checked;
   data.auth_prefix =
@@ -119,6 +170,31 @@ form.onsubmit = async (event) => {
         : fields.auth_prefix.value;
   delete data.prefix_mode;
   for (const key of ["api_key_env", "auth_header"]) data[key] ||= null;
+  return data;
+}
+async function probe(button, list) {
+  const current = editId;
+  button.disabled = true;
+  $("form-error").textContent = "";
+  try {
+    const result = await api("/api/providers/" + (list ? "models" : "ping"), "POST", draft());
+    if (current !== editId) return;
+    if (list) {
+      discovered = result.models;
+      renderModels();
+      $("form-error").textContent = "已获取 " + discovered.length + " 个模型";
+    } else $("form-error").textContent = result.ok ? result.latency_ms.toFixed(1) + " ms" : result.message;
+  } catch (e) {
+    if (current === editId) $("form-error").textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+$("fetch-models").onclick = (e) => probe(e.currentTarget, true);
+$("test-draft").onclick = (e) => probe(e.currentTarget, false);
+form.onsubmit = async (event) => {
+  event.preventDefault();
+  const data = draft();
   const button = event.submitter;
   button.disabled = true;
   try {
@@ -133,7 +209,8 @@ form.onsubmit = async (event) => {
   }
 };
 $("close").onclick = $("cancel").onclick = () => $("editor").close();
-$("add").onclick = () => edit({ api_style: "openai_compatible", enabled_for_eval: true });
+$("add").onclick = () => edit({ api_style: "openai_compatible", model: "gpt-4.1-mini", enabled_for_eval: true });
+$("editor").addEventListener("close", () => { fields.api_key.value = ""; editId++; });
 document.querySelectorAll("[data-tab]").forEach((btn) => {
   btn.onclick = () => {
     notice();
@@ -196,8 +273,14 @@ async function refresh() {
     );
     card.append(buttons);
     cards.append(card);
-    if (p.enabled_for_eval)
-      choices.append(check("profiles", p.name, p.name + " · " + p.model, true));
+    if (p.enabled_for_eval) {
+      const group = el("details");
+      group.open = true;
+      group.append(el("summary", p.name));
+      for (const model of new Set([p.model, ...p.models]))
+        group.append(check("selections", JSON.stringify({profile: p.name, model}), model, true));
+      choices.append(group);
+    }
   });
   if (!cards.children.length)
     cards.append(el("p", "尚未保存供应商。选择下方预设或添加自定义连接。", "empty"));
@@ -320,9 +403,9 @@ $("eval-form").onsubmit = (e) => {
   e.preventDefault();
   busy(e.submitter, async () => {
     const data = new FormData(e.target);
-    const selected = { profiles: data.getAll("profiles"), case_ids: data.getAll("case_ids") };
-    if (!selected.profiles.length || !selected.case_ids.length)
-      throw Error("请选择至少一个供应商和一个案例");
+    const selected = { selections: data.getAll("selections").map((s) => JSON.parse(s)), case_ids: data.getAll("case_ids") };
+    if (!selected.selections.length || !selected.case_ids.length)
+      throw Error("请选择至少一个模型和一个案例");
     $("ranking").replaceChildren(el("p", "正在运行所选案例…", "muted"));
     try {
       const r = await api("/api/eval-saved", "POST", selected);
@@ -331,10 +414,11 @@ $("eval-form").onsubmit = (e) => {
       );
       $("ranking").replaceChildren(
         el("h2", "评测结果 · v" + r.app_version),
+        el("p", "通过所选案例的独立厂商数：" + r.passed_vendors),
         table(
-          ["供应商", "模型", "通过案例", "通过率", "总耗时", "模型请求"],
+          ["配置 / 厂商", "模型", "通过案例", "通过率", "总耗时", "模型请求"],
           rows.map((m) => [
-            m.profile_name || m.vendor,
+            [m.profile_name, m.vendor].filter(Boolean).join(" / "),
             m.model,
             m.passed_cases + "/" + m.total_cases,
             Math.round((100 * m.passed_cases) / m.total_cases) + "%",

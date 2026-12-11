@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from ..core.models import Model
 
@@ -52,15 +52,37 @@ class ProviderConfig(Model):
     enabled_for_eval: bool = True
     vendor: str = Field(min_length=1)
     model: str = Field(min_length=1)
-    api_style: Literal["openai_compatible", "anthropic", "google_gemini", "ollama", "mock"]
+    models: list[str] = Field(default_factory=list)
+    api_style: Literal[
+        "openai_compatible", "openai_responses", "anthropic", "google_gemini", "ollama", "mock"
+    ]
     base_url: str | None = None
     api_key_env: str | None = None
     timeout_sec: float = Field(default=60, gt=0)
     temperature: float = Field(default=0.2, ge=0)
     max_tokens: int = Field(default=4096, gt=0)
 
+    @field_validator("models")
+    @classmethod
+    def normalize_models(cls, values: list[str]) -> list[str]:
+        names = [name.strip() for name in values]
+        if not all(names):
+            raise ValueError("Model IDs must be nonempty")
+        return list(dict.fromkeys(names))
+
     def effective_key(self) -> str:
         return self.api_key or (os.getenv(self.api_key_env, "") if self.api_key_env else "")
+
+    def evaluation_models(self) -> list["ProviderConfig"]:
+        entries = []
+        for model in dict.fromkeys([self.model, *self.models]):
+            vendor = (
+                self.vendor
+                if self.api_style == "mock"
+                else infer_vendor_from_model(model, self.vendor)
+            )
+            entries.append(self.model_copy(update={"model": model, "vendor": vendor}))
+        return entries
 
     def secrets(self) -> set[str]:
         env = os.getenv(self.api_key_env, "") if self.api_key_env else ""
@@ -73,6 +95,8 @@ class ProviderConfig(Model):
 
     def __repr_args__(self):
         for name, value in super().__repr_args__():
+            if name == "models":
+                value = [self.redact(model) for model in value]
             yield name, self.redact(value) if isinstance(value, str) else value
 
     def redact(self, value: str) -> str:
@@ -86,6 +110,23 @@ class ProviderConfig(Model):
 class LLMMessage(Model):
     role: Literal["system", "user", "assistant"]
     content: str
+
+
+def infer_vendor_from_model(model_name: str, fallback_vendor: str = "custom") -> str:
+    name = model_name.rsplit("/", 1)[-1].lower()
+    for prefixes, vendor in (
+        (("gpt", "o1", "o3", "o4"), "openai"),
+        (("claude",), "anthropic"),
+        (("gemini",), "google"),
+        (("kimi", "moonshot"), "kimi"),
+        (("grok",), "xai"),
+    ):
+        if name.startswith(prefixes):
+            return vendor
+    return next(
+        (v for v in ("deepseek", "qwen", "glm", "minimax", "doubao") if name.startswith(v)),
+        fallback_vendor,
+    )
 
 
 class LLMResponse(Model):
@@ -238,9 +279,16 @@ class UnifiedLLMClient:
         system = "\n\n".join(m.content for m in messages if m.role == "system")
         turns = [m for m in all_messages if m["role"] != "system"]
 
+        if cfg.api_style == "openai_responses":
+            return "/responses", {
+                "model": cfg.model,
+                "input": turns,
+                "instructions": system,
+                "max_output_tokens": max_tokens,
+            }
         if cfg.api_style == "anthropic":
             return (
-                "/v1/messages",
+                "/messages",
                 {"model": cfg.model, "messages": turns, "system": system, **options},
             )
         if cfg.api_style == "google_gemini":
@@ -280,6 +328,14 @@ class UnifiedLLMClient:
 
     def _parse(self, data):
         usage = data.get("usage") or {}
+        if self.config.api_style == "openai_responses":
+            content = data.get("output_text") or "".join(
+                part["text"]
+                for item in data["output"]
+                for part in item.get("content", [])
+                if "text" in part
+            )
+            return content, usage.get("input_tokens", 0), usage.get("output_tokens", 0)
         if self.config.api_style == "anthropic":
             content = "".join(p["text"] for p in data["content"] if p.get("type") == "text")
             return content, usage.get("input_tokens", 0), usage.get("output_tokens", 0)
@@ -303,13 +359,29 @@ class UnifiedLLMClient:
             usage.get("completion_tokens", 0),
         )
 
-    def _endpoint(self, path):
+    def _endpoint(self, path, listing=False):
         cfg = self.config
         url = httpx.URL(cfg.base_url)
-        if cfg.full_url:
+        if cfg.full_url and not listing:
             return url
         base, separator, query = url.raw_path.partition(b"?")
         base = base.rstrip(b"/")
+        if listing and cfg.full_url:
+            # Model discovery is a sibling of the configured generation endpoint.
+            base = re.sub(
+                rb"/(?:chat/completions|responses|messages|api/chat|v1beta/models/[^/]+:generateContent)$",
+                b"",
+                base,
+            )
+        if cfg.api_style in {"openai_compatible", "openai_responses", "anthropic"} and not base:
+            base = b"/v1"
+        elif (
+            cfg.api_style == "anthropic"
+            and not cfg.full_url
+            and not re.search(rb"/v\d+(?:/|$)", base)
+        ):
+            # Preserve the native /v1/messages route behind unversioned proxy prefixes.
+            base += b"/v1"
         parts = path.encode("ascii").split(b"/")[1:]
         # For example, /v1beta/models may already be present on a relay root.
         for length in range(len(parts), 0, -1):
@@ -321,13 +393,66 @@ class UnifiedLLMClient:
         return url.copy_with(raw_path=base + separator + query)
 
     def _send(self, messages, max_tokens, attempts):
+        path, payload = self._request(messages, max_tokens)
+        return self._http(path, payload, attempts)
+
+    def list_models(self) -> list[str]:
+        style = self.config.api_style
+        if style == "mock":
+            return ["deterministic"]
+        path = {"google_gemini": "/v1beta/models", "ollama": "/api/tags"}.get(style, "/models")
+        collection, field = (
+            ("models", "name") if style in {"ollama", "google_gemini"} else ("data", "id")
+        )
+        names = set()
+        seen_cursors = set()
+        params = {}
+        while True:
+            response = self._http(path, None, 1, params)
+            if not response.is_success:
+                raise LLMError(f"Model discovery returned HTTP {response.status_code}")
+            data, ids = self._model_page(response, collection, field)
+            names.update(ids)
+            if style == "google_gemini" and data.get("nextPageToken"):
+                param, cursor = "pageToken", data["nextPageToken"]
+            elif style == "anthropic" and data.get("has_more"):
+                param, cursor = "after_id", data.get("last_id")
+            else:
+                return sorted(names)
+            if (
+                not isinstance(cursor, str)
+                or not cursor
+                or cursor in seen_cursors
+                or self.config.redact(cursor) != cursor
+            ):
+                raise LLMResponseFormatError("Invalid model list cursor")
+            seen_cursors.add(cursor)
+            params = {param: cursor}
+
+    def _model_page(self, response, collection, field):
+        try:
+            data = response.json()
+            items = data[collection]
+            if not isinstance(items, list):
+                raise TypeError
+            names = set()
+            for item in items:
+                name = item[field].strip()
+                if self.config.api_style == "google_gemini":
+                    name = name.removeprefix("models/")
+                if name and self.config.redact(name) == name:
+                    names.add(name)
+            return data, names
+        except (TypeError, KeyError, ValueError, AttributeError):
+            raise LLMResponseFormatError("Invalid model list envelope") from None
+
+    def _http(self, path, payload, attempts, params=None):
         cfg = self.config
         key = cfg.effective_key()
         if cfg.api_key_env and not key:
             raise LLMError(f"Set {cfg.api_key_env} for {cfg.vendor}")
         if not cfg.base_url:
             raise LLMError("Provider requires a base URL")
-        path, payload = self._request(messages, max_tokens)
         default_header = {"anthropic": "x-api-key", "google_gemini": "x-goog-api-key"}
         header = cfg.auth_header or default_header.get(cfg.api_style, "Authorization")
         prefix = cfg.auth_prefix
@@ -339,14 +464,19 @@ class UnifiedLLMClient:
                 headers.setdefault("anthropic-version", "2023-06-01")
             if key:
                 headers[header] = prefix + key
-            url = self._endpoint(path)
+            url = self._endpoint(path, listing=payload is None)
+            if params:
+                url = url.copy_merge_params(params)
             if (cfg.name or cfg.full_url or cfg.api_key) and key and key in str(url):
                 raise LLMError("Supply the API key in an authentication header")
             with httpx.Client(timeout=cfg.timeout_sec, transport=self.transport) as client:
                 for attempt in range(attempts):
                     self.request_count += 1
                     try:
-                        response = client.post(url, headers=headers, json=payload)
+                        if payload is None:
+                            response = client.get(url, headers=headers)
+                        else:
+                            response = client.post(url, headers=headers, json=payload)
                     except httpx.DecodingError:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:

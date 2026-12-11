@@ -13,7 +13,7 @@ from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
-from ..llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient
+from ..llm.provider import BUILTIN_PROVIDERS, LLMError, ProviderConfig, UnifiedLLMClient
 from ..llm.store import ProviderStoreManager
 from ..persona.profile import get_builtin_profile, list_builtin_profiles
 
@@ -142,6 +142,42 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body):
+            if self.command == "POST" and path in {"/api/providers/models", "/api/providers/ping"}:
+                saved = manager.load().profiles.get(body.get("name"))
+                values = (
+                    saved.model_dump()
+                    if saved
+                    else {"model": "default", "vendor": "custom", "api_style": "openai_compatible"}
+                )
+                changes = dict(body)
+                if not changes.get("api_key"):
+                    changes.pop("api_key", None)
+                if path.endswith("/models"):
+                    for optional in ("model", "vendor"):
+                        if not changes.get(optional):
+                            changes.pop(optional, None)
+                values.update(changes)
+                cfg = ProviderConfig.model_validate(values)
+                if (
+                    saved
+                    and saved.secrets()
+                    and urlsplit(saved.base_url or "")[:2] != urlsplit(cfg.base_url or "")[:2]
+                ) and (not changes.get("api_key") or saved.extra_headers):
+                    return self.send_data(
+                        {"error": "请求地址已更换站点，请为新站点单独配置凭据"}, status=400
+                    )
+                try:
+                    client = client_factory(cfg)
+                    if path.endswith("/models"):
+                        models = [name for name in client.list_models() if cfg.redact(name) == name]
+                        result = {"models": models}
+                    else:
+                        result = client.ping().model_dump()
+                except LLMError as exc:
+                    return self.send_data({"error": cfg.redact(str(exc))}, status=502)
+                except Exception:  # noqa: BLE001 -- transport exceptions can contain credentials
+                    return self.send_data({"error": "供应商请求失败"}, status=502)
+                return self.send_data(result)
             if self.command == "POST" and path == "/api/providers":
                 cfg = ProviderConfig.model_validate(body)
                 manager.add_or_update(cfg, set_active=body.get("activate") is True)
@@ -169,6 +205,11 @@ def create_server(
                     if names - {p.name for p in entries}:
                         raise ValueError
                     entries = [p for p in entries if p.name in names]
+                if "selections" in body:
+                    selected = {(s["profile"], s["model"]) for s in body["selections"]}
+                    if not selected or selected - {(p.name, p.model) for p in entries}:
+                        raise ValueError
+                    entries = [p for p in entries if (p.name, p.model) in selected]
                 cases = body.get("case_ids")
                 if cases is not None and (not isinstance(cases, list) or not cases):
                     raise ValueError

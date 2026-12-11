@@ -71,6 +71,23 @@ class LcedaCliBridge:
     def build_session_list_cmd(self) -> list[str]:
         return [self.executable, "session", "list"]
 
+    def project_session(self, index: Path, requested: str | None) -> str:
+        result = self.run_command(self.build_session_list_cmd())
+        sessions = (result.parsed_json or {}).get("value")
+        if not result.ok or not isinstance(sessions, list):
+            raise ValueError("Could not read EDA sessions")
+        matches = [
+            str(s["sessionId"])
+            for s in sessions
+            if s.get("path")
+            and s.get("status") != "closed"
+            and Path(s["path"]).resolve() == index.resolve()
+            and (requested is None or str(s["sessionId"]) == requested)
+        ]
+        if len(matches) != 1:
+            raise ValueError("Open this project in EDA and select its session with --session")
+        return matches[0]
+
     def require_closed_project(self, project_dir: Path) -> None:
         """Check session paths before replacing a previously exported project."""
         result = self.run_command(self.build_session_list_cmd())
@@ -91,15 +108,58 @@ class LcedaCliBridge:
         return result
 
     def build_invoke_cmd(
-        self, js_code: str, args: dict[str, Any] | None = None, ext_uuid: str = "eda"
+        self,
+        js_code: str,
+        args: dict[str, Any] | None = None,
+        ext_uuid: str = "eda",
+        *,
+        session_id: str | None = None,
     ) -> list[str]:
         cmd = [self.executable, "invoke"]
-        if self.session_id:
-            cmd.extend(["--session", self.session_id])
+        if session_id or self.session_id:
+            cmd.extend(["--session", session_id or self.session_id])
         cmd.extend(["--ext-uuid", ext_uuid])
         if args is not None:
             cmd.extend(["--args", json.dumps(args, ensure_ascii=False)])
         return [*cmd, "--code", js_code]
+
+    def apply_pcb_placement_live(
+        self, design: CircuitDesign, session_id: str | None = None
+    ) -> tuple[CliExecResult, CliExecResult]:
+        if not design.components:
+            raise ValueError("Cannot place an empty design")
+        source = getattr(design, "_eprj3_source", None)
+        guard = ""
+        if source:
+            pcb = json.dumps(source.main("PCB").uuid)
+            guard = f"if ((await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid !== {pcb}) throw new Error('Select the target PCB tab');\n"
+
+        def invoke(js):
+            return self.run_command(
+                self.build_invoke_cmd(guard + js, session_id=session_id), timeout=70
+            )
+
+        placement = invoke(self.generate_pcb_place_js(design))
+        health = invoke(self.generate_health_probe_js())
+        if not self.dry_run:
+            placed = (placement.parsed_json or {}).get("value")
+            placement.ok = (
+                placement.ok
+                and isinstance(placed, dict)
+                and placed.get("placed") == len(design.components)
+            )
+            counts = (health.parsed_json or {}).get("value")
+            metrics = ("componentCount", "netCount", "ratlineCount", "drcLeafCount")
+            health.ok = (
+                health.ok
+                and isinstance(counts, dict)
+                and counts.get("ok") is True
+                and all(type(counts.get(k)) is int for k in metrics)
+                and counts["componentCount"] > 0
+                and counts["netCount"] > 0
+                and counts["ratlineCount"] == counts["drcLeafCount"] == 0
+            )
+        return placement, health
 
     @staticmethod
     def generate_pcb_place_js(design: CircuitDesign) -> str:
@@ -184,8 +244,14 @@ return {componentCount, netCount, ratlineCount, drcLeafCount, ok};
             data = {"ok": True, "dry_run": True}
             return CliExecResult(True, cmd, 0, json.dumps(data), "", True, data)
         try:
+            stdin = None
+            if "--code" in cmd and len(subprocess.list2cmdline(cmd)) > 24000:
+                offset = cmd.index("--code")
+                stdin = cmd[offset + 1]
+                cmd[offset : offset + 2] = ["--code-file", "-"]
             result = subprocess.run(
                 cmd,
+                input=stdin,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

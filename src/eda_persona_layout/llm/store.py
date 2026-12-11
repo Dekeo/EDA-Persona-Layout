@@ -102,6 +102,14 @@ class ProviderStoreManager:
             self._write(store)
             return True
 
+    def save_models(self, profile: ProviderConfig, models: list[str]):
+        with self._locked():
+            store = self.load()
+            if store.profiles.get(profile.name) != profile:
+                raise ValueError("Profile changed during model discovery. Fetch the list again.")
+            store.profiles[profile.name].models = models
+            self._write(store)
+
     def set_active(self, name: str) -> ProviderConfig:
         with self._locked():
             store = self.load()
@@ -124,8 +132,14 @@ class ProviderStoreManager:
             return profile.model_dump()
         data = profile.model_dump(exclude={"api_key", "extra_headers"})
         data = {k: profile.redact(v) if isinstance(v, str) else v for k, v in data.items()}
+        data["models"] = [profile.redact(name) for name in profile.models]
         key = profile.effective_key()
         return dict(data, api_key_masked=mask_secret(key), has_key=bool(key))
 
     def export_eval_entries(self, only_enabled: bool = True) -> list[ProviderConfig]:
-        return [p for p in self.load().profiles.values() if p.enabled_for_eval or not only_enabled]
+        return [
+            entry
+            for p in self.load().profiles.values()
+            if p.enabled_for_eval or not only_enabled
+            for entry in p.evaluation_models()
+        ]

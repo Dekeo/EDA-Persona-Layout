@@ -164,7 +164,11 @@ class ModelMatrixEvaluator:
                 settings = MatrixConfig.model_validate_json(config.read_bytes())
             except ValidationError as exc:
                 raise ValueError(str(exc.errors(include_input=False, include_url=False))) from None
-            entries = settings.models
+            entries = [
+                entry
+                for profile in settings.models
+                for entry in (profile.evaluation_models() if profile.models else [profile])
+            ]
             case_ids = case_ids or settings.case_ids
         providers = [
             p

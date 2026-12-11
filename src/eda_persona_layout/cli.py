@@ -38,6 +38,7 @@ from .eda.svg_preview import (
 )
 from .eval.cases import run_all_cases
 from .eval.model_matrix import ModelMatrixEvaluator
+from .eval.sync_acceptance import sync_model_matrix_to_acceptance
 from .llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient, resolve_provider
 from .llm.store import ProviderStoreManager
 from .persona.profile import (
@@ -61,6 +62,7 @@ from .placement.enclosure_handoff import (
 from .placement.extractor import ConstraintExtractor
 from .placement.metrics import compare_layouts, evaluate_layout
 from .placement.solver import PhysicsEnclosurePlacer, generate_baseline_layout
+from .skill_install import install_skill
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
@@ -132,7 +134,7 @@ def eval_models_command(
             raise ValueError("Use --provider active for the active profile")
         entries = ProviderStoreManager().export_eval_entries() if from_saved else None
         if provider:
-            entries = [resolve_provider(provider)]
+            entries = resolve_provider(provider).evaluation_models()
         report = ModelMatrixEvaluator().run(
             config,
             out,
@@ -201,6 +203,90 @@ def open_in_eda(project_dir: Path, headless: bool = False, live: bool = False):
 
 def _enclosure(path):
     return EnclosureProfile.model_validate_json(path.read_bytes()) if path else None
+
+
+@app.command("install-skill")
+def install_skill_command(target: str = "codex", dest: Path | None = None, force: bool = False):
+    """Install eda-persona-layout under the selected host's skills directory."""
+    try:
+        console.print(str(install_skill(target, dest, force)), markup=False)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("sync-acceptance")
+def sync_acceptance(summary_json: Path, acceptance: Path = Path("ACCEPTANCE.md")):
+    """Update the acceptance matrix from a completed evaluation."""
+    try:
+        count = sync_model_matrix_to_acceptance(summary_json, acceptance)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    console.print(f"实测通过的独立厂商数：{count}")
+
+
+@app.command("live-apply")
+def live_apply(project_dir: Path, session: str | None = None, live: bool = False):
+    """Preview the placement transaction and health probe, or run them in EDA."""
+    project_dir = project_dir.resolve()
+    root = project_dir.parent if project_dir.is_file() else project_dir
+    index = root / f"{root.name}.eprj3"
+    bridge = LcedaCliBridge(dry_run=not live)
+    try:
+        if project_dir.is_file() and project_dir != index:
+            raise ValueError("Specify a project directory or its .eprj3 index")
+        design = Eprj3IO.read(root)
+        if live:
+            session = bridge.project_session(index, session)
+        results = bridge.apply_pcb_placement_live(design, session)
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(3) from None
+    table = Table("Operation", "Status", "Result")
+    for (name, summary), result in zip(
+        (
+            (
+                "Placement",
+                f"{len(design.components)} components · beginCommandGroup / commitCommandGroup / rollbackCommandGroup",
+            ),
+            ("Health probe", "componentCount / netCount / ratlineCount / drcLeafCount"),
+        ),
+        results,
+    ):
+        if result.dry_run:
+            prefix = result.command[: result.command.index("--code")]
+            console.print(subprocess.list2cmdline([*prefix, "--code", f"<{name}>"]), markup=False)
+        detail = (
+            summary
+            if result.dry_run
+            else str((result.parsed_json or {}).get("value") or result.stderr or result.stdout)
+        )
+        table.add_row(
+            name, "dry-run" if result.dry_run else "PASS" if result.ok else "FAIL", Text(detail)
+        )
+    console.print(table)
+    if not all(r.ok for r in results):
+        raise typer.Exit(1)
+
+
+@app.command("provider-models")
+def provider_models(
+    name: str, save: bool = False, keyword: Annotated[str, typer.Option("--filter")] = ""
+):
+    """Discover model IDs and optionally save the filtered selection."""
+    manager = ProviderStoreManager()
+    try:
+        profile = manager.load().profiles.get(name)
+        if profile is None:
+            raise ValueError("Unknown provider profile")
+        models = [
+            m for m in UnifiedLLMClient(profile).list_models() if keyword.casefold() in m.casefold()
+        ]
+        if save:
+            manager.save_models(profile, models)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    for model in models:
+        console.print(model, markup=False, highlight=False)
 
 
 @app.command()

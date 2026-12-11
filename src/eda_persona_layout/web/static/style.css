@@ -301,6 +301,20 @@ dialog::backdrop {
 dialog h2 {
   margin: 0;
 }
+.field-heading, .input-actions, .model-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.field-heading { justify-content: space-between; flex-wrap: wrap; }
+.input-actions { margin-top: 5px; }
+.input-actions button { flex-shrink: 0; }
+.hint { background: #fff6db; color: #6e561b; padding: 10px 12px; border-radius: 7px; }
+.mapping { display: grid; gap: 10px; border-block: 1px solid var(--line); padding: 12px 0; }
+#model-list { max-height: 220px; overflow-y: auto; }
+.model-row { padding: 6px 0; border-bottom: 1px solid var(--line); }
+.model-row span { margin-right: auto; overflow-wrap: anywhere; min-width: 0; }
+.model-row button { flex-shrink: 0; padding: 4px 8px; }
 details {
   margin-top: 14px;
   border-block: 1px solid var(--line);
