@@ -209,6 +209,16 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
         max_y=sch_unit_to_mm(A4_SCH_HEIGHT_UNITS),
     )
     view = _View(page)
+    profile = design.metadata.get("style_profile", {})
+    if profile:
+        _text(
+            root,
+            36,
+            62,
+            f"{profile['profile_name']}  /  {profile['wiring_style']}",
+            13,
+            id="schematic-style",
+        )
     view.rect(root, page, id="a4-sheet", fill="white", stroke="#697e80")
     left, top_offset, right, bottom_offset = map(sch_unit_to_mm, A4_TITLE_BLOCK_FORBIDDEN)
     top = page.max_y - top_offset
@@ -224,6 +234,22 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
     x, y = view.xy(Point2D(x=left, y=top))
     _text(root, x + 9, y + 19, "Title block", fill="#815520")
     intrusions = 0
+    if profile.get("use_module_boxes", True):
+        for module, coords in design.metadata.get("module_boxes", {}).items():
+            box = BBox.model_validate(coords)
+            view.rect(
+                root,
+                box,
+                fill="#f5f9f8",
+                stroke="#8aa7a3",
+                stroke_dasharray="6 4",
+                data_module_box=module,
+            )
+            x, y = view.xy(Point2D(x=box.min_x, y=box.max_y))
+            _text(root, x + 5, y + 12, module, 11, fill="#315c59")
+            if note := design.metadata.get("module_notes", {}).get(module):
+                _text(root, x + 5, y + 22, note, 8, fill="#496b66")
+            intrusions += box.intersects(forbidden)
     for wire in design.wires:
         x1, y1 = view.xy(wire.start)
         x2, y2 = view.xy(wire.end)
@@ -248,6 +274,21 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
     for c in design.components:
         x, y = view.xy(c.sch_pos)
         w, h = max(18, 2.5 * len(c.designator)), 9
+        layout = design.metadata.get("sch_pin_layout", {}).get(c.designator)
+        if layout is not None:
+            w = max([10.16] + [2 * abs(p[0]) - 5.08 for p in layout.values()])
+            h = max([7.62] + [2 * abs(p[1]) + 2.54 for p in layout.values()])
+            for px, py, dx, dy in layout.values():
+                tip_x, tip_y = view.xy(Point2D(x=c.sch_pos.x + px, y=c.sch_pos.y + py))
+                _node(
+                    root,
+                    "line",
+                    x1=tip_x,
+                    y1=tip_y,
+                    x2=tip_x - dx * 2.54 * view.scale,
+                    y2=tip_y + dy * 2.54 * view.scale,
+                    stroke="#4f8580",
+                )
         if c.sch_rotation in (90, 270):
             w, h = h, w
         box = BBox(
@@ -268,7 +309,10 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
             stroke="#c23d34" if hit else "white",
             stroke_width=3 if hit else 1,
         )
-        _text(group, x, y + 4, c.designator, text_anchor="middle", fill="white")
+        if profile.get("show_designator", True):
+            _text(group, x, y + 4, c.designator, text_anchor="middle", fill="white")
+        if profile.get("show_value") and c.value:
+            _text(group, x, y + h * view.scale / 2 + 10, c.value, 10, text_anchor="middle")
     for label in design.net_labels:
         x, y = view.xy(label.pos)
         hit = _crosses(label.pos, label.pos, forbidden)
@@ -278,6 +322,8 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
             x,
             y - 3,
             label.net_name,
+            9 if profile else 13,
+            text_anchor="end" if label.align_right else "start",
             fill="#bc392f" if hit else "#1b5553",
             data_net=label.net_name,
             transform=f"rotate({-label.rotation} {x} {y})",

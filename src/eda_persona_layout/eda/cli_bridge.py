@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +11,21 @@ from typing import Any
 
 from ..core.models import CircuitDesign
 from ..core.units import api_angle_to_file_angle, mm_to_pcb_mil
+
+
+def discover_lceda_executable() -> str | None:
+    override = os.environ.get("LCEDA_PRO_PATH")
+    if override and Path(override).is_file():
+        return str(Path(override).resolve())
+    found = shutil.which("lceda-pro")
+    if found or os.name != "nt":
+        return found
+    for drive in ("C:/", "D:/", "E:/"):
+        for folder in ("lceda-pro", "lichuang/lceda-pro", "Program Files/LCEDA-Pro"):
+            path = Path(drive, folder, "lceda-pro.exe")
+            if path.is_file():
+                return str(path)
+    return None
 
 
 @dataclass
@@ -24,9 +41,9 @@ class CliExecResult:
 
 class LcedaCliBridge:
     def __init__(
-        self, executable: str = "lceda-pro", dry_run: bool = True, session_id: str | None = None
+        self, executable: str | None = None, dry_run: bool = True, session_id: str | None = None
     ) -> None:
-        self.executable = executable
+        self.executable = executable or (not dry_run and discover_lceda_executable()) or "lceda-pro"
         self.dry_run = dry_run
         self.session_id = session_id
         self.command_log: list[list[str]] = []
@@ -39,6 +56,13 @@ class LcedaCliBridge:
 
     def build_session_list_cmd(self) -> list[str]:
         return [self.executable, "session", "list"]
+
+    def validate_file_official(self, target_path: Path) -> CliExecResult:
+        result = self.run_command(self.build_format_validate_cmd(target_path))
+        if result.ok and not result.dry_run:
+            value = (result.parsed_json or {}).get("value", {})
+            result.ok = value.get("summary", {}).get("error") == 0
+        return result
 
     def build_invoke_cmd(
         self, js_code: str, args: dict[str, Any] | None = None, ext_uuid: str = "eda"

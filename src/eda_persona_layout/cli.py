@@ -22,6 +22,18 @@ from .core.models import (
 from .eda.cli_bridge import LcedaCliBridge
 from .eda.eprj3 import Eprj3IO
 from .eda.svg_preview import render_pcb_svg, render_schematic_svg
+from .persona.profile import (
+    get_builtin_profile,
+    list_builtin_profiles,
+    load_profile_safe,
+    save_profile,
+)
+from .persona.profiler import StyleProfiler
+from .persona.schematic_restyler import (
+    SchematicRestyler,
+    verify_netlist_equivalence,
+    verify_pin_connections,
+)
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
@@ -227,6 +239,10 @@ def preview(project_dir: Path, out: Annotated[Path, typer.Option()] = Path("outp
 def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
     """Probe the CLI installation. Use --live to execute lceda-pro."""
     bridge = LcedaCliBridge(dry_run=not live)
+    if live:
+        version = bridge.run_command([bridge.executable, "--help"])
+        header = next(iter(version.stdout.strip().splitlines()), "version unavailable")
+        console.print(f"{bridge.executable}  {header}", markup=False)
     result = bridge.run_command(bridge.build_doctor_cmd())
     if result.dry_run:
         console.print("Dry run: lceda-pro doctor (use --live to check the installation)")
@@ -235,3 +251,59 @@ def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
     if not result.ok:
         console.print("Check that lceda-pro is on PATH and the EasyEDA Pro client is running.")
         raise typer.Exit(1)
+
+
+@app.command()
+def profile_list() -> None:
+    """List built-in schematic styles."""
+    table = Table("Profile", "Wiring", "Package", "Description")
+    for name in list_builtin_profiles():
+        p = get_builtin_profile(name)
+        table.add_row(name, p.wiring_style, p.preferred_passive_package, p.description)
+    console.print(table)
+
+
+@app.command()
+def profile_extract(project_dirs: list[Path], out: Annotated[Path, typer.Option()]) -> None:
+    """Infer a style from one or more folder projects."""
+    report = StyleProfiler.extract_from_projects(project_dirs)
+    save_profile(report.profile, out)
+    console.print(report.stats)
+    for warning in report.warnings:
+        console.print(warning, markup=False, style="yellow")
+    console.print(str(out), markup=False)
+
+
+@app.command()
+def restyle(
+    project_dir: Path, profile: Annotated[str, typer.Option()], out: Annotated[Path, typer.Option()]
+) -> None:
+    """Write a styled copy and before/after schematic previews."""
+    try:
+        original = Eprj3IO.read(project_dir)
+        if (out / original.project_name).resolve().is_relative_to(project_dir.resolve()):
+            raise ValueError("Choose an output directory separate from the source project")
+        if Path(profile).is_file():
+            style, warnings = load_profile_safe(Path(profile))
+            for warning in warnings:
+                console.print(warning, markup=False, style="yellow")
+        else:
+            style = get_builtin_profile(profile)
+        result = SchematicRestyler.apply(original, style)
+        project = Eprj3IO.write(result.design, out)
+        written = Eprj3IO.read(project)
+        report = verify_netlist_equivalence(original, written, result.net_rename_map)
+        if not report.is_equivalent:
+            raise ValueError("; ".join(report.diff_errors))
+        if errors := verify_pin_connections(written):
+            raise ValueError("; ".join(errors))
+        render_schematic_svg(original, out / "sch_before.svg")
+        render_schematic_svg(written, out / "sch_after.svg")
+        console.print(
+            f"Netlist 100% equivalent · {len(written.nets)} nets · "
+            f"title block intrusions: {len(result.title_block_intrusions)}"
+        )
+        console.print(str(project), markup=False)
+    except (ValueError, OSError) as exc:
+        console.print(str(exc), markup=False, style="red")
+        raise typer.Exit(1) from exc

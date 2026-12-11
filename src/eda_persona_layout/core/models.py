@@ -136,6 +136,7 @@ class NetLabel(Model):
     pos: Point2D
     rotation: Angle = 0.0
     is_global: bool = False
+    align_right: bool = False
 
 
 class BoardOutline(Model):

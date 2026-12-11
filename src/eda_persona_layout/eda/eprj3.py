@@ -39,6 +39,7 @@ from .eprj3_stream import (
     parse_document_blocks,
     serialize_document_blocks,
 )
+from .record_defaults import complete_record
 
 Body = dict[str, Any]
 EXT = "edaPersonaLayout"
@@ -75,7 +76,12 @@ def _document(kind: str) -> DocumentBlock:
         [
             StreamRecord(
                 {"type": "DOCHEAD", "ticket": 1},
-                {"docType": kind, "uuid": uid, "editVersion": "4.1.93"},
+                {
+                    "docType": kind,
+                    "uuid": uid,
+                    "client": "eda-persona-layout",
+                    "editVersion": "4.1.93",
+                },
             )
         ],
     )
@@ -87,6 +93,7 @@ class _Editor:
         self.ticket = max(int(r.header.get("ticket", 0)) for r in block.records)
 
     def add(self, kind: str, body: Body, uid: str | None = None) -> str:
+        complete_record(self.block.doc_type, kind, body)
         self.ticket += 1
         uid = uid or _new_id()
         header = {"type": kind, "ticket": self.ticket, "id": uid}
@@ -257,6 +264,7 @@ def _schematic(
                 NetLabel(
                     net_name=net,
                     pos=_point(attr, sch_unit_to_mm),
+                    align_right=attr.get("align") == "RIGHT_BOTTOM",
                     rotation=api_angle_to_file_angle(attr.get("rotation") or 0),
                 )
             )
@@ -327,6 +335,15 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
         source.errors.append("PCB missing CANVAS")
     if any(b.get("unit", "mil") != "mil" for _, b in canvases):
         raise Eprj3FormatError("Unsupported PCB canvas unit")
+    library = {
+        b.uuid: next((body for _, body in b.active("META")), {})
+        for blocks in source.docs.values()
+        for b in blocks
+        if b.doc_type in ("DEVICE", "FOOTPRINT")
+    }
+    sheet_attrs = {
+        attrs.get("Designator"): attrs for _, _, attrs in _parts(source.main("SCH_PAGE"))
+    }
     refs: dict[str, str] = {}
     components = []
     for uid, body, attrs in _parts(pcb):
@@ -341,14 +358,29 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
         if "WidthMm" not in attrs or "HeightMm" not in attrs:
             source.warnings.append(f"{ref}: missing footprint dimensions, using 1 mm fallback")
         data = attrs.get(EXT, {})
+        if isinstance(data, str):
+            data = json.loads(data)
+        sch_attrs = sheet_attrs.get(ref, {})
+        device_name = attrs.get("DeviceName") or sch_attrs.get("DeviceName") or ref
+        device_id = sch_attrs.get("Device", "")
+        if isinstance(device_name, str) and device_name.startswith("{"):
+            descriptor = json.loads(device_name)
+            device_id = descriptor.get("uuid", device_id)
+            device_name = descriptor.get("name") or ref
+        vendor = library.get(device_id, {}).get("attributes", {})
+        package = attrs.get("Footprint") or vendor.get("Footprint") or ""
+        package = library.get(package, {}).get("title") or package
         components.append(
             ComponentSpec(
                 **data,
                 designator=ref,
-                name=attrs.get("DeviceName") or ref,
-                package=attrs.get("Footprint") or "",
-                value=attrs.get("Value") or "",
-                lcsc_part=attrs.get("LCSC") or attrs.get("Supplier Part") or None,
+                name=device_name,
+                package=package,
+                value=attrs.get("Value") or sch_attrs.get("Value") or vendor.get("Value") or "",
+                lcsc_part=attrs.get("LCSC")
+                or attrs.get("Supplier Part")
+                or vendor.get("Supplier Part")
+                or None,
                 pcb_pos=_point(body, pcb_mil_to_mm),
                 pcb_rotation=body.get("angle", 0),
                 layer="bottom" if body.get("layerId") == 2 else "top",
@@ -396,6 +428,7 @@ def _fresh(design: CircuitDesign) -> _Project:
         {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5},
         "CANVAS",
     )
+    _Editor(docs["SCH_PAGE"][-1]).add("CANVAS", {"originX": 0, "originY": 0}, "CANVAS")
     return _Project({"format": "folder", "profile": profile, "default_sheet": sheet}, docs)
 
 
@@ -412,12 +445,30 @@ def _outline_path(board: BoardOutline) -> list[str | float]:
 
 
 def _write_wires(editor: _Editor, design: CircuitDesign, keep_ports: bool) -> None:
-    groups: dict[str, str] = {}
-    visible = {label.net_name for label in design.net_labels if not label.is_global}
+    # A WIRE owns one connected set of LINEs. Separate stubs sharing a net
+    # need distinct parents so every visible NET attribute stays on its own stub.
+    roots: dict[tuple[str, float, float], tuple[str, float, float]] = {}
+
+    def root(key: tuple[str, float, float]) -> tuple[str, float, float]:
+        while key in roots and key != roots[key]:
+            roots[key] = roots.get(roots[key], roots[key])
+            key = roots[key]
+        return key
+
     for wire in design.wires:
-        if wire.net_name not in groups:
-            groups[wire.net_name] = editor.add("WIRE", {"zIndex": 6})
-        group = groups[wire.net_name]
+        a = root((wire.net_name, wire.start.x, wire.start.y))
+        b = root((wire.net_name, wire.end.x, wire.end.y))
+        if a != b:
+            roots[b] = a
+    groups: dict[tuple[str, float, float], str] = {}
+    names: dict[str, str] = {}
+    visible: set[str] = set()
+    for wire in design.wires:
+        key = root((wire.net_name, wire.start.x, wire.start.y))
+        if key not in groups:
+            groups[key] = editor.add("WIRE", {"zIndex": 6})
+        group = groups[key]
+        names[group] = wire.net_name
         editor.add(
             "LINE",
             _coordinates(
@@ -455,23 +506,40 @@ def _write_wires(editor: _Editor, design: CircuitDesign, keep_ports: bool) -> No
                     },
                 )
             continue
-        if label.net_name not in groups:
-            groups[label.net_name] = editor.add("WIRE", {"zIndex": 6})
+        key = root((label.net_name, label.pos.x, label.pos.y))
+        if key not in groups:
+            for w in design.wires:
+                if w.net_name != label.net_name:
+                    continue
+                dx, dy = w.end.x - w.start.x, w.end.y - w.start.y
+                px, py = label.pos.x - w.start.x, label.pos.y - w.start.y
+                if (
+                    abs(dx * py - dy * px) < 1e-8
+                    and min(0, dx) <= px <= max(0, dx)
+                    and min(0, dy) <= py <= max(0, dy)
+                ):
+                    key = root((w.net_name, w.start.x, w.start.y))
+                    break
+        if key not in groups:
+            groups[key] = editor.add("WIRE", {"zIndex": 6})
+        visible.add(groups[key])
         editor.add(
             "ATTR",
             {
                 "key": "NET",
                 "value": label.net_name,
                 "valueVisible": True,
-                "parentId": groups[label.net_name],
+                "parentId": groups[key],
+                "align": "RIGHT_BOTTOM" if label.align_right else "LEFT_BOTTOM",
+                "fontSize": 12 if design.metadata.get("style_profile") else None,
                 **_xy(label.pos, mm_to_sch_unit),
                 "rotation": api_angle_to_file_angle(label.rotation),
             },
         )
-    for name in groups.keys() - visible:
-        editor.add(
-            "ATTR", {"key": "NET", "value": name, "parentId": groups[name], "valueVisible": False}
-        )
+    for group, name in names.items():
+        if group in visible:
+            continue
+        editor.add("ATTR", {"key": "NET", "value": name, "parentId": group, "valueVisible": False})
 
 
 def _update_components(
@@ -499,6 +567,8 @@ def _update_components(
         if before == c:
             continue
         if pcb:
+            if not entry:
+                editor.add("ATTR", {"parentId": uid, "key": "Designator", "value": ref})
             if not before or before.pcb_pos != c.pcb_pos:
                 _coordinates(body, mm_to_pcb_mil, x=c.pcb_pos.x, y=c.pcb_pos.y)
             if not before or c.pcb_rotation != before.pcb_rotation:
@@ -529,7 +599,9 @@ def _update_components(
             }
             extra = c.model_dump(include=extensions)
             if before is None or before.model_dump(include=extensions) != extra:
-                native[EXT] = extra
+                native[EXT] = compact(extra)
+            if "DeviceName" in native:
+                native["DeviceName"] = compact({"name": c.name})
             if native:
                 body.setdefault("attrs", {}).update(native)
             for attr in attrs[uid]:
@@ -543,7 +615,18 @@ def _update_components(
             _coordinates(body, mm_to_sch_unit, x=c.sch_pos.x, y=c.sch_pos.y)
             body.update(rotation=api_angle_to_file_angle(c.sch_rotation), yAxisDirection="up")
             if not entry:
-                body.update(partId=c.name, isMirror=False, attrs={})
+                body.update(
+                    partId=c.name,
+                    isMirror=False,
+                    attrs={
+                        "DeviceName": compact({"name": c.name}),
+                        "Devices": "[]",
+                        "Symbols": "[]",
+                        "SymbolName": "null",
+                        "Footprints": "[]",
+                        "FootprintName": "null",
+                    },
+                )
                 editor.add(
                     "ATTR",
                     {
@@ -564,8 +647,198 @@ def _update_components(
     return refs
 
 
+def schematic_library_geometry(
+    design: CircuitDesign,
+) -> tuple[dict[str, dict[str, tuple[float, float, int, int]]], dict[str, tuple[float, float]]]:
+    """Local pin hotspots and outward unit vectors at zero component rotation."""
+    source = getattr(design, "_eprj3_source", None)
+    if source is None:
+        return {}, {}
+    symbols = {b.uuid: b for b in source.docs["SCH_PAGE"] if b.doc_type == "SYMBOL"}
+    result = {}
+    extents = {}
+    for _, body, attrs in _parts(source.main("SCH_PAGE")):
+        ref = attrs.get("Designator")
+        if not ref:
+            continue
+        symbol_id = attrs.get("Symbol")
+        symbol = symbols.get(symbol_id)
+        if symbol is None and symbol_id:
+            raise Eprj3FormatError(f"{ref}: missing symbol {symbol_id}")
+        if symbol is None:
+            continue
+        for part_id, part in symbol.active("PART"):
+            if part_id == body["partId"] and len(part.get("BBOX", [])) == 4:
+                left, bottom, right, top = part["BBOX"]
+                extents[ref] = (
+                    sch_unit_to_mm(max(abs(left), abs(right))),
+                    sch_unit_to_mm(max(abs(top), abs(bottom))),
+                )
+        pins = {}
+        attributes = _attributes(symbol)
+        for uid, pin in symbol.active("PIN"):
+            if pin.get("partId", body["partId"]) != body["partId"]:
+                continue
+            number = attributes[uid].get("Pin Number")
+            if number is None:
+                continue
+            angle = pin.get("rotation", 0) % 360
+            directions = {0: (-1, 0), 90: (0, -1), 180: (1, 0), 270: (0, 1)}
+            if angle not in directions:
+                raise Eprj3FormatError(f"{ref}.{number}: non-orthogonal symbol pin")
+            dx, dy = directions[angle]
+            mirror = -1 if body.get("isMirror") else 1
+            pins[str(number)] = (
+                mirror * sch_unit_to_mm(pin["x"]),
+                sch_unit_to_mm(pin["y"]),
+                mirror * dx,
+                dy,
+            )
+        result[ref] = pins
+    return result, extents
+
+
+def _style_sheet(design: CircuitDesign, project: _Project, sch: _Editor) -> None:
+    profile = design.metadata.get("style_profile")
+    if not profile:
+        return
+    sch.remove(
+        lambda kind, uid, body: kind in ("RECT", "TEXT") and body.get("personaModule") is True
+    )
+    for name, box in design.metadata.get("module_boxes", {}).items():
+        coords = [mm_to_sch_unit(box[key]) for key in ("min_x", "min_y", "max_x", "max_y")]
+        x, y, right, top = coords
+        sch.add(
+            "RECT",
+            {
+                "dotX1": x,
+                "dotY1": y,
+                "dotX2": right,
+                "dotY2": top,
+                "strokeStyle": "SHORT_DASH",
+                "strokeColor": "#628783",
+                "personaModule": True,
+                "yAxisDirection": "up",
+            },
+        )
+        sch.add(
+            "TEXT",
+            {
+                "x": x + 5,
+                "y": top - 12,
+                "value": name,
+                "personaModule": True,
+                "fontSize": 9,
+                "yAxisDirection": "up",
+            },
+        )
+        if note := design.metadata.get("module_notes", {}).get(name):
+            sch.add(
+                "TEXT",
+                {
+                    "x": x + 5,
+                    "y": top - 23,
+                    "value": note,
+                    "personaModule": True,
+                    "fontSize": 6,
+                    "yAxisDirection": "up",
+                },
+            )
+    refs = {c.designator: c for c in design.components}
+    attrs = defaultdict(dict)
+    for _, a in sch.block.active("ATTR"):
+        attrs[a["parentId"]][a["key"]] = a
+    for uid, body, data in list(_parts(sch.block)):
+        ref = data.get("Designator")
+        if ref not in refs:
+            continue
+        for key, value, show in (
+            ("Designator", ref, profile["show_designator"]),
+            ("Value", refs[ref].value, profile["show_value"]),
+        ):
+            if key in attrs[uid]:
+                attrs[uid][key]["valueVisible"] = show
+            elif value:
+                sch.add(
+                    "ATTR",
+                    {
+                        "key": key,
+                        "value": value,
+                        "parentId": uid,
+                        "valueVisible": show,
+                        "x": body["x"],
+                        "y": body["y"] - 10,
+                    },
+                )
+        if data.get("Symbol"):
+            continue
+        # Abstract domain designs have no vendor symbol. Embed a pin-numbered symbol
+        # whose hotspots are the very same local coordinates used by the wire builder.
+        symbol = _document("SYMBOL")
+        editor = _Editor(symbol)
+        editor.add(
+            "META", {"title": refs[ref].name, "description": "", "tags": [], "docType": 2}, "META"
+        )
+        editor.add("CANVAS", {"originX": 0, "originY": 0, "yAxisDirection": "up"}, "CANVAS")
+        pins = design.metadata["sch_pin_layout"][ref]
+        half_y = max([15] + [abs(mm_to_sch_unit(p[1])) + 5 for p in pins.values()])
+        part = editor.add("PART", {"title": refs[ref].name, "BBOX": [-20, -half_y, 20, half_y]})
+        editor.add(
+            "RECT",
+            {
+                "partId": part,
+                "dotX1": -20,
+                "dotY1": -half_y,
+                "dotX2": 20,
+                "dotY2": half_y,
+                "yAxisDirection": "up",
+            },
+        )
+        for number, (x, y, dx, dy) in pins.items():
+            pin = editor.add(
+                "PIN",
+                {
+                    "partId": part,
+                    "locked": False,
+                    "zIndex": 1,
+                    "display": True,
+                    "x": mm_to_sch_unit(x),
+                    "y": mm_to_sch_unit(y),
+                    "length": 10,
+                    "rotation": {(-1, 0): 0, (0, -1): 90, (1, 0): 180, (0, 1): 270}[dx, dy],
+                    "color": None,
+                    "pinShape": "NONE",
+                    "yAxisDirection": "up",
+                },
+            )
+            editor.add(
+                "ATTR",
+                {
+                    "partId": part,
+                    "parentId": pin,
+                    "key": "Pin Number",
+                    "value": number,
+                    "valueVisible": False,
+                },
+            )
+        project.docs["SCH_PAGE"].insert(-1, symbol)
+        body["partId"] = part
+        sch.add(
+            "ATTR", {"parentId": uid, "key": "Symbol", "value": symbol.uuid, "valueVisible": False}
+        )
+
+
 def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     old = project.baseline
+    # Upgrade v0.1-authored main records only. Native library blocks are opaque.
+    if EXT in project.index.get("metadata", {}):
+        for blocks in project.docs.values():
+            main = blocks[-1]
+            if "client" not in main.records[0].body:
+                for rec in main.records:
+                    if rec.body is not None:
+                        complete_record(main.doc_type, rec.header["type"], rec.body)
+                main.records[0].body["client"] = "eda-persona-layout"
     project.index["name"] = design.project_name
     project.index.setdefault("metadata", {})[EXT] = design.model_dump(
         include={"power_rails", "dfm", "metadata"}
@@ -580,6 +853,24 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         for _, meta in project.main(kind).active("META"):
             meta["title"] = title
     sch, pcb = _Editor(project.main("SCH_PAGE")), _Editor(project.main("PCB"))
+    renames = {a: b for a, b in getattr(design, "_eprj3_net_renames", {}).items() if a != b}
+    if old and renames:
+        # A rename preserves native copper, rules, pad IDs, and unconnected pads.
+        for rec in pcb.block.records:
+            if rec.body is None:
+                continue
+            for field in ("netName", "padNet", "net", "positiveNet", "negativeNet"):
+                value = rec.body.get(field)
+                if isinstance(value, str) and value in renames:
+                    rec.body[field] = renames[value]
+            parts = _compound_id(str(rec.header.get("id", "")))
+            keys = [parts] + [v for v in parts if isinstance(v, list)]
+            for key in keys:
+                if len(key) >= 2 and key[0] == "NET" and key[1] in renames:
+                    key[1] = renames[key[1]]
+                    rec.header["id"] = compact(parts)
+        for n in old.nets:
+            n.net_name = renames.get(n.net_name, n.net_name)
     _update_components(sch, design, old, False)
     refs = _update_components(pcb, design, old, True)
     if old is None or old.board != design.board:
@@ -614,6 +905,8 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
             )
         )
         _write_wires(sch, design, keep_ports)
+    if design.metadata.get("style_profile") and (old is None or old != design):
+        _style_sheet(design, project, sch)
     if old is None or old.nets != design.nets:
         native_nets = dict(pcb.block.active("NET"))
         pads: dict[tuple[str, str], list[tuple[str, Body]]] = defaultdict(list)
