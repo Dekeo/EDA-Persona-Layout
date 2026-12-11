@@ -16,6 +16,7 @@ class BoardEdgeConstraint(Model):
     designator: str
     edge: Edge
     align_flush: bool = True
+    setback_mm: Distance = 0
     expected_rotation: Angle = 0
     plug_clearance_mm: Distance = 0
 
@@ -79,6 +80,9 @@ class EnclosureProfile(Model):
     fixed_cavity: bool = False
     board_width_mm: Positive | None = None
     board_height_mm: Positive | None = None
+
+
+NATIVE_COURTYARD_MM = 1.2
 
 
 class PlacementConstraintSet(Model):

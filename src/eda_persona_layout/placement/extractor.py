@@ -103,11 +103,24 @@ class ConstraintExtractor:
                     )
                     if edge == "none":
                         edge = profile.primary_io_edge
+                rotation = EDGE_ANGLE[edge]
+                # For a native side-entry USB receptacle the contact row sits at the
+                # rear. Face the mouth outward even when the library uses a different zero.
+                if design.metadata.get("lcsc_resolution") and "usb" in description and c.pins:
+                    xs = [p.offset.x for p in c.pins]
+                    ys = [p.offset.y for p in c.pins]
+                    if max(ys) - min(ys) < 0.2 and abs(ys[0]) > 0.5:
+                        rotation = (rotation - (90 if ys[0] > 0 else 270)) % 360
+                    elif max(xs) - min(xs) < 0.2 and max(xs) < -0.5:
+                        rotation = (rotation + 180) % 360
                 result.edge_constraints.append(
                     BoardEdgeConstraint(
                         designator=ref,
                         edge=edge,
-                        expected_rotation=EDGE_ANGLE[edge],
+                        setback_mm=max(0.4, design.dfm.min_copper_to_edge_mm)
+                        if design.metadata.get("lcsc_resolution")
+                        else 0,
+                        expected_rotation=rotation,
                         plug_clearance_mm=c.plug_clearance_mm,
                     )
                 )

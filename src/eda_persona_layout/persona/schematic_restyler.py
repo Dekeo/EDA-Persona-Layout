@@ -151,7 +151,7 @@ def _stub_length(name: str, profile: StyleProfile) -> float:
     return math.ceil(required / profile.grid_mm - 1e-10) * profile.grid_mm
 
 
-def _place(
+def _pack_sheet(
     design: CircuitDesign,
     profile: StyleProfile,
     geometry: dict[str, dict[str, Pin]],
@@ -315,6 +315,66 @@ def _place(
                 c.sch_pos = Point2D(x=(x + dx) * grid, y=(height - y - dy) * grid)
                 c.sch_rotation = 0
         return boxes
+    return None
+
+
+def _group_general(design):
+    parts = [c for c in design.components if c.module.casefold() == "general"]
+    if len(parts) <= 6:
+        return
+    labels = ("电源与接口输入", "充电与电源管理", "主控与定时核心", "驱动与状态指示", "机械安装孔")
+    roles = {
+        "connector": 0,
+        "power": 1,
+        "ic": 2,
+        "mcu": 2,
+        "crystal": 2,
+        "led": 3,
+        "button": 3,
+        "mounting_hole": 4,
+    }
+    groups = {c.designator: roles[c.role] for c in parts if c.role in roles}
+    rails = {r.net_name for r in design.power_rails}
+    neighbors = defaultdict(Counter)
+    for net in design.nets:
+        refs = {r for r, _ in net.nodes}
+        for r in refs:
+            for peer in refs - {r}:
+                if peer in groups:
+                    neighbors[r][groups[peer]] += 1 if net.net_name in rails else 5
+    for c in parts:
+        if c.designator not in groups:
+            scores = neighbors[c.designator]
+            groups[c.designator] = max(sorted(scores), key=scores.get) if scores else 2
+    # Homogeneous circuits can still be partitioned by shared signal, in stable order.
+    for c in parts:
+        c.module = labels[groups[c.designator]]
+    while len({c.module for c in parts}) < 3:
+        counts = Counter(c.module for c in parts)
+        name = counts.most_common(1)[0][0]
+        block = [c for c in parts if c.module == name]
+        seed = block[0]
+        signals = {p.net for p in seed.pins if p.net and p.net not in rails}
+        block.sort(key=lambda c: -sum(p.net in signals for p in c.pins))
+        for c in block[: len(block) // 2]:
+            c.module = f"{name}（{seed.designator} 支路）"
+
+
+def _effective_profile(profile, factor):
+    fields = ("module_gap_mm", "component_pitch_x_mm", "component_pitch_y_mm", "min_pin_stub_mm")
+    return profile.model_copy(
+        update={k: max(profile.grid_mm, getattr(profile, k) * factor) for k in fields}
+    )
+
+
+def _place(design, profile, geometry, extents):
+    _group_general(design)
+    for factor in (1.0, 0.8, 0.6, 0.4):
+        effective = _effective_profile(profile, factor)
+        boxes = _pack_sheet(design, effective, geometry, extents)
+        if boxes is not None:
+            design.metadata["schematic_spacing_factor"] = factor
+            return boxes
     raise ValueError("Layout does not fit A4 at the requested grid, pitch and clearances")
 
 
@@ -538,7 +598,13 @@ class SchematicRestyler:
                     "lcsc_part": profile.preferred_lcsc_parts.get(f"{c.value}:{package}"),
                 }
         boxes = _place(copy, profile, geometry, extents)
-        _wire(copy, profile, geometry, power, extents)
+        _wire(
+            copy,
+            _effective_profile(profile, copy.metadata["schematic_spacing_factor"]),
+            geometry,
+            power,
+            extents,
+        )
         if errors := verify_pin_connections(copy):
             raise ValueError("; ".join(errors))
         left, top, right, bottom = A4_TITLE_BLOCK_FORBIDDEN

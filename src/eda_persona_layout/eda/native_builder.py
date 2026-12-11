@@ -3,10 +3,13 @@
 import csv
 import json
 import math
+import os
 import re
 import shutil
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from zipfile import ZipFile, is_zipfile
 
 from ..core.models import NetLabel, Point2D, WireSegment
@@ -18,6 +21,7 @@ from ..core.units import (
     sch_unit_to_mm,
 )
 from ..persona.schematic_restyler import _place
+from ..placement.autorouter import Pad, route_board
 from ..placement.solver import PhysicsEnclosurePlacer
 from .cli_bridge import LcedaCliBridge, discover_lceda_executable
 from .eprj3 import EXT, Eprj3IO, publish_files
@@ -114,10 +118,18 @@ def _schematic_input(design, profile, parts, session):
                 "value": c.value,
                 "lcsc": p.lcsc_id,
                 "device": {"uuid": p.device_uuid, "libraryUuid": p.library_uuid},
+                "catalogName": p.display_title,
+                "module": c.module,
+                "extent": [mm_to_sch_unit(v) for v in extents[ref]],
                 "x": mm_to_sch_unit(c.sch_pos.x),
                 "y": mm_to_sch_unit(c.sch_pos.y),
                 "rotation": c.sch_rotation,
-                "stub": mm_to_sch_unit(profile.min_pin_stub_mm),
+                "stub": mm_to_sch_unit(
+                    max(
+                        profile.grid_mm,
+                        profile.min_pin_stub_mm * design.metadata["schematic_spacing_factor"],
+                    )
+                ),
                 "terminals": terminals,
             }
         )
@@ -126,19 +138,42 @@ def _schematic_input(design, profile, parts, session):
         if net.net_name.upper() in {"VCC", "VBUS", "VBAT", "+3V3", "+5V", "GND"}:
             rails.setdefault(net.net_name, "Ground" if net.net_name.upper() == "GND" else "Power")
     modules = []
-    translations = {"Charge": "充电", "Timer": "定时", "Panel": "面板"}
+    translations = {
+        "Charge": "充电与电源管理",
+        "Timer": "主控与定时核心",
+        "Panel": "驱动与状态指示",
+    }
+    notes = {
+        "输入接口": "引入 USB 供电",
+        "电源与接口输入": "连接外部接口与供电端",
+        "充电与电源管理": "管理输入供电与电池连接",
+        "主控与定时核心": "产生控制或定时信号",
+        "驱动与状态指示": "连接驱动与人机接口",
+        "机械安装孔": "确定板件安装位置",
+    }
     for name, box in boxes.items() if profile.use_module_boxes else ():
+        title = translations.get(name, name)
+        refs = "、".join(c.designator for c in design.components if c.module == name)
         modules.append(
             {
-                "name": translations.get(name, name),
-                "note": design.metadata.get("module_notes", {}).get(name, ""),
+                "name": f"{len(modules) + 1}. {title}",
+                "note": notes.get(title, f"包含 {refs}") if profile.add_module_notes else "",
                 "x": mm_to_sch_unit(box.min_x),
                 "y": mm_to_sch_unit(box.max_y),
                 "w": mm_to_sch_unit(box.width),
                 "h": mm_to_sch_unit(box.height),
             }
         )
-    return {"parts": rows, "rails": rails, "boxes": modules}
+    mechanical = [
+        {
+            "x": mm_to_sch_unit(c.sch_pos.x),
+            "y": mm_to_sch_unit(c.sch_pos.y),
+            "label": f"{c.designator}  {c.package}",
+        }
+        for c in design.components
+        if c.role == "mounting_hole"
+    ]
+    return {"parts": rows, "rails": rails, "boxes": modules, "mechanical": mechanical}
 
 
 def _placement_input(design, imported, project_id):
@@ -215,6 +250,56 @@ def _preview(session, folder):
             return False
 
 
+def _seed_catalog(index, catalog):
+    """Copy only library documents from a local catalogue while the new project is closed."""
+    blocks = {}
+    root = Path(catalog).resolve(strict=True)
+    if root.is_file():
+        root = root.parent
+    for path in sorted(root.rglob("*.esch2")):
+        for block in parse_document_blocks(path.read_bytes().decode("utf-8")):
+            if block.doc_type in {"SYMBOL", "FOOTPRINT", "DEVICE"}:
+                blocks.setdefault((block.doc_type, block.uuid), block)
+    devices = []
+    flags = {}
+    for (kind, uid), block in blocks.items():
+        if kind != "DEVICE":
+            continue
+        for _, meta in block.active("META"):
+            attrs = meta.get("attributes", {})
+            title = meta.get("title", "")
+            if attrs.get("Global Net Name") and title.startswith(("Ground-", "Power-")):
+                flags[title.split("-")[0]] = title
+            symbol = attrs.get("Symbol")
+            fp = attrs.get("Footprint")
+            if (
+                not attrs.get("Supplier Part")
+                or ("SYMBOL", symbol) not in blocks
+                or ("FOOTPRINT", fp) not in blocks
+            ):
+                continue
+            fp_meta = next(blocks["FOOTPRINT", fp].active("META"))[1]
+            devices.append(
+                {
+                    "uuid": uid,
+                    "attributes": attrs,
+                    "displayTitle": meta.get("title"),
+                    "description": meta.get("description"),
+                    "symbol": {"uuid": symbol},
+                    "footprint": {"uuid": fp, "title": fp_meta.get("title", "")},
+                }
+            )
+    if not devices:
+        raise ValueError("工程库未包含带 Supplier Part 的器件")
+    sheet = next(index.parent.rglob("*.esch2"))
+    sheet.write_bytes(
+        serialize_document_blocks(
+            [*blocks.values(), *parse_document_blocks(sheet.read_text("utf8"))]
+        ).encode()
+    )
+    return devices, flags
+
+
 class NativeLcedaBuilder:
     def __init__(self, bridge: LcedaCliBridge):
         self.bridge = bridge
@@ -233,10 +318,16 @@ class NativeLcedaBuilder:
         design = design.model_copy(deep=True)
         details = evidence if evidence is not None else {}
         index = Eprj3IO.create_empty(design, parent)
+        config_dir = Path(os.getenv("EDA_PERSONA_CONFIG_DIR") or Path.home() / ".eda-persona")
+        local_catalog = config_dir / "catalog"
+        catalog = os.getenv("LCEDA_LIBRARY_PROJECT") or (
+            local_catalog if local_catalog.is_dir() else None
+        )
+        catalog_rows, flag_devices = _seed_catalog(index, catalog) if catalog else ([], {})
         with self.bridge.headless(index) as session:
             project_id = _activate(session, index, "sheets")
             on_progress("正在检索立创商城器件库…")
-            parts = resolve_parts(design, session)
+            parts = resolve_parts(design, session, project_devices=catalog_rows)
             details["lcsc_resolution"] = design.metadata["lcsc_resolution"]
             expected = {c.designator for c in design.components if c.role != "mounting_hole"}
             on_progress(
@@ -246,8 +337,17 @@ class NativeLcedaBuilder:
                 raise ValueError("LCSC 未找到兼容器件：" + ", ".join(sorted(missing)))
             on_progress("正在原生绘制原理图并运行 ERC 检查…")
             payload = _schematic_input(design, profile, parts, session)
+            payload["flagDevices"] = flag_devices
+            payload["identity"] = {
+                "projectId": project_id,
+                "schematicName": design.schematic_title,
+                "pageName": design.sheet_title,
+            }
+            details["module_count"] = len(payload["boxes"])
             sheet = session.invoke(_script("schematic"), payload, timeout=240)
             details["erc"] = sheet["erc"]
+            details["direct_links"] = sheet["direct_links"]
+            details["nc_pins"] = sheet["nc_pins"]
             design.wires, design.net_labels = [], []
             for wire in sheet["wires"]:
                 start = Point2D(x=sch_unit_to_mm(wire["x"]), y=sch_unit_to_mm(wire["y"]))
@@ -291,8 +391,105 @@ class NativeLcedaBuilder:
             if not fit.feasible:
                 raise ValueError("真实封装布局失败：" + ", ".join(fit.infeasibility_reasons))
             placement = _placement_input(fit.design, imported, project_id)
-            session.invoke(_script("place_pcb"), placement)
+            pads = []
+            sheet_blocks = parse_document_blocks(
+                next(index.parent.rglob("*.esch2")).read_text("utf8")
+            )
+            drill_regions = {
+                b.uuid: [fill["path"] for _, fill in b.active("FILL") if fill["layerId"] == 12]
+                for b in sheet_blocks
+                if b.doc_type == "FOOTPRINT"
+            }
+            for part in placement["parts"]:
+                c = fit.design.get_component(part["ref"])
+                origin = part["properties"]
+                for pad in imported[c.designator]["pads"]:
+                    dx, dy = oriented_offset(pad["x"], pad["y"], c.pcb_rotation, c.layer)
+                    box = pad["bbox"]
+                    w, h = box["maxX"] - box["minX"], box["maxY"] - box["minY"]
+                    if c.pcb_rotation in (90, 270):
+                        w, h = h, w
+                    layers = set(pad["layerIds"])
+                    sides = (
+                        (1, 2)
+                        if 12 in layers or pad.get("holeDiameter", 0) > 0 or layers >= {1, 2}
+                        else (3 - origin["layer"] if 2 in layers else origin["layer"],)
+                    )
+                    pads.append(
+                        Pad(
+                            c.designator,
+                            pad["number"],
+                            imported[c.designator]["nets"].get(pad["number"]),
+                            (pcb_mil_to_mm(origin["x"] + dx), pcb_mil_to_mm(origin["y"] + dy)),
+                            pcb_mil_to_mm(w),
+                            pcb_mil_to_mm(h),
+                            sides,
+                        )
+                    )
+                for path in drill_regions.get(parts[c.designator].footprint_uuid, []):
+                    if path[:1] == ["CIRCLE"]:
+                        sx, sy, radius = path[1:4]
+                        dx, dy = oriented_offset(sx, sy, c.pcb_rotation, c.layer)
+                        center = (pcb_mil_to_mm(origin["x"] + dx), pcb_mil_to_mm(origin["y"] + dy))
+                        size = 2 * (pcb_mil_to_mm(radius) + 0.16)
+                        pads.append(Pad(c.designator, "", None, center, size, size, (1, 2)))
+            on_progress("正在按真实焊盘进行双层网格布线并重建 GND 铺铜…")
+            fit.design.metadata["routing_pads"] = [asdict(pad) for pad in pads]
+            route = route_board(fit.design, pads)
+            placement.update(
+                tracks=[asdict(t) for t in route.tracks],
+                vias=[asdict(v) for v in route.vias],
+                ground=next(
+                    (r.net_name for r in design.power_rails if r.is_ground),
+                    "GND" if any(n.net_name == "GND" for n in design.nets) else None,
+                ),
+            )
+            actual = session.invoke(_script("place_pcb"), placement, timeout=300)
+            details.update(actual)
+            routed = asdict(route)
+            routed["tracks"] = [
+                route_track
+                for i, route_track in enumerate(routed["tracks"])
+                if i in actual["written_tracks"]
+            ]
+            routed["vias"] = [
+                via for i, via in enumerate(routed["vias"]) if i in actual["written_vias"]
+            ]
+            failed_nets = {
+                t.net for i, t in enumerate(route.tracks) if i not in actual["written_tracks"]
+            } | {v.net for i, v in enumerate(route.vias) if i not in actual["written_vias"]}
+            routed["routed_nets"] = [n for n in route.routed_nets if n not in failed_nets]
+            fit.design.metadata["routing"] = routed
+            details.update(
+                track_segments=len(routed["tracks"]),
+                total_track_length_mm=sum(
+                    math.dist(t["start"], t["end"]) for t in routed["tracks"]
+                ),
+                via_count=len(routed["vias"]),
+                unrouted_pairs=route.unrouted_pairs,
+            )
+
         _complete_client_streams(index.parent)
+        with self.bridge.headless(index) as review:
+            _activate(review, index, "pcbs")
+            verification = review.invoke(
+                """
+                const report = {pcb_drc:null, ratline_count:null, warnings:[]};
+                try {
+                    const errors=await eda.pcb_Drc.check(true,false,true);
+                    if (!Array.isArray(errors)) throw Error("Missing persisted DRC report");
+                    report.pcb_drc=errors;
+                } catch (error) { report.warnings.push('PCB DRC: '+String(error)); }
+                try {
+                    report.ratline_count=(await eda.pcb_Document.getRatlines({limit:1})).total;
+                } catch (error) { report.warnings.push('Ratlines: '+String(error)); }
+                return report;
+                """,
+                timeout=120,
+            )
+            details["pcb_warnings"].extend(verification.pop("warnings"))
+            details.update(verification)
+        fit.design.metadata["routing"]["ratline_count"] = details["ratline_count"]
         reports = self.bridge.validate_project_official(index.parent)
         for path, report in reports:
             if not report.ok:
@@ -349,7 +546,9 @@ def _verify_saved(index, design, placement, parts):
     pcb = source.main("PCB")
     rows = {attrs.get("Designator"): (uid, body, attrs) for uid, body, attrs in _parts(pcb)}
     sheet_refs = {
-        a.get("Designator") for _, _, a in _parts(source.main("SCH_PAGE")) if a.get("Designator")
+        a.get("Designator")
+        for _, _, a in _parts(source.main("SCH_PAGE"))
+        if a.get("Designator") and not a.get("Global Net Name")
     }
     if sheet_refs != set(parts) or set(rows) != set(parts):
         raise ValueError("Saved schematic/PCB designator mismatch")
@@ -411,7 +610,7 @@ def export_mfg(index: Path, executable=None) -> Path:
         shutil.copytree(index.parent, snapshot)
         with bridge.headless(snapshot / index.name) as session:
             _activate(session, snapshot / index.name, "pcbs")
-            scope = session.invoke(
+            outcome = session.invoke(
                 """
                 const m=eda.pcb_ManufactureData;
                 const fields=['Designator','Name','Supplier Part'];
@@ -424,39 +623,63 @@ def export_mfg(index: Path, executable=None) -> Path:
                     ['gerber.zip',()=>m.getGerberFile('gerber')],
                     ['pnp.csv',()=>m.getPickAndPlaceFile('pnp','csv','mm')],
                     ['board.step',async ()=>{
-                        const assembly=await m.get3DFile('board','step',['Component Model'],'Outfit',false);
+                        const assembly=await m.get3DFile('board','step',['Component Model'],'Outfit',false).catch(()=>null);
                         if (assembly?.size) return assembly;
                         scope='board_only';
                         return await m.get3DFile('board','step',[],'Outfit',false);
                     }]
                 ];
+                const errors={};
                 for (const [name, get] of files) {
-                    const f=await get();
-                    if (!f?.size || !await eda.sys_FileSystem.saveFileToFileSystem(input.dir+'/'+name,f))
-                        throw Error('Export failed: ' + name);
+                    try {
+                        const f=await get();
+                        if (!f?.size || !await eda.sys_FileSystem.saveFileToFileSystem(input.dir+'/'+name,f))
+                            throw Error('Export failed: ' + name);
+                    } catch (err) { errors[name]=String(err); }
                 }
-                return scope;
+                return {scope,errors};
             """,
                 {"dir": Path(tmp).as_posix()},
                 timeout=300,
             )
         files = ("bom.csv", "gerber.zip", "pnp.csv", "board.step")
-        data = {Path(name): (Path(tmp) / name).read_bytes() for name in files}
-        with (Path(tmp) / "bom.csv").open(encoding="utf-16", newline="") as file:
-            bom = {
-                ref.strip(): row["Supplier Part"].strip()
-                for row in csv.DictReader(file, delimiter="\t")
-                for ref in row["Designator"].split(",")
-            }
-        if any(bom.get(ref) != p["lcsc_id"] for ref, p in resolved.items()):
-            raise ValueError("导出 BOM 位号与已选 LCSC 料号不一致")
-        if not is_zipfile(Path(tmp) / "gerber.zip") or not data[
-            Path("board.step")
-        ].lstrip().startswith(b"ISO-10303-21"):
-            raise ValueError("制造文件格式不完整")
+        errors = outcome["errors"]
+        data = {}
+        for name in files:
+            if name in errors:
+                continue
+            path = Path(tmp) / name
+            try:
+                blob = path.read_bytes()
+                if not blob:
+                    raise ValueError("Empty export")
+                if name == "bom.csv":
+                    with path.open(encoding="utf-16", newline="") as f:
+                        bom = {
+                            ref.strip(): row["Supplier Part"].strip()
+                            for row in csv.DictReader(f, delimiter="\t")
+                            for ref in row["Designator"].split(",")
+                        }
+                    if any(bom.get(ref) != p["lcsc_id"] for ref, p in resolved.items()):
+                        raise ValueError("导出 BOM 位号与已选 LCSC 料号不一致")
+                if name == "gerber.zip" and not is_zipfile(path):
+                    raise ValueError("Invalid Gerber archive")
+                if name == "board.step" and not blob.lstrip().startswith(b"ISO-10303-21"):
+                    raise ValueError("Invalid STEP model")
+                data[Path(name)] = blob
+            except (OSError, ValueError, KeyError, csv.Error) as exc:
+                errors[name] = str(exc)
+        if not data:
+            raise ValueError("制造文件全部导出失败：" + str(errors))
         data[Path("export.json")] = json.dumps(
-            {"step_scope": scope, "files": files}, indent=2
+            {
+                "step_scope": outcome["scope"] if Path("board.step") in data else None,
+                "files": [p.name for p in data],
+                "errors": errors,
+            },
+            ensure_ascii=False,
+            indent=2,
         ).encode()
-        folder = index.parent.parent / "mfg"
+        folder = index.parent.parent / "mfg" / uuid4().hex
         publish_files(folder, data)
         return folder

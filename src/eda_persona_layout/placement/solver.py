@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import Field
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
-from .constraints import EnclosureProfile, PlacementConstraintSet
+from .constraints import NATIVE_COURTYARD_MM, EnclosureProfile, PlacementConstraintSet
 from .extractor import ConstraintExtractor
 from .metrics import (
     EPS,
@@ -317,10 +317,11 @@ class _Packing:
         )
         if r in self.edges:
             edge = self.edges[r].edge
+            inset = self.edges[r].setback_mm
             if edge in ("left", "right"):
-                xs = [b.min_x + w if edge == "left" else b.max_x - w]
+                xs = [b.min_x + w + inset if edge == "left" else b.max_x - w - inset]
             else:
-                ys = [b.min_y + h if edge == "bottom" else b.max_y - h]
+                ys = [b.min_y + h + inset if edge == "bottom" else b.max_y - h - inset]
         return sorted(product(xs, ys), key=lambda p: (hypot(p[0] - target[0], p[1] - target[1]), p))
 
     def try_point(self, r, x, y):
@@ -459,7 +460,11 @@ class _Packing:
                 or (c.role not in {"mcu", "ic", "power"} and r not in anchors)
             ):
                 continue
-            t = 0.22 if c.role == "power" else -0.04
+            t = (
+                0.22
+                if c.role == "power"
+                else (-0.20 if self.design.metadata.get("lcsc_resolution") else -0.04)
+            )
             jitter = self.rng.uniform(-0.12, 0.12) if self.attempt else 0
             self.place(
                 r, (cx + (t * vx + jitter * vy) * b.width, cy + (t * vy + jitter * vx) * b.height)
@@ -546,6 +551,10 @@ class PhysicsEnclosurePlacer:
         )
         if enclosure is not None and constraints is not None:
             rules.enclosure = enclosure.model_copy(deep=True)
+        if design.metadata.get("lcsc_resolution"):
+            rules.min_component_clearance_mm = max(
+                rules.min_component_clearance_mm, 2 * NATIVE_COURTYARD_MM
+            )
         reasons, area, available, movable, size = _preflight(design, rules)
         stats = {
             "seed": seed,

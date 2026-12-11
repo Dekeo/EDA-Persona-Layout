@@ -68,6 +68,7 @@ def device(code, value="10k", **fields):
         "symbol": {"uuid": "s"},
         "footprint": {"uuid": "f", "title": "R0603"},
         "displayTitle": "resistor",
+        "pins": [{"pinNumber": n, "pinName": n} for n in ("1", "2")],
         "attributes": {"Supplier Part": code, "Value": value},
         **fields,
     }
@@ -203,6 +204,7 @@ def test_transactional_offline_fallback(tmp_path, monkeypatch, installed):
     discover_lceda_executable() is None or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
     reason="Requires local EDA client and online catalogue",
 )
+@pytest.mark.live_catalogue
 def test_case01_live_native(tmp_path):
     bridge = LcedaCliBridge(dry_run=False)
     if bridge.run_mode() == "OFFLINE":
@@ -216,6 +218,14 @@ def test_case01_live_native(tmp_path):
     assert set(evidence["lcsc_resolution"]) == refs
     assert all(p["lcsc_id"].startswith("C") for p in evidence["lcsc_resolution"].values())
     assert evidence["format_errors"] == 0 and isinstance(evidence["erc"], list)
+    assert not any(finding["type"] in {"error", "fatal"} for finding in evidence["erc"])
+    assert 4 <= evidence["module_count"] <= 6 and evidence["direct_links"] > 0
+    assert evidence["nc_pins"] > 0 and evidence["official_svg"]
+    assert evidence["track_segments"] > 0 and evidence["via_count"] > 0
+    assert evidence["total_track_length_mm"] > 0 and not evidence["unrouted_pairs"]
+    assert evidence["pour_layers"] == [1, 2] and evidence["poured_regions"] >= 2
+    assert not evidence["pcb_warnings"] and not evidence["pcb_drc"]
+    assert evidence["ratline_count"] == 0
     assert fit.feasible and not fit.metrics.overlap_pairs
     saved = Eprj3IO.read(project)
     assert {c.designator for c in saved.components} == {c.designator for c in d.components}

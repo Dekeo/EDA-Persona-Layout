@@ -396,6 +396,43 @@ class HardwareWorkflowOrchestrator:
                 components=len(design.components),
                 warnings=warnings,
             )
+            llm_repaired = False
+
+            def electrical_revision(report):
+                nonlocal llm_repaired
+                findings = [
+                    f
+                    for f in report.electrical_findings
+                    if f.severity in {"P0", "P1"} and not f.auto_fixable
+                ]
+                if (
+                    not findings
+                    or llm_repaired
+                    or cfg.api_style == "mock"
+                    or result.repair_rounds >= brief.max_repair_rounds
+                ):
+                    return None
+                llm_repaired = True
+                codes = ", ".join(sorted({f.code for f in findings}))
+                emit(
+                    "repair_start",
+                    message=f"Critic 检出 {codes}，正在自动通知 Architect 修正电路连接…",
+                )
+                editor = (
+                    ArchitectAgent(self.primary_client, self.fallback_clients)
+                    if source
+                    else architect
+                )
+                instruction = "仅修复以下电气问题，保留无关连接、器件与板框。\n" + "\n".join(
+                    f.model_dump_json() for f in findings
+                )
+                _, revised = editor.revise_design(
+                    result.design, instruction, brief, result.style_profile, on_event=on_event
+                )
+                revised.board = result.design.board.model_copy(deep=True)
+                result.repair_rounds += 1
+                return revised
+
             input_actions = []
             if source or design.validate_integrity():
                 agent = "Critic"
@@ -408,8 +445,12 @@ class HardwareWorkflowOrchestrator:
                     findings=original.findings_by_designator,
                 )
                 input_actions = original.repair_actions
-                if design.validate_integrity() or (source and design._eprj3_source.errors):
+                if source and design._eprj3_source.errors:
                     raise _Halt(original)
+                if design.validate_integrity():
+                    design = electrical_revision(original)
+                    if design is None or design.validate_integrity():
+                        raise _Halt(original)
             agent = "Schematic"
             emit(
                 "phase_start",
@@ -475,6 +516,15 @@ class HardwareWorkflowOrchestrator:
                 )
                 if report.passed:
                     break
+                if report.exit_code != 2 and (candidate := electrical_revision(report)) is not None:
+                    styled = SchematicRestyler.apply(candidate, result.style_profile)
+                    result.design = place(styled.design)
+                    trace(
+                        "repaired",
+                        "Architect revised electrical connections",
+                        round=result.repair_rounds,
+                    )
+                    continue
                 if (
                     not report.repair_actions
                     or result.repair_rounds >= brief.max_repair_rounds
@@ -578,6 +628,13 @@ class HardwareWorkflowOrchestrator:
         if result.delivery["erc"]:
             result.warnings.append("原理图 ERC 有检查项，详见 workflow_trace.json")
             progress(result.warnings[-1])
+        for warning in result.delivery.get("pcb_warnings", []):
+            result.warnings.append(warning)
+            progress(warning)
+        if result.delivery.get("pcb_drc") or result.delivery.get("unrouted_pairs"):
+            warning = "PCB 有 DRC 检查项或未布通的焊盘，详见 workflow_trace.json"
+            result.warnings.append(warning)
+            progress(warning)
         return project
 
     def _deliver(self, result, *, brief=None, on_event=None):

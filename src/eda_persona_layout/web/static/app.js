@@ -1127,11 +1127,22 @@ function filesContent(rev) {
   const latest = session && rev.rev === session.revision;
   if (latest && session.delivery?.mode === "native" && rev.project_dir) {
     const mfg = btn("导出制造文件（BOM / Gerber / 坐标 / STEP）", "btn", "download");
+    const downloads = el("div", "", "artifact-links");
     mfg.onclick = async () => {
       mfg.disabled = true;
       paneStatus("正在导出 BOM、Gerber、贴片坐标和 STEP…");
       try {
         const result = await api("/api/export-mfg", "POST", { run_id: session.id, rev: rev.rev });
+        downloads.replaceChildren();
+        for (const [name, url] of Object.entries(result.links || {})) {
+          const a = el("a", name);
+          a.href = url;
+          a.download = name;
+          downloads.append(a);
+        }
+        for (const [name, error] of Object.entries(result.errors || {})) {
+          downloads.append(el("p", name + "：" + error, "inline-warn"));
+        }
         paneStatus(
           "制造文件已保存至 " + result.directory + (result.step_scope === "board_only" ? "（STEP 仅含板体）" : ""),
           "ok",
@@ -1142,7 +1153,7 @@ function filesContent(rev) {
         mfg.disabled = false;
       }
     };
-    nodes.push(sectionTitle("制造输出"), mfg);
+    nodes.push(sectionTitle("制造输出"), mfg, downloads);
   }
   const warnings = latest ? [...(session.warnings || []), session.open_warning].filter(Boolean) : [];
   for (const w of warnings) nodes.push(el("p", String(w), "inline-warn"));

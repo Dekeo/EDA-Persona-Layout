@@ -187,8 +187,9 @@ def _schematic(
     ports: dict[str, Body] = {}
     for uid, body, attrs in _parts(block):
         ref = attrs.get("Designator")
-        if not ref and attrs.get("Global Net Name"):
+        if attrs.get("Global Net Name"):
             ports[uid] = body
+            continue
         if not ref:  # Sheet frames and global net ports are schematic-only primitives.
             continue
         if ref in components:

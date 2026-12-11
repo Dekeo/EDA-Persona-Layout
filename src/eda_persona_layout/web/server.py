@@ -152,6 +152,7 @@ def create_server(
     root = Path(output_root).resolve()
     previews = {}
     projects = {}
+    manufacturing = {}
     progress = {}
     runs = {}
     lock = Lock()
@@ -474,6 +475,14 @@ def create_server(
                 return self.send_data(
                     buffer.getvalue(), "application/zip", filename=project.name + ".zip"
                 )
+            if path == "/api/mfg-file":
+                with lock:
+                    file = manufacturing.get(query.get("id", [""])[0])
+                if file is None or not published_file(file):
+                    return self.send_data({"error": "未知制造文件"}, status=404)
+                return self.send_data(
+                    file.read_bytes(), "application/octet-stream", filename=file.name
+                )
             if path == "/api/artifact":
                 with lock:
                     candidate = previews.get(query.get("path", [""])[0])
@@ -489,7 +498,21 @@ def create_server(
                 from ..eda.native_builder import export_mfg
 
                 with lock:
-                    published = published_project(body.get("run_id"), body.get("rev"))
+                    if "project_dir" in body:
+                        requested = Path(body["project_dir"]).absolute()
+                        published = next(
+                            (item for item in projects.values() if item[0] == requested), None
+                        )
+                        output = output_directory(settings_manager.load().output_root, root)
+                        if (
+                            published is None
+                            and requested.is_relative_to(output)
+                            and published_file(requested / f"{requested.name}.eprj3")
+                            and all(p.resolve() == p for p in requested.rglob("*"))
+                        ):
+                            published = project_download(requested, requested.parent)
+                    else:
+                        published = published_project(body.get("run_id"), body.get("rev"))
                 if published is None:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
@@ -501,9 +524,14 @@ def create_server(
                     )
                 except ValueError as exc:
                     return self.send_data({"error": str(exc)}, status=422)
-                return self.send_data(
-                    {"directory": str(folder), **json.loads((folder / "export.json").read_bytes())}
-                )
+                manifest = json.loads((folder / "export.json").read_bytes())
+                links = {}
+                with lock:
+                    for name in manifest["files"]:
+                        key = uuid4().hex
+                        manufacturing[key] = folder / name
+                        links[name] = "/api/mfg-file?id=" + key
+                return self.send_data({"directory": str(folder), **manifest, "links": links})
             if self.command == "POST" and path == "/api/settings":
                 settings = AppSettings.model_validate(body)
                 folder = output_directory(settings.output_root, root, require_writable=True)

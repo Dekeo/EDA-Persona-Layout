@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.12.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.13.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -26,6 +26,10 @@
 ---
 
 ## 核心能力一览
+
+v0.13 按实际引脚、型号、封装与阻容值校验立创料号。原生工程支持模块内正交连线、双层网格布线、GND 铺铜和保存后的官方 DRC。工作台可下载 Gerber、BOM、贴片坐标与 STEP，导出结果会标明 STEP 是否含器件模型。
+
+半离线使用时，可设置 `LCEDA_LIBRARY_PROJECT` 指向一个含有真实器件库区块的文件夹工程，或放到 `~/.eda-persona/catalog/` 下。配置了 `EDA_PERSONA_CONFIG_DIR` 时，默认查找该目录下的 `catalog/`。未命中的器件继续通过客户端商城库检索。
 
 ```mermaid
 flowchart LR

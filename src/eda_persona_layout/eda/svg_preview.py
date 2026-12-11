@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import hypot
+from math import dist, hypot
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -122,12 +122,43 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
             root, safe, id="edge-clearance", fill="none", stroke="#a6ceae", stroke_dasharray="6 4"
         )
     air = _node(root, "g", id="ratlines", stroke="#dcf3eb", opacity=0.55, stroke_dasharray="4 3")
+    routing = design.metadata.get("routing", {})
+    complete = set(routing.get("routed_nets", []))
     length = 0.0
     for net, a, b in ratlines(design):
+        if net in complete or routing.get("ratline_count") == 0:
+            continue
         length += hypot(a[0] - b[0], a[1] - b[1])
         x1, y1 = view.xy(Point2D(x=a[0], y=a[1]))
         x2, y2 = view.xy(Point2D(x=b[0], y=b[1]))
         _node(air, "line", x1=x1, y1=y1, x2=x2, y2=y2, data_net=net)
+    for track in sorted(routing.get("tracks", []), key=lambda t: -t["layer"]):
+        (x1, y1), (x2, y2) = [view.xy(Point2D(x=x, y=y)) for x, y in (track["start"], track["end"])]
+        _node(
+            root,
+            "line",
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            stroke="#ed534c" if track["layer"] == 1 else "#4989ed",
+            stroke_width=track["width"] * view.scale,
+            stroke_linecap="round",
+            data_track=track["net"],
+        )
+    for via in routing.get("vias", []):
+        x, y = via["center"]
+        cx, cy = view.xy(Point2D(x=x, y=y))
+        _node(
+            root,
+            "circle",
+            cx=cx,
+            cy=cy,
+            r=via["diameter"] * view.scale / 2,
+            fill="#deb579",
+            data_via=via["net"],
+        )
+        _node(root, "circle", cx=cx, cy=cy, r=via["drill"] * view.scale / 2, fill="#1d3037")
     overlaps = design.find_pcb_overlaps()
     flagged = {ref for pair in overlaps for ref in pair}
     for c in design.components:
@@ -172,7 +203,9 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
         f"Components   {len(design.components)}",
         f"Nets   {len(design.nets)}",
         f"Overlaps   {len(overlaps)}",
-        f"Est. ratline length   {length:.2f} mm",
+        f"Copper length   {sum(dist(t['start'], t['end']) for t in routing['tracks']):.2f} mm"
+        if routing.get("tracks")
+        else f"Est. ratline length   {length:.2f} mm",
     )
     for x, value in zip((36, 270, 485, 690), stats):
         _text(root, x, 702, value, 16)

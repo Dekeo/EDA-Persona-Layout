@@ -100,7 +100,7 @@ class _Circuit:
 def breathing_light(name):
     c = _Circuit()
     charge, timer, panel = "Charge", "Timer", "Panel"
-    c.usb(charge)
+    c.usb("输入接口")
     c.part(
         "U1",
         "TP4056",
@@ -132,8 +132,8 @@ def breathing_light(name):
         "led",
         charge,
         (2, 1.25, 1),
-        "1:A=IND 2:K=CHG",
-        polarity="pin1_anode",
+        "2:A=IND 1:K=CHG",
+        polarity="pin1_cathode",
         is_user_facing=True,
     )
     c.part(
@@ -146,32 +146,22 @@ def breathing_light(name):
         "1=BAT 2=VIN",
         is_user_facing=True,
     )
-    # The bipolar NE555 requires at least 4.5 V; boost the switched cell supply.
-    c.part(
-        "U3",
-        "Adjustable boost module",
-        "U1V11A",
-        "power",
-        timer,
-        (15.3, 10.2, 4),
-        "1:VIN=VIN 2:GND=GND 3:VOUT=VREG",
-        value="5.1V adjusted",
-    )
-    c.rail("VREG", 5.1, "U3")
+    # CMOS timer operates directly from the switched single-cell supply.
+    c.rail("VIN", 3.7, "S1")
     c.part(
         "U2",
-        "NE555",
+        "TLC555",
         "SOIC-8",
         "ic",
         timer,
         (5, 6, 1.75),
-        "1:GND=GND 2:TRIG=RAMP 4:RESET=VREG 5:CTRL=CTRL 6:THR=RAMP 7:DIS=DIS 8:VCC=VREG",
+        "1:GND=GND 2:TRIG=RAMP 4:RESET=VIN 5:CTRL=CTRL 6:THR=RAMP 7:DIS=DIS 8:VCC=VIN",
     )
-    c.resistor("R5", "10k", "VREG", "DIS", timer)
+    c.resistor("R5", "10k", "VIN", "DIS", timer)
     c.resistor("R6", "100k", "DIS", "RAMP", timer)
     c.cap("C3", "22uF", "RAMP", "GND", timer, polarized=True)
     c.cap("C4", "10nF", "CTRL", "GND", timer)
-    c.cap("C5", "100nF", "VREG", "GND", timer, bypass=True)
+    c.cap("C5", "100nF", "VIN", "GND", timer, bypass=True)
     # Darlington emitter follower converts the timing ramp to LED current.
     c.part(
         "Q1",
@@ -190,8 +180,8 @@ def breathing_light(name):
         "led",
         panel,
         (2, 1.25, 1),
-        "1:A=VREG 2:K=LEDK",
-        polarity="pin1_anode",
+        "2:A=VIN 1:K=LEDK",
+        polarity="pin1_cathode",
         is_user_facing=True,
     )
     for i in range(1, 5):
@@ -200,7 +190,7 @@ def breathing_light(name):
             "M2.5 mounting hole",
             "NPTH-2.7",
             "mounting_hole",
-            panel,
+            "机械安装孔",
             (2.7, 2.7, 0),
             "",
             keepout_radius_mm=3.2,

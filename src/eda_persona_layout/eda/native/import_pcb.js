@@ -16,7 +16,7 @@ for (const part of parts) {
         const geometry = await eda.lib_Footprint.getGeometry(fp.uuid, 'project');
         if (!geometry?.pads?.length) throw Error('Missing imported pads for ' + ref);
         geometries.set(fp.uuid, {bbox:geometry.fullBBox, pads:geometry.pads.map(
-            ({padNumber,x,y}) => ({number:padNumber,x,y}))});
+            ({padNumber,x,y,bbox,layerIds,holeDiameter}) => ({number:padNumber,x,y,bbox,layerIds,holeDiameter}))});
     }
     const entry = entries.find(e => e.props?.Designator === ref);
     if (!entry) throw Error('Missing PCB netlist entry for ' + ref);

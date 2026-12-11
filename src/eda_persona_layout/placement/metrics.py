@@ -295,11 +295,11 @@ def evaluate_layout(
         if r not in parts:
             continue
         gaps = edge_gaps(boxes[r], board)
-        touching = [edge for edge, gap in gaps.items() if abs(gap) <= EPS]
+        touching = [edge for edge, gap in gaps.items() if abs(gap - rule.setback_mm) <= EPS]
         if touching:
             used.add(rule.edge if rule.edge in touching else touching[0])
         positioned = (
-            abs(gaps[rule.edge]) <= EPS
+            abs(gaps[rule.edge] - rule.setback_mm) <= EPS
             if rule.align_flush
             else gaps[rule.edge] <= min(gaps.values()) + EPS
         )

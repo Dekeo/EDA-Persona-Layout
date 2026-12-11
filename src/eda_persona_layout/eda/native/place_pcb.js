@@ -13,8 +13,40 @@ if (!outline || !await eda.pcb_PrimitivePolyline.create('', 11, outline, 4, true
 if (!await eda.pcb_PrimitiveString.create(3, input.titleX, input.titleY, input.title,
                                          'default', 32, 5, 3, 0, false, 0, false, false))
     throw Error('Cannot create silkscreen title');
+const report = {written_tracks:[],written_vias:[],pour_layers:[],poured_regions:0,pcb_warnings:[],pcb_drc:null};
+async function attempt(label, fn) {
+    try { await fn(); } catch (err) { report.pcb_warnings.push(label + ': ' + String(err)); }
+}
+const mil = mm => mm / 0.0254;
+for (const [i,t] of input.tracks.entries()) {
+    await attempt('Track '+t.net, async () => {
+        if (!await eda.pcb_PrimitiveLine.create(t.net,t.layer,...t.start.map(mil),...t.end.map(mil),mil(t.width))) throw Error('create failed');
+        report.written_tracks.push(i);
+    });
+}
+for (const [i,v] of input.vias.entries()) {
+    await attempt('Via '+v.net, async () => {
+        if (!await eda.pcb_PrimitiveVia.create(v.net,...v.center.map(mil),mil(v.drill),mil(v.diameter))) throw Error('create failed');
+        report.written_vias.push(i);
+    });
+}
+if (input.ground) {
+    for (const layer of [1,2]) await attempt('Pour '+layer, async () => {
+        if (!await eda.pcb_PrimitivePour.create(input.ground,layer,outline,'solid',false,input.ground+'-'+layer)) throw Error('create failed');
+        report.pour_layers.push(layer);
+    });
+    await attempt('Rebuild copper', async () => {
+        report.poured_regions = (await eda.pcb_PrimitivePour.rebuildAllCopperRegions()).length;
+        if (report.poured_regions < report.pour_layers.length) throw Error('missing copper regions');
+    });
+}
+await attempt('PCB DRC', async () => {
+    const findings = await eda.pcb_Drc.check(true,false,true);
+    if (!Array.isArray(findings)) throw Error('missing detailed result');
+    report.pcb_drc = findings;
+});
 if (!await eda.pcb_Document.save()) throw Error('PCB save failed');
 const barrier = await eda.sch_SourceDocument.waitForPersistReady({projectId:input.projectId});
 if (!barrier.ok) throw Error(JSON.stringify(barrier.error));
-return true;
+return report;
 

@@ -52,6 +52,8 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
     ("C", 1e-8, "0603"): "C57112",
     ("C", 1e-7, "0603"): "C14663",
     ("C", 1e-6, "0603"): "C15849",
+    ("C", 1e-8, "0805"): "C1710",
+    ("C", 1e-7, "0805"): "C49678",
     ("C", 1e-5, "0805"): "C15850",
     ("C", 2.2e-5, "0805"): "C45783",
     ("C", 1e-7, "0402"): "C1525",
@@ -59,8 +61,6 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
 
 
 def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
-    if valid_lcsc(c.lcsc_part):
-        return c.lcsc_part
     desc = f"{c.name} {c.package} {c.value}".upper()
     pkg = re.sub(r"^[RC]", "", c.package.strip().upper())
     if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and c.value:
@@ -72,11 +72,35 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
                     return code
     if "TYPE-C" in desc or "USB-C" in desc:
         if "6P" in desc or len(c.pins) <= 8:
-            return "C165948"
+            return "C456012"
         return "C2765186"
-    if ("MODULE" in desc or "模块" in desc) and len(c.pins) == 3:
-        return "C2932670"
+    for model, code in (
+        ("TP4056", "C16581"),
+        ("TLC555", "C6986"),
+        ("BCV47", "C182127"),
+        ("MSK12C02", "C431540"),
+        ("JSTPH2", "C265438"),
+    ):
+        if _identity(model) in _identity(desc):
+            return code
     return None
+
+
+_MODELS = (
+    "TP4056",
+    "TLC555",
+    "NE555",
+    "DW01A",
+    "FS8205A",
+    "AMS1117-3.3",
+    "1N5819",
+    "SS14",
+    "S8050",
+    "2N3904",
+    "BC847",
+    "BCV47",
+    "MSK-12C02",
+)
 
 
 def search_terms(c: ComponentSpec) -> list[str]:
@@ -84,6 +108,8 @@ def search_terms(c: ComponentSpec) -> list[str]:
         return []
     desc = f"{c.name} {c.package} {c.value}".upper()
     value = c.value.strip().replace("Ω", "").replace("µ", "u").replace("μ", "u")
+    if any(k in desc for k in ("电位器", "POTENTIOMETER", "TRIMMER")):
+        return [f"{c.value} 电位器 {c.package}", f"{c.value} 电位器"]
     if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and value:
         if c.designator.startswith("R") and value.isdecimal():
             value += "R"
@@ -93,7 +119,11 @@ def search_terms(c: ComponentSpec) -> list[str]:
             ]
         return [f"{value} {c.package} 基础", f"{value} {c.package}"]
     if c.role == "led":
-        color = "绿光" if any(k in desc for k in ("绿", "GREEN")) else "红光"
+        color = (
+            "绿光"
+            if any(k in desc for k in ("绿", "GREEN"))
+            else ("蓝光" if any(k in desc for k in ("蓝", "BLUE")) else "红光")
+        )
         term = f"{c.package} {color} LED"
         return [term + " 基础", term]
     if "TYPE-C" in desc or "USB-C" in desc:
@@ -103,11 +133,11 @@ def search_terms(c: ComponentSpec) -> list[str]:
         return ["PH2.0 2P", "B2B-PH-K"]
     if any(k in desc for k in ("拨动", "SLIDE", "SPST", "POWER SWITCH")):
         return ["MSK-12C02", "SS-12D00"]
-    for model in ("TP4056", "TLC555", "NE555", "BCV47"):
+    for model in _MODELS:
         if model in desc:
             return [f"{model} {c.package}", model]
     if ("MODULE" in desc or "模块" in desc) and len(c.pins) == 3:
-        return [f"{c.name} {c.package}".strip(), "2.54mm 1x3P 排母"]
+        return [c.package, c.name]
     return list(dict.fromkeys(filter(None, [f"{c.name} {c.package}".strip(), c.package, c.name])))
 
 
@@ -182,22 +212,38 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         package_match = _identity(c.package) in _identity(package) or _identity(
             c.package
         ) in _identity(title)
-        if (
-            not exact
-            and re.fullmatch(r"(0201|0402|0603|0805|1206|1210)", c.package)
-            and not package_match
-        ):
+        specified_package = re.fullmatch(
+            r"(0201|0402|0603|0805|1206|1210|(?:E?SOP|SOIC|TSSOP|QFN|LQFP|DIP|SOT)-?\d+)",
+            c.package.upper(),
+        )
+        if specified_package and not package_match:
             continue
-        if not exact and re.fullmatch(r"[RC]\d+", c.designator):
+        if re.fullmatch(r"[RC]\d+", c.designator):
             requested = _quantity(c.value)
             actual = _extract_value(attrs, title, description)
-            if requested is not None and (
+            if requested is None or (
                 actual is None or not isclose(requested, actual, rel_tol=0.02)
             ):
                 continue
             family = str(fp.get("title") or attrs.get("3D Model Title") or package or "").upper()
-            if (c.designator.startswith("R") and family.startswith("C")) or (
-                c.designator.startswith("C") and family.startswith("R")
+            identity = " ".join((title, description, str(attrs.get("LCSC Part Name", "")))).lower()
+            resistive = (
+                family.startswith(("R0", "R1", "RES"))
+                or any(k in attrs for k in ("Resistance", "阻值"))
+                or any(k in identity for k in ("resistor", "电阻", "电位器", "potentiometer"))
+            )
+            capacitive = (
+                family.startswith(("C0", "C1", "CAP"))
+                or any(k in attrs for k in ("Capacitance", "容值"))
+                or any(k in identity for k in ("capacitor", "电容", "mlcc"))
+            )
+            if (resistive, capacitive) != (
+                c.designator.startswith("R"),
+                c.designator.startswith("C"),
+            ):
+                continue
+            if "SMD-CAN" in c.package.upper() and not any(
+                word in family for word in ("CAP-SMD", "SMD-CAN")
             ):
                 continue
         info = _identity(
@@ -211,30 +257,100 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 )
             )
         )
-        if not exact and (c.role in {"power", "ic", "mcu"} or c.designator.startswith("Q")):
-            model = next(
-                (t for t in (c.name.partition(" ")[0], c.package) if re.search(r"[A-Za-z].*\d", t)),
-                "",
+        request = _identity(c.name + " " + c.package + " " + c.value)
+        model = next((_identity(m) for m in _MODELS if _identity(m) in request), "")
+        if (
+            term == "project-library"
+            and not exact
+            and not (
+                model
+                or re.fullmatch(r"[RC]\d+", c.designator)
+                or c.role in {"power", "ic", "mcu", "connector", "led", "button"}
             )
-            if model and _identity(model) not in info:
+        ):
+            continue
+        if model and model not in info:
+            continue
+        if c.role in {"power", "ic", "mcu"} and not model:
+            tokens = re.findall(r"[a-zA-Z]+[a-zA-Z0-9-]*\d[a-zA-Z0-9-]*", c.name)
+            if "module" in request or "模块" in request:
+                tokens.append(c.package)
+            if tokens and not any(_identity(t) in info for t in tokens):
                 continue
-        pins = device.get("pins")
-        if pins is not None:
-            numbers = {str(p["pinNumber"]): str(p["pinName"]).upper() for p in pins}
-            if any(p.number not in numbers for p in c.pins):
-                continue
-            if any(
-                {p.name.upper(), numbers[p.number]}
-                in ({"A", "K"}, {"+", "-"}, {"VCC", "GND"}, {"B", "E"}, {"B", "C"}, {"C", "E"})
-                for p in c.pins
+            if not tokens and not any(
+                k in info
+                for k in (
+                    "芯片",
+                    "控制器",
+                    "定时器",
+                    "稳压",
+                    "regulator",
+                    "controller",
+                    "microcontroller",
+                    "timer",
+                    "converter",
+                )
             ):
                 continue
-        count = str(len(pins) if pins is not None else attrs.get("Pin Count", ""))
-        if count.isdecimal() and int(count) < len(c.pins):
+        if c.role == "button" and not any(
+            k in info for k in ("switch", "开关", "按键", "msk12", "按钮")
+        ):
+            continue
+        if c.role == "connector":
+            if "usbc" in request or "typec" in request:
+                family = ("typec", "usbc")
+            elif "jstph" in request or "ph20" in request:
+                family = ("ph20", "ph2", "b2bph")
+            else:
+                family = ("connector", "连接器", "端子", "header", "usb", "排针", "排母")
+            if not any(k in info + _identity(package) for k in family):
+                continue
+        if c.role == "led" and not any(
+            k in info + _identity(package) for k in ("led", "发光", "红光", "绿光", "蓝光")
+        ):
+            continue
+        if c.role == "led":
+            colors = (("red", "红"), ("green", "绿"), ("blue", "蓝"))
+            if any(
+                any(k in request for k in pair) and not any(k in info for k in pair)
+                for pair in colors
+            ):
+                continue
+        pins = device.get("pins") or []
+        numbers = {str(p.get("pinNumber")): str(p.get("pinName", "")).upper() for p in pins}
+        if not pins or any(p.number not in numbers for p in c.pins):
+            continue
+        aliases = {
+            "ANODE": "A",
+            "CATHODE": "K",
+            "+": "A",
+            "-": "K",
+            "VSS": "GND",
+            "VDD": "VCC",
+            "VBUS": "VCC",
+        }
+        conflicts = [
+            {"A", "K"},
+            {"VCC", "GND"},
+            {"B", "E"},
+            {"B", "C"},
+            {"C", "E"},
+            {"D", "S"},
+            {"G", "D"},
+            {"G", "S"},
+        ]
+        if any(
+            {
+                aliases.get(p.name.upper(), p.name.upper()),
+                aliases.get(numbers[p.number], numbers[p.number]),
+            }
+            in conflicts
+            for p in c.pins
+        ):
             continue
         part_class = str(attrs.get("JLCPCB Part Class", "")).lower()
-        basic = term.endswith(" 基础") or "basic" in part_class or "基础" in part_class
-        score = (basic, package_match, count == str(len(c.pins)))
+        basic = "basic" in part_class or "基础" in part_class
+        score = (basic, package_match, len(pins) == len(c.pins))
         ranked.append(
             (
                 score,
@@ -259,7 +375,9 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
 _EXACT = """
 const result = [];
 for (const id of input.ids) {
-    const hit = await eda.lib_Device.getByLcscIds(id, input.library);
+    let hit;
+    try { hit = await eda.lib_Device.getByLcscIds(id, input.library); }
+    catch (_err) { continue; }
     for (const row of Array.isArray(hit) ? hit : hit ? [hit] : []) {
         const d = await eda.lib_Device.get(row.uuid, input.library);
         if (!d?.association?.symbol || !d.association.footprint) continue;
@@ -400,7 +518,9 @@ return groups;
 """
 
 
-def resolve_parts(design: CircuitDesign, session: LcedaCliBridge) -> dict[str, ResolvedPart]:
+def resolve_parts(
+    design: CircuitDesign, session: LcedaCliBridge, *, project_devices=()
+) -> dict[str, ResolvedPart]:
     parts = [c for c in design.components if c.role != "mounting_hole"]
     terms = {}
     for c in parts:
@@ -409,11 +529,37 @@ def resolve_parts(design: CircuitDesign, session: LcedaCliBridge) -> dict[str, R
             basic = words[0].removesuffix(" 基础") + " 基础"
             words = list(dict.fromkeys([basic, *words]))
         terms[c.designator] = words
-    library = session.invoke("return await eda.lib_LibrariesList.getSystemLibraryUuid();")
-    if not library:
-        raise ValueError("LCSC system library unavailable")
     found = {}
-    ids = list(dict.fromkeys(c.lcsc_part for c in parts if valid_lcsc(c.lcsc_part)))
+    if project_devices:
+        rows = session.invoke(
+            """
+            for (const row of input.rows) {
+                const g=await eda.lib_Symbol.getGeometry(row.symbol.uuid,'project');
+                row.pins=(g?.pins || []).map(({pinNumber,pinName})=>({pinNumber,pinName}));
+            }
+            return input.rows;
+        """,
+            {"rows": project_devices},
+        )
+        for c in parts:
+            candidate = select_candidate(c, rows, "project", "project-library", exact=True)
+            if candidate is None:
+                candidate = select_candidate(c, rows, "project", "project-library", fallback=True)
+            if candidate:
+                found[c.designator] = candidate
+    need_library = len(found) != len(parts)
+    library = (
+        session.invoke("return await eda.lib_LibrariesList.getSystemLibraryUuid();")
+        if need_library
+        else None
+    )
+    if need_library and not library:
+        raise ValueError("LCSC system library unavailable")
+    ids = list(
+        dict.fromkeys(
+            c.lcsc_part for c in parts if c.designator not in found and valid_lcsc(c.lcsc_part)
+        )
+    )
     if ids:
         rows = session.invoke(_EXACT, {"ids": ids, "library": library})
         for c in parts:
@@ -459,7 +605,7 @@ def resolve_parts(design: CircuitDesign, session: LcedaCliBridge) -> dict[str, R
             ):
                 found[c.designator] = item
     for c in parts:
-        if c.designator in found:
-            c.lcsc_part = found[c.designator].lcsc_id
+        verified = found.get(c.designator)
+        c.lcsc_part = verified.lcsc_id if verified else None
     design.metadata["lcsc_resolution"] = {ref: asdict(p) for ref, p in found.items()}
     return found
