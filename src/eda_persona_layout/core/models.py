@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from itertools import combinations
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from .units import normalize_angle_deg
 
@@ -22,6 +22,8 @@ Role = Literal[
     "protection",
     "mounting_hole",
     "other",
+    "sensor",
+    "analog",
 ]
 
 
@@ -106,14 +108,27 @@ class ComponentSpec(Model):
     pcb_rotation: Angle = 0.0
     layer: Literal["top", "bottom"] = "top"
     width_mm: float = Field(gt=0)
-    height_mm: float = Field(gt=0)
+    footprint_depth_mm: float = Field(gt=0)
+    height_mm: float = Field(default=1.5, ge=0, description="Installed Z height above the PCB")
+    edge_preference: Literal["any", "left", "right", "top", "bottom", "interior"] = "any"
+    is_user_facing: bool = False
+    keepout_radius_mm: float = Field(default=0, ge=0)
+    plug_clearance_mm: float = Field(default=0, ge=0)
     rated_voltage: float | None = None
     polarity: Literal["none", "pin1_anode", "pin1_cathode"] = "none"
     is_series_passive: bool = False
     pins: list[PinDef] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_footprint_dimensions(cls, data: Any) -> Any:
+        # v0.1/v0.2 Python callers supplied footprint depth as height_mm.
+        if isinstance(data, dict) and "footprint_depth_mm" not in data:
+            return {**data, "footprint_depth_mm": data.get("height_mm", data.get("width_mm"))}
+        return data
+
     def pcb_bbox(self) -> BBox:
-        w, h = self.width_mm, self.height_mm
+        w, h = self.width_mm, self.footprint_depth_mm
         if self.pcb_rotation in (90, 270):
             w, h = h, w
         x, y = self.pcb_pos.x, self.pcb_pos.y

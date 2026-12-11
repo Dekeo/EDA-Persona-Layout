@@ -1,0 +1,201 @@
+"""Translate connectivity and component intent into deterministic placement rules."""
+
+import re
+from collections import defaultdict
+
+from ..core.models import CircuitDesign, ComponentSpec
+from .constraints import (
+    EDGE_ANGLE,
+    BoardEdgeConstraint,
+    EnclosureProfile,
+    IsolationConstraint,
+    MicroClusterConstraint,
+    MountingKeepoutConstraint,
+    PlacementConstraintSet,
+    UserFacingGroupConstraint,
+)
+
+
+def _description(c: ComponentSpec) -> str:
+    return f"{c.name} {c.value} {c.package} {c.module}".casefold()
+
+
+def _capacitor(c: ComponentSpec) -> bool:
+    return c.designator.upper().startswith("C") or "capacitor" in _description(c)
+
+
+class ConstraintExtractor:
+    @staticmethod
+    def extract(
+        design: CircuitDesign, enclosure: EnclosureProfile | None = None
+    ) -> PlacementConstraintSet:
+        profile = (
+            enclosure.model_copy(deep=True)
+            if enclosure
+            else EnclosureProfile.model_validate(design.metadata.get("enclosure_profile", {}))
+        )
+        result = PlacementConstraintSet(
+            enclosure=profile,
+            min_component_clearance_mm=design.dfm.min_component_clearance_mm,
+            min_edge_margin_mm=design.dfm.min_component_to_edge_mm,
+        )
+        parts = sorted(design.components, key=lambda c: c.designator)
+        nets = defaultdict(set)
+        for net in design.nets:
+            for ref, _ in net.nodes:
+                nets[ref].add(net.net_name)
+        rails = {r.net_name for r in design.power_rails if not r.is_ground}
+        grounds = {r.net_name for r in design.power_rails if r.is_ground}
+        for net in design.nets:
+            label = net.net_name.upper()
+            if "GND" in label or label in {"0", "VSS", "GROUND"}:
+                grounds.add(net.net_name)
+            elif re.fullmatch(
+                r"[+-]?(?:\d+V\d*|\d+(?:\.\d+)?V|V(?:DD|CC|IN|OUT|BUS|BAT|AA|DDA|CCA)\w*)", label
+            ):
+                rails.add(net.net_name)
+        for c in parts:
+            for pin in c.pins:
+                if pin.net and pin.name.upper() in {"VDD", "VCC", "VIN", "VOUT", "VBUS", "AVDD"}:
+                    rails.add(pin.net)
+
+        def cluster(c, members, kind, limit):
+            refs = sorted({m.designator for m in members} - {c.designator})
+            if refs:
+                result.micro_clusters.append(
+                    MicroClusterConstraint(
+                        name=f"{kind}_{c.designator}_{refs[0]}",
+                        anchor_designator=c.designator,
+                        member_designators=refs,
+                        cluster_type=kind,
+                        max_distance_mm=limit,
+                    )
+                )
+
+        ui = []
+        for c in parts:
+            ref = c.designator
+            description = _description(c)
+            if c.role == "connector" and c.edge_preference != "interior":
+                edge = c.edge_preference
+                if edge == "any":
+                    secondary = any(
+                        word in description
+                        for word in (
+                            "sensor",
+                            "expansion",
+                            "header",
+                            "gpio",
+                            "aux",
+                            "排针",
+                            "扩展",
+                            "传感器",
+                        )
+                    )
+                    primary = any(
+                        word in description for word in ("usb", "type-c", "power", "main", "供电")
+                    )
+                    edge = (
+                        profile.secondary_io_edge
+                        if secondary and not primary
+                        else profile.primary_io_edge
+                    )
+                    if edge == "none":
+                        edge = profile.primary_io_edge
+                result.edge_constraints.append(
+                    BoardEdgeConstraint(
+                        designator=ref,
+                        edge=edge,
+                        expected_rotation=EDGE_ANGLE[edge],
+                        plug_clearance_mm=c.plug_clearance_mm,
+                    )
+                )
+            if c.role == "mounting_hole":
+                index = len(result.mounting_keepouts)
+                result.mounting_keepouts.append(
+                    MountingKeepoutConstraint(
+                        designator=ref,
+                        corner_hint=("bl", "br", "tl", "tr")[index] if index < 4 else "auto",
+                        keepout_radius_mm=c.keepout_radius_mm
+                        or profile.mounting_hole_keepout_radius_mm,
+                    )
+                )
+            if c.is_user_facing or c.role in {"button", "led"}:
+                ui.append(ref)
+            connected = [
+                other
+                for other in parts
+                if other != c and (nets[ref] & nets[other.designator]) - grounds
+            ]
+            if c.role == "decoupling":
+                candidates = [
+                    a
+                    for a in connected
+                    if a.role in {"mcu", "ic", "power"}
+                    and (nets[ref] & nets[a.designator] & rails) - grounds
+                ]
+                if candidates:
+                    anchor = min(
+                        candidates,
+                        key=lambda a: (
+                            a.module != c.module,
+                            ("mcu", "ic", "power").index(a.role),
+                            a.designator,
+                        ),
+                    )
+                    cluster(anchor, [c], "decoupling", 7)
+            elif c.role == "crystal":
+                signals = nets[ref] - rails - grounds
+                signal_parts = [a for a in connected if signals & nets[a.designator]]
+                anchor = next((a for a in signal_parts if a.role == "mcu"), None)
+                if anchor:
+                    cluster(anchor, [c, *(a for a in signal_parts if _capacitor(a))], "crystal", 9)
+            elif c.role == "power":
+                power_nodes = rails | {
+                    n for n in nets[ref] if re.search(r"(^|[_\d])(SW|LX|PH)($|[_\d])", n.upper())
+                }
+                power_nodes.update(
+                    p.net
+                    for p in c.pins
+                    if p.net and p.name.upper() in {"SW", "LX", "PH", "VIN", "VOUT"}
+                )
+                members = [
+                    a
+                    for a in connected
+                    if a.role in {"passive", "protection", "other"}
+                    and (nets[a.designator] & nets[ref] & power_nodes) - grounds
+                    and (a.designator.upper().startswith(("L", "D")) or _capacitor(a))
+                ]
+                # A buck output capacitor is on the far side of the series inductor.
+                outputs = set().union(
+                    *(
+                        nets[a.designator] - nets[ref] - grounds
+                        for a in members
+                        if a.designator.upper().startswith("L")
+                    )
+                )
+                members.extend(
+                    a
+                    for a in parts
+                    if a.role == "passive"
+                    and _capacitor(a)
+                    and outputs & nets[a.designator]
+                    and grounds & nets[a.designator]
+                )
+                cluster(c, members, "power_loop", 11)
+        if ui:
+            result.user_facing_groups.append(UserFacingGroupConstraint(designators=ui))
+        power = [c.designator for c in parts if c.role == "power" or c.module.casefold() == "power"]
+        analog = [
+            c.designator
+            for c in parts
+            if c.role in {"sensor", "analog"}
+            or any(s in c.module.casefold() for s in ("analog", "sensor"))
+        ]
+        if power and analog:
+            result.isolations.append(
+                IsolationConstraint(
+                    name="power_to_analog", group_a=power, group_b=analog, min_separation_mm=6
+                )
+            )
+        return result

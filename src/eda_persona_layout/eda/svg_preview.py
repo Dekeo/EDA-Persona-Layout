@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import pairwise
 from math import hypot
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -15,8 +14,13 @@ from ..core.units import (
     A4_TITLE_BLOCK_FORBIDDEN,
     sch_unit_to_mm,
 )
+from ..placement.constraints import PlacementConstraintSet
+from ..placement.enclosure_handoff import EnclosureSpec
+from ..placement.metrics import evaluate_layout, ratlines
 
 COLORS = {
+    "analog": "#537980",
+    "sensor": "#736d9e",
     "mcu": "#6154ad",
     "ic": "#655da5",
     "power": "#b45532",
@@ -102,10 +106,9 @@ def _save(root: ET.Element, path: Path) -> Path:
     return path
 
 
-def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
-    root = _page(design.project_name, f"{design.pcb_title}  /  PCB placement")
+def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = True) -> ET.Element:
+    root = _page(design.project_name, title)
     box = design.board.bbox()
-    view = _View(box)
     view.rect(root, box, id="board-outline", rx=3, fill="#184b48", stroke="#123d3b")
     margin = design.dfm.min_component_to_edge_mm
     if min(box.width, box.height) > 2 * margin:
@@ -118,22 +121,13 @@ def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
         view.rect(
             root, safe, id="edge-clearance", fill="none", stroke="#a6ceae", stroke_dasharray="6 4"
         )
-    refs = {c.designator: c for c in design.components}
     air = _node(root, "g", id="ratlines", stroke="#dcf3eb", opacity=0.55, stroke_dasharray="4 3")
     length = 0.0
-    for net in design.nets:
-        points = []
-        for ref, number in net.nodes:
-            if ref not in refs:
-                continue
-            c = refs[ref]
-            pin = next((p for p in c.pins if p.number == number), None)
-            points.append(_offset(c, pin.offset.x, pin.offset.y) if pin else c.pcb_pos)
-        for a, b in pairwise(points):
-            length += hypot(a.x - b.x, a.y - b.y)
-            x1, y1 = view.xy(a)
-            x2, y2 = view.xy(b)
-            _node(air, "line", x1=x1, y1=y1, x2=x2, y2=y2, data_net=net.net_name)
+    for net, a, b in ratlines(design):
+        length += hypot(a[0] - b[0], a[1] - b[1])
+        x1, y1 = view.xy(Point2D(x=a[0], y=a[1]))
+        x2, y2 = view.xy(Point2D(x=b[0], y=b[1]))
+        _node(air, "line", x1=x1, y1=y1, x2=x2, y2=y2, data_net=net)
     overlaps = design.find_pcb_overlaps()
     flagged = {ref for pair in overlaps for ref in pair}
     for c in design.components:
@@ -141,7 +135,7 @@ def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
         _node(group, "title").text = f"{c.designator} · {c.name} · {c.package} ({c.layer})"
         footprint = c.pcb_bbox()
         view.rect(group, footprint, fill=COLORS[c.role], stroke="#d2e7db", rx=2)
-        px, py = view.xy(_offset(c, -c.width_mm * 0.32, c.height_mm * 0.32))
+        px, py = view.xy(_offset(c, -c.width_mm * 0.32, c.footprint_depth_mm * 0.32))
         _node(
             group,
             "circle",
@@ -152,17 +146,18 @@ def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
             **{"class": "pin-one"},
         )
         x, y = view.xy(Point2D(x=c.pcb_pos.x, y=footprint.min_y))
-        _text(
-            group,
-            x,
-            y + 15,
-            c.designator,
-            text_anchor="middle",
-            fill="white",
-            stroke="#184b48",
-            stroke_width=3,
-            paint_order="stroke",
-        )
+        if labels:
+            _text(
+                group,
+                x,
+                y + 15,
+                c.designator,
+                text_anchor="middle",
+                fill="white",
+                stroke="#184b48",
+                stroke_width=3,
+                paint_order="stroke",
+            )
         if c.designator in flagged:
             view.rect(
                 group,
@@ -181,7 +176,149 @@ def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
     )
     for x, value in zip((36, 270, 485, 690), stats):
         _text(root, x, 702, value, 16)
+    return root
+
+
+def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
+    return _save(
+        _pcb_page(design, _View(design.board.bbox()), f"{design.pcb_title} / PCB placement"),
+        output_path,
+    )
+
+
+def render_comparison_svg(
+    baseline: CircuitDesign, optimized: CircuitDesign, output_path: Path
+) -> Path:
+    root = ET.Element("svg", {"xmlns": "http://www.w3.org/2000/svg", "viewBox": "0 0 2080 730"})
+    for i, (d, title) in enumerate(
+        ((baseline, "Uniform grid baseline"), (optimized, "Optimized placement"))
+    ):
+        page = _pcb_page(d, _View(d.board.bbox()), title)
+        page.attrib.update(x=str(1040 * i), width="1040", height="730")
+        for element in page.iter():
+            if "id" in element.attrib:
+                element.set("id", f"panel-{i}-{element.get('id')}")
+        root.append(page)
     return _save(root, output_path)
+
+
+def render_enclosure_overlay_svg(
+    design: CircuitDesign,
+    constraints: PlacementConstraintSet,
+    spec: EnclosureSpec,
+    output_path: Path,
+) -> Path:
+    board = design.board.bbox()
+    delta = spec.wall_thickness_mm + spec.xy_fit_per_side_mm
+    outer = BBox(
+        min_x=board.min_x - delta,
+        min_y=board.min_y - delta,
+        max_x=board.max_x + delta,
+        max_y=board.max_y + delta,
+    )
+    view = _View(outer)
+    root = _pcb_page(design, view, spec.enclosure_name, labels=False)
+    view.rect(root, outer, id="enclosure-outline", fill="none", stroke="#394c60", stroke_width=2)
+    for slot in spec.side_cutouts:
+        v = slot.center_along_edge_mm
+        half = slot.width_mm / 2
+        if slot.edge in ("left", "right"):
+            x = outer.min_x if slot.edge == "left" else board.max_x
+            box = BBox(
+                min_x=x, max_x=x + delta, min_y=board.min_y + v - half, max_y=board.min_y + v + half
+            )
+        else:
+            y = outer.min_y if slot.edge == "bottom" else board.max_y
+            box = BBox(
+                min_x=board.min_x + v - half, max_x=board.min_x + v + half, min_y=y, max_y=y + delta
+            )
+        view.rect(root, box, fill="#f59b35", data_cutout=slot.designator)
+    for w in spec.top_windows:
+        x, y = board.min_x + w.center_x_mm, board.min_y + w.center_y_mm
+        view.rect(
+            root,
+            BBox(
+                min_x=x - w.width_mm / 2,
+                min_y=y - w.height_mm / 2,
+                max_x=x + w.width_mm / 2,
+                max_y=y + w.height_mm / 2,
+            ),
+            fill="none",
+            stroke="#30e6e5",
+            stroke_width=2,
+            stroke_dasharray="5 3",
+            data_window=w.designator,
+        )
+    for h in spec.mounting_bosses:
+        x, y = view.xy(Point2D(x=board.min_x + h.x_mm, y=board.min_y + h.y_mm))
+        _node(
+            root,
+            "circle",
+            cx=x,
+            cy=y,
+            r=h.keepout_radius_mm * view.scale,
+            fill="none",
+            stroke="#ed5555",
+            stroke_width=2,
+            data_boss=h.designator,
+        )
+    report = evaluate_layout(design, constraints)
+    _height_labels(root, view, design)
+    _text(
+        root,
+        36,
+        62,
+        "Orange  ·  connector opening       Cyan  ·  lid window       Red  ·  boss keepout",
+        12,
+    )
+    _text(
+        root,
+        36,
+        653,
+        f"Score {report.overall_score:.1f}/100    ·    I/O edges {', '.join(report.used_io_edges)}"
+        f"    ·    Maximum height {spec.max_component_height_mm:g} mm    ·    Violations {len(report.violations)}",
+    )
+    return _save(root, output_path)
+
+
+def _height_labels(root, view, design):
+    """Place combined ref/Z callouts in screen space around dense microclusters."""
+    occupied = []
+    leaders = _node(root, "g", stroke="#a7c8bd", stroke_width=1)
+    labels = _node(root, "g", fill="white", stroke="#184b48", stroke_width=3, paint_order="stroke")
+    for c in design.components:
+        b = c.pcb_bbox()
+        x, y = view.xy(Point2D(x=b.min_x, y=b.max_y))
+        occupied.append(
+            BBox(min_x=x, min_y=y, max_x=x + b.width * view.scale, max_y=y + b.height * view.scale)
+        )
+    for c in design.components:
+        x, y = view.xy(c.pcb_pos)
+        label = f"{c.designator} · {c.height_mm:g} mm"
+        half_width = 3.2 * len(label)
+        # Keep callouts close, then expand the search ring if neighbours fill it.
+        for distance in range(14, 701, 9):
+            for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                tx, ty = x + dx * distance, y + dy * distance
+                box = BBox(min_x=tx - half_width, max_x=tx + half_width, min_y=ty - 7, max_y=ty + 7)
+                if (
+                    box.min_x >= 8
+                    and box.max_x <= 1032
+                    and box.min_y >= 70
+                    and box.max_y <= 636
+                    and not any(box.intersects(prev, 2) for prev in occupied)
+                ):
+                    break
+            else:
+                continue
+            break
+        else:
+            tx, ty = x, y
+        _node(leaders, "line", x1=x, y1=y, x2=tx, y2=ty)
+        _text(labels, tx, ty + 4, label, 11, text_anchor="middle", data_height=c.designator)
+        occupied.append(
+            BBox(min_x=tx - half_width, max_x=tx + half_width, min_y=ty - 7, max_y=ty + 7)
+        )
 
 
 def _crosses(a: Point2D, b: Point2D, box: BBox) -> bool:

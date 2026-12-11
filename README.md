@@ -48,7 +48,7 @@ flowchart LR
 - [x] **v0.0.1（项目启动）**：立项方案定稿、仓库初始化、中文 README 与目标验收表建立
 - [x] **v0.1（底座打通）**：`.eprj3` 双竖线流读写解析器、结构校验器、SVG 预览器与 `lceda-pro` CLI 桥接层（46 项测试通过，真实 88 器件工程往返无损）
 - [x] **v0.2（痛点一攻克）**：官方 `lceda-pro format validate` 0-Error 合规补齐 + `Style Profiler` 个人习惯 DNA 提取器 + `SchematicRestyler` 原理图风格化重构引擎（58 项测试通过，网表 100% 电气等价，0 侵入 A4 标题栏）
-- [ ] **v0.3（痛点二攻克）**：物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 门禁 + 外壳联动交接包（`enclosure_spec.json` / SVG / `.scad`）
+- [x] **v0.3（痛点二攻克）**：物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 布局门禁 + 外壳联动交接包（`enclosure_spec.json` / SVG / `.scad`）
 - [ ] **v0.4（多 Agent 许愿闭环）**：`Architect → Schematic → Placement → Critic` 完整协同闭环与统一多模型 Provider 适配层
 - [ ] **v0.5（多模型实测与真机验证）**：3 个正常案例 + 3 个异常案例全量验证、多厂商模型实测记录与嘉立创EDA真机联调
 - [ ] **v1.0（最终交付）**：Agent Skill 封装、一键复现脚本、A/B 对比演示视频与完整文档
@@ -63,15 +63,15 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | 核心模块 | M1 | `.eprj3` 读写解析 + `lceda-pro` CLI 桥接双通道 | 已完成 (`v0.1.0`) |
 | 核心模块 | M2 | `Style Profiler` 个人习惯提取与风格化原理图生成 | 已完成 (`v0.2.0`) |
-| 核心模块 | M3 | 物理约束 + 板壳协同确定性 PCB 布局求解器（飞线降幅 ≥25%，0 重叠，外壳联动） | 进行中 |
+| 核心模块 | M3 | 物理约束 + 板壳协同确定性 PCB 布局求解器（飞线降幅 ≥25%，0 重叠，外壳联动） | 已完成 (`v0.3.0`) |
 | 核心模块 | M4 | Multi-Agent 协同闭环 + Critic 自动检错修复 | 待开发 |
 | 核心模块 | M5 | 统一多模型适配层与同版本同样例自动化评测 | 待开发 |
 | 正常测试 | T1 | 案例 1：Type-C 供电 555/LED 呼吸灯充电板端到端闭环 | 待验证 |
 | 正常测试 | T2 | 案例 2：STM32/ESP32 最小系统板双风格迁移对比 | 已验证 (`v0.2.0`) |
-| 正常测试 | T3 | 案例 3：带 Type-C + Buck DC-DC + 晶振控制板物理与板壳协同布局优化 | 待验证 |
-| 异常测试 | E1 | 异常 1：板框尺寸过小触发空间冲突拦截与扩容/双面建议 | 待验证 |
+| 正常测试 | T3 | 案例 3：带 Type-C + Buck DC-DC + 晶振控制板物理与板壳协同布局优化 | 已验证 (`v0.3.0`) |
+| 异常测试 | E1 | 异常 1：板框尺寸过小触发空间冲突拦截与扩容/双面建议 | 已验证 (`v0.3.0`) |
 | 异常测试 | E2 | 异常 2：参考风格残缺或器件缺货时自动降级并输出告警 | 已验证 (`v0.2.0`) |
-| 异常测试 | E3 | 异常 3：去耦电容/接口偏离约束区时 Critic 自动定位修复 | 待验证 |
+| 异常测试 | E3 | 异常 3：去耦电容、接口和螺柱禁布违例的检出与重新布局 | 已验证 (`v0.3.0`) |
 
 ---
 
@@ -88,6 +88,20 @@ pip install -e ".[dev]"
 # 3. 运行测试套件（随版本迭代持续扩充）
 pytest
 ```
+
+### PCB 布局与外壳导出
+
+```powershell
+.\.venv\Scripts\eda-persona.exe demo-eprj3 --out outputs/input
+.\.venv\Scripts\eda-persona.exe place outputs/input/TypeC-Status --out outputs/placed --compare-baseline --export-enclosure
+.\.venv\Scripts\eda-persona.exe layout-eval outputs/placed/TypeC-Status
+```
+
+`--enclosure profile.json` 可覆盖壳体参数。`--allow-dual-side` 允许在单面求解失败后尝试翻面放置高度不超过 1.2 mm 的低矮被动件。无可行布局时，命令返回非零退出码并报告约束冲突及板框尺寸建议。
+
+新建器件时用 `width_mm`、`footprint_depth_mm` 指定平面尺寸，用 `height_mm` 指定 Z 高度。读入旧工程时沿用原生 `HeightMm` 作为封装纵深，缺失的 Z 高度取 1.5 mm。默认 PCB 厚度为 1.6 mm、支撑高度为 2 mm，两者均可在壳体参数中调整。交接包的 XY 原点在板框左下，Z 原点在底壳外底面，开孔宽高各增加 0.4 mm 总装配余量。
+
+基线和优化版均按每个网络的器件中心到质心的星型长度估算飞线。交叉数统计不同网络线段的内部交点，微集群距离按器件中心计算。
 
 ---
 

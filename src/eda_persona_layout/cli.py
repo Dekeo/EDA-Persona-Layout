@@ -21,7 +21,12 @@ from .core.models import (
 )
 from .eda.cli_bridge import LcedaCliBridge
 from .eda.eprj3 import Eprj3IO
-from .eda.svg_preview import render_pcb_svg, render_schematic_svg
+from .eda.svg_preview import (
+    render_comparison_svg,
+    render_enclosure_overlay_svg,
+    render_pcb_svg,
+    render_schematic_svg,
+)
 from .persona.profile import (
     get_builtin_profile,
     list_builtin_profiles,
@@ -34,9 +39,149 @@ from .persona.schematic_restyler import (
     verify_netlist_equivalence,
     verify_pin_connections,
 )
+from .placement.constraints import EnclosureProfile
+from .placement.enclosure_handoff import (
+    build_enclosure_spec,
+    export_openscad_shell,
+    write_enclosure_spec,
+)
+from .placement.extractor import ConstraintExtractor
+from .placement.metrics import compare_layouts, evaluate_layout
+from .placement.solver import PhysicsEnclosurePlacer, generate_baseline_layout
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
+
+
+def _enclosure(path):
+    return EnclosureProfile.model_validate_json(path.read_bytes()) if path else None
+
+
+@app.command()
+def place(
+    project_dir: Path,
+    out: Annotated[Path, typer.Option()],
+    enclosure: Annotated[Path | None, typer.Option()] = None,
+    compare_baseline: Annotated[bool, typer.Option("--compare-baseline")] = False,
+    export_enclosure: Annotated[bool, typer.Option("--export-enclosure")] = False,
+    allow_dual_side: Annotated[bool, typer.Option("--allow-dual-side")] = False,
+) -> None:
+    """Place a copy of the project under physical and enclosure constraints."""
+    try:
+        design = Eprj3IO.read(project_dir)
+        for warning in design._eprj3_source.warnings:
+            console.print(warning, markup=False, style="yellow")
+        if (out / design.project_name).resolve().is_relative_to(project_dir.resolve()):
+            raise ValueError("Choose an output directory separate from the source project")
+        result = PhysicsEnclosurePlacer.solve(
+            design, enclosure=_enclosure(enclosure), allow_dual_side_fallback=allow_dual_side
+        )
+        if not result.feasible:
+            for reason in result.infeasibility_reasons:
+                console.print(reason, markup=False)
+            w, h = result.recommended_min_board_mm
+            console.print(f"Recommended board size: {w:g} x {h:g} mm")
+            if result.dual_side_suggested:
+                console.print("Low-profile passives can be tried with --allow-dual-side")
+            raise typer.Exit(1)
+        placed = result.design
+        placed.metadata["enclosure_profile"] = result.constraints.enclosure.model_dump()
+        spec = build_enclosure_spec(placed, result.constraints) if export_enclosure else None
+        project = Eprj3IO.write(placed, out)
+        render_pcb_svg(placed, out / "pcb_preview.svg")
+        console.print(
+            f"Placement score {result.metrics.overall_score:.2f}/100 · {project}", markup=False
+        )
+        if compare_baseline:
+            baseline = generate_baseline_layout(design)
+            comparison = compare_layouts(
+                evaluate_layout(baseline, result.constraints), result.metrics
+            )
+            table = Table("Metric", "Baseline", "Optimized", "Change")
+            for label, field, delta in (
+                (
+                    "Ratline length (mm)",
+                    "total_ratline_length_mm",
+                    f"{comparison.ratline_reduction_pct:.1f}% reduction",
+                ),
+                (
+                    "Crossings",
+                    "estimated_ratline_crossings",
+                    f"{comparison.crossing_reduction_pct:.1f}% reduction",
+                ),
+                (
+                    "I/O compliance",
+                    "edge_interface_compliance_rate",
+                    f"{100 * comparison.edge_interface_compliance_delta:+.1f} pp",
+                ),
+                (
+                    "Decoupling compliance",
+                    "decoupling_compliance_rate",
+                    f"{100 * comparison.decoupling_compliance_delta:+.1f} pp",
+                ),
+                (
+                    "Cluster compliance",
+                    "cluster_compliance_rate",
+                    f"{100 * comparison.cluster_compliance_delta:+.1f} pp",
+                ),
+                ("Score", "overall_score", f"{comparison.score_improvement:+.2f}"),
+            ):
+                table.add_row(
+                    label,
+                    f"{getattr(comparison.baseline, field):.2f}",
+                    f"{getattr(comparison.optimized, field):.2f}",
+                    delta,
+                )
+            console.print(table)
+            render_comparison_svg(baseline, placed, out / "pcb_comparison.svg")
+        if spec:
+            write_enclosure_spec(spec, out / "enclosure_spec.json")
+            export_openscad_shell(spec, out / "enclosure_shell.scad")
+            render_enclosure_overlay_svg(
+                placed, result.constraints, spec, out / "enclosure_preview.svg"
+            )
+    except (ValueError, OSError) as exc:
+        console.print(str(exc), markup=False, style="red")
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def layout_eval(
+    project_dir: Path, enclosure: Annotated[Path | None, typer.Option()] = None
+) -> None:
+    """Score the current placement and list its physical violations."""
+    try:
+        design = Eprj3IO.read(project_dir)
+        for warning in design._eprj3_source.warnings:
+            console.print(warning, markup=False, style="yellow")
+        rules = ConstraintExtractor.extract(design, _enclosure(enclosure))
+        report = evaluate_layout(design, rules)
+        console.print(
+            f"Placement score {report.overall_score:.2f}/100 · "
+            f"{report.total_ratline_length_mm:.2f} mm centroid-star ratlines · "
+            f"{report.estimated_ratline_crossings} crossings"
+        )
+        table = Table(
+            "Severity",
+            "Code",
+            "Parts",
+            "Finding",
+            "Measured / limit (mm)",
+            title=f"{len(report.violations)} violations",
+        )
+        for v in report.violations:
+            values = (
+                f"{v.measured_value:.2f} / {v.limit_value:g}"
+                if v.measured_value is not None
+                else ""
+            )
+            table.add_row(v.severity, v.code, ", ".join(v.designators), v.message, values)
+        console.print(table)
+        if not report.feasible:
+            raise typer.Exit(1)
+    except (ValueError, OSError) as exc:
+        console.print(str(exc), markup=False, style="red")
+        raise typer.Exit(1) from exc
 
 
 def demo_design() -> CircuitDesign:

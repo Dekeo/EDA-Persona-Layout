@@ -385,7 +385,7 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
                 pcb_rotation=body.get("angle", 0),
                 layer="bottom" if body.get("layerId") == 2 else "top",
                 width_mm=attrs.get("WidthMm", 1),
-                height_mm=attrs.get("HeightMm", 1),
+                footprint_depth_mm=attrs.get("HeightMm", 1),
                 sch_pos=_point(placed, sch_unit_to_mm) if placed else Point2D(x=0, y=0),
                 sch_rotation=api_angle_to_file_angle(placed.get("rotation") or 0) if placed else 0,
             )
@@ -581,7 +581,7 @@ def _update_components(
                 "Footprint": "package",
                 "LCSC": "lcsc_part",
                 "WidthMm": "width_mm",
-                "HeightMm": "height_mm",
+                "HeightMm": "footprint_depth_mm",
                 "Value": "value",
             }
             native = {
@@ -596,6 +596,11 @@ def _update_components(
                 "rated_voltage",
                 "polarity",
                 "is_series_passive",
+                "height_mm",
+                "edge_preference",
+                "is_user_facing",
+                "keepout_radius_mm",
+                "plug_clearance_mm",
             }
             extra = c.model_dump(include=extensions)
             if before is None or before.model_dump(include=extensions) != extra:
@@ -905,7 +910,17 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
             )
         )
         _write_wires(sch, design, keep_ports)
-    if design.metadata.get("style_profile") and (old is None or old != design):
+    # A PCB placement pass must not regenerate the schematic's style primitives.
+    style_fields = {
+        "metadata": {"style_profile", "module_boxes", "module_notes", "sch_pin_layout"},
+        "components": {
+            "__all__": {"designator", "name", "value", "sch_pos", "sch_rotation", "pins"}
+        },
+    }
+    if design.metadata.get("style_profile") and (
+        old is None
+        or old.model_dump(include=style_fields) != design.model_dump(include=style_fields)
+    ):
         _style_sheet(design, project, sch)
     if old is None or old.nets != design.nets:
         native_nets = dict(pcb.block.active("NET"))
