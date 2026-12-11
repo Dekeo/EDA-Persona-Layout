@@ -208,6 +208,26 @@ def test_rejects_broken_equivalence() -> None:
         SchematicRestyler.apply(a, get_builtin_profile("modular_netlabel"))
 
 
+def test_preserves_distinct_semantic_power_rails_with_same_voltage() -> None:
+    d = demo_design()
+    d.power_rails.extend(
+        [
+            PowerRailSpec(net_name="VBAT", nominal_v=3.7, source_designator="J1"),
+            PowerRailSpec(net_name="VCC_SW", nominal_v=3.7, source_designator="U1"),
+        ]
+    )
+    d.nets.extend(
+        [
+            NetConnection(net_name="VBAT", nodes=[]),
+            NetConnection(net_name="VCC_SW", nodes=[]),
+        ]
+    )
+    report = SchematicRestyler.apply(d, get_builtin_profile("teaching_standard"))
+    names = {n.net_name for n in report.design.nets}
+    assert {"VBAT", "VCC_SW"} <= names
+    assert report.equivalence.is_equivalent
+
+
 def test_pin_gate_checks_generated_drawing() -> None:
     r = SchematicRestyler.apply(demo_design(), get_builtin_profile("modular_netlabel"))
     d = r.design

@@ -436,9 +436,134 @@ class UnifiedLLMClient:
             base += b"/" + b"/".join(parts)
         return url.copy_with(raw_path=base + separator + query)
 
-    def _send(self, messages, max_tokens, attempts):
+    def _send(self, messages, max_tokens, attempts, *, timeout_sec=None):
         path, payload = self._request(messages, max_tokens)
-        return self._http(path, payload, attempts)
+        return self._http(path, payload, attempts, timeout_sec=timeout_sec)
+
+    def _send_stream(self, messages, max_tokens, attempts, on_event, *, timeout_sec=None):
+        path, payload = self._request(messages, max_tokens)
+        payload = {**payload, "stream": True}
+        url, headers, timeout = self._prepare_http(path, listing=False, timeout_sec=timeout_sec)
+        try:
+            with httpx.Client(timeout=timeout, transport=self.transport) as client:
+                for attempt in range(attempts):
+                    self.request_count += 1
+                    try:
+                        with client.stream("POST", url, headers=headers, json=payload) as response:
+                            if not response.is_success:
+                                if attempt + 1 < attempts and (
+                                    response.status_code == 429 or response.status_code >= 500
+                                ):
+                                    time.sleep(0.25 * 2**attempt)
+                                    continue
+                                raise LLMError(f"Provider returned HTTP {response.status_code}")
+                            ctype = response.headers.get("content-type", "").lower()
+                            if "text/event-stream" not in ctype:
+                                response.read()
+                                return self._content(response, expect_json=True)
+                            return self._consume_openai_stream(response, on_event)
+                    except httpx.DecodingError:
+                        raise LLMResponseFormatError("Invalid HTTP response encoding") from None
+                    except httpx.TransportError as exc:
+                        if attempt + 1 == attempts:
+                            raise LLMError(_transport_message(exc)) from None
+                    time.sleep(0.25 * 2**attempt)
+        except (httpx.InvalidURL, UnicodeError):
+            raise LLMError("Invalid provider URL or HTTP header") from None
+
+    def _consume_openai_stream(self, response, on_event):
+        cfg = self.config
+        thinking_parts: list[str] = []
+        content_parts: list[str] = []
+        thinking_chars = 0
+        output_chars = 0
+        last_emit = 0.0
+        last_channel = "idle"
+        usage: dict[str, Any] = {}
+        reported: str | None = None
+
+        def push(channel: str, force: bool = False):
+            nonlocal last_emit, last_channel
+            now = time.perf_counter()
+            if not force and channel == last_channel and now - last_emit < 0.18:
+                return
+            last_emit = now
+            last_channel = channel
+            thinking_text = "".join(thinking_parts)
+            content_text = "".join(content_parts)
+            on_event(
+                {
+                    "type": "llm_delta",
+                    "channel": channel,
+                    "thinking_chars": thinking_chars,
+                    "output_chars": output_chars,
+                    "thinking_preview": cfg.redact(thinking_text[-1200:]),
+                    "output_preview": cfg.redact(content_text[-800:]),
+                }
+            )
+
+        for raw_line in response.iter_lines():
+            line = raw_line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(chunk.get("model"), str):
+                reported = chunk["model"]
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+            choices = chunk.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
+            reasoning_piece = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning_piece, str) and reasoning_piece:
+                thinking_parts.append(reasoning_piece)
+                thinking_chars += len(reasoning_piece)
+                push("thinking")
+            content_piece = delta.get("content")
+            if isinstance(content_piece, list):
+                content_piece = "".join(
+                    b["text"]
+                    for b in content_piece
+                    if isinstance(b, dict) and isinstance(b.get("text"), str)
+                )
+            if isinstance(content_piece, str) and content_piece:
+                content_parts.append(content_piece)
+                output_chars += len(content_piece)
+                push("content")
+
+        if thinking_chars or output_chars:
+            push("content" if output_chars else "thinking", force=True)
+
+        synthetic = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "".join(content_parts),
+                        "reasoning_content": "".join(thinking_parts),
+                    }
+                }
+            ],
+            "usage": usage,
+            "model": reported,
+        }
+        content, prompt, completion = self._parse(synthetic, expect_json=True)
+        if not isinstance(content, str) or not content.strip():
+            raise LLMResponseFormatError("Invalid provider response envelope")
+        return (
+            cfg.redact(content),
+            int(prompt),
+            int(completion),
+            reported,
+        )
 
     def list_models(self) -> list[str]:
         style = self.config.api_style
@@ -490,7 +615,7 @@ class UnifiedLLMClient:
         except (TypeError, KeyError, ValueError, AttributeError):
             raise LLMResponseFormatError("Invalid model list envelope") from None
 
-    def _http(self, path, payload, attempts, params=None):
+    def _prepare_http(self, path, listing=False, params=None, timeout_sec=None):
         cfg = self.config
         key = cfg.effective_key()
         if cfg.api_key_env and not key:
@@ -508,12 +633,21 @@ class UnifiedLLMClient:
                 headers.setdefault("anthropic-version", "2023-06-01")
             if key:
                 headers[header] = prefix + key
-            url = self._endpoint(path, listing=payload is None)
+            url = self._endpoint(path, listing=listing)
             if params:
                 url = url.copy_merge_params(params)
             if (cfg.name or cfg.full_url or cfg.api_key) and key and key in str(url):
                 raise LLMError("Supply the API key in an authentication header")
-            with httpx.Client(timeout=cfg.timeout_sec, transport=self.transport) as client:
+            return url, headers, timeout_sec or cfg.timeout_sec
+        except (httpx.InvalidURL, UnicodeError):
+            raise LLMError("Invalid provider URL or HTTP header") from None
+
+    def _http(self, path, payload, attempts, params=None, *, timeout_sec=None):
+        url, headers, timeout = self._prepare_http(
+            path, listing=payload is None, params=params, timeout_sec=timeout_sec
+        )
+        try:
+            with httpx.Client(timeout=timeout, transport=self.transport) as client:
                 for attempt in range(attempts):
                     self.request_count += 1
                     try:
@@ -583,10 +717,19 @@ class UnifiedLLMClient:
             message=cfg.redact(message),
         )
 
-    def chat(self, messages: list[LLMMessage], expect_json: bool = False) -> LLMResponse:
+    def chat(
+        self,
+        messages: list[LLMMessage],
+        expect_json: bool = False,
+        *,
+        max_tokens: int | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> LLMResponse:
         cfg = self.config
         start = time.perf_counter()
         prompt = completion = 0
+        effective_max_tokens = max_tokens or cfg.max_tokens
+        effective_timeout = max(cfg.timeout_sec, 120.0) if effective_max_tokens >= 8192 else None
         if cfg.api_style == "mock":
             content = (
                 self.handler(messages)
@@ -603,10 +746,24 @@ class UnifiedLLMClient:
                     )
                 else:
                     messages.insert(0, LLMMessage(role="system", content=hint))
-            response = self._send(messages, cfg.max_tokens, 3)
-            if not response.is_success:
-                raise LLMError(f"Provider returned HTTP {response.status_code}")
-            content, prompt, completion, reported = self._content(response, expect_json)
+            if cfg.api_style == "openai_compatible" and on_event is not None:
+                content, prompt, completion, reported = self._send_stream(
+                    messages,
+                    effective_max_tokens,
+                    3,
+                    on_event,
+                    timeout_sec=effective_timeout,
+                )
+            else:
+                response = self._send(
+                    messages,
+                    effective_max_tokens,
+                    3,
+                    timeout_sec=effective_timeout,
+                )
+                if not response.is_success:
+                    raise LLMError(f"Provider returned HTTP {response.status_code}")
+                content, prompt, completion, reported = self._content(response, expect_json)
             if isinstance(reported, str):
                 self.reported_models.add(cfg.redact(reported))
         self.total_prompt_tokens += prompt

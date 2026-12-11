@@ -1,4 +1,6 @@
 import json
+from collections.abc import Callable
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -19,9 +21,30 @@ class ArchitectAgent:
         self.client = client
 
     def plan_from_wish(
-        self, brief: DesignBrief, style: StyleProfile
+        self,
+        brief: DesignBrief,
+        style: StyleProfile,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[ArchitecturePlan, CircuitDesign]:
-        if self.client.config.api_style == "mock":
+        cfg = self.client.config
+
+        def emit(payload: dict[str, Any]):
+            if on_event is not None:
+                on_event({"agent": "Architect", **payload})
+
+        if cfg.api_style == "mock":
+            emit(
+                {
+                    "type": "llm_start",
+                    "attempt": 1,
+                    "max_attempts": 1,
+                    "model": "deterministic",
+                    "vendor": "mock",
+                    "max_tokens": cfg.max_tokens,
+                    "message": "离线 Mock 架构师正在生成确定性电路拓扑…",
+                }
+            )
             wish = brief.wish_text.lower()
             if any(term in wish for term in ("555", "呼吸灯", "充电")):
                 plan = breathing_light(brief.project_name)
@@ -31,7 +54,17 @@ class ArchitectAgent:
                 plan = controller(brief.project_name, esp="esp32" in wish)
             else:
                 plan = controller(brief.project_name, buck=True)
-            return plan, plan.to_design()
+            design = plan.to_design()
+            emit(
+                {
+                    "type": "llm_done",
+                    "attempt": 1,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "message": f"已完成拓扑生成（{len(design.components)} 个器件，{len(design.nets)} 个网络）",
+                }
+            )
+            return plan, design
 
         example = {
             "project_name": "Input",
@@ -92,10 +125,32 @@ class ArchitectAgent:
                 ),
             ),
         ]
+        # Ensure legacy saved profiles (e.g. 4096) have enough budget for full circuit JSON,
+        # and auto-escalate to 16384 if a reasoning model consumes tokens before outputting JSON.
+        current_max_tokens = max(cfg.max_tokens, 8192)
         for attempt in range(3):
             response = None
+            emit(
+                {
+                    "type": "llm_start",
+                    "attempt": attempt + 1,
+                    "max_attempts": 3,
+                    "model": cfg.redact(cfg.model),
+                    "vendor": cfg.redact(cfg.vendor),
+                    "max_tokens": current_max_tokens,
+                    "message": (
+                        f"正在调用 {cfg.redact(cfg.model)} 生成电路拓扑"
+                        f"（第 {attempt + 1}/3 次，预算 {current_max_tokens} tokens）…"
+                    ),
+                }
+            )
             try:
-                response = self.client.chat(messages, expect_json=True)
+                response = self.client.chat(
+                    messages,
+                    expect_json=True,
+                    max_tokens=current_max_tokens,
+                    on_event=on_event,
+                )
                 data = normalize_plan(response.parsed_json)
                 if brief.project_name:
                     data["project_name"] = brief.project_name
@@ -103,6 +158,16 @@ class ArchitectAgent:
                 design = plan.to_design()
                 if errors := design.validate_integrity():
                     raise ValueError("; ".join(errors))
+                emit(
+                    {
+                        "type": "llm_done",
+                        "attempt": attempt + 1,
+                        "prompt_tokens": response.prompt_tokens,
+                        "completion_tokens": response.completion_tokens,
+                        "latency_ms": response.latency_ms,
+                        "message": f"模型已返回电路方案（{len(design.components)} 个器件，{len(design.nets)} 个网络）",
+                    }
+                )
                 return plan, design
             except ValueError as exc:
                 if isinstance(exc, LLMError) and not isinstance(exc, LLMResponseFormatError):
@@ -116,11 +181,29 @@ class ArchitectAgent:
                     raise ArchitectureContractError(
                         f"ArchitecturePlan invalid after 3 attempts: {error}"
                     ) from None
-                if response:
-                    messages.append(LLMMessage(role="assistant", content=response.content))
-                messages.append(
-                    LLMMessage(
-                        role="user",
-                        content=f"Correct the complete JSON object. Validation: {error}",
+                if "reasoning" in error.lower():
+                    current_max_tokens = min(max(current_max_tokens * 2, 16384), 16384)
+                    retry_prompt = (
+                        "Your previous reply spent all output tokens on reasoning and returned no JSON. "
+                        "Keep your reasoning under 200 words and output ONLY the compact JSON object immediately."
                     )
+                else:
+                    if response:
+                        messages.append(LLMMessage(role="assistant", content=response.content))
+                    retry_prompt = f"Correct the complete JSON object. Validation: {error}"
+                emit(
+                    {
+                        "type": "llm_retry",
+                        "attempt": attempt + 1,
+                        "next_attempt": attempt + 2,
+                        "next_max_tokens": current_max_tokens,
+                        "reason": error[:220],
+                        "message": (
+                            f"第 {attempt + 1} 次输出需修正，自动提升至 {current_max_tokens} tokens "
+                            f"重试（第 {attempt + 2}/3 次）…"
+                            if "reasoning" in error.lower()
+                            else f"第 {attempt + 1} 次校验未通过，正在自动修正重试（第 {attempt + 2}/3 次）…"
+                        ),
+                    }
                 )
+                messages.append(LLMMessage(role="user", content=retry_prompt))

@@ -12,9 +12,10 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from .. import __version__
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
-from ..eda.cli_bridge import LcedaCliBridge
+from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, ProviderConfig, UnifiedLLMClient
@@ -46,6 +47,8 @@ def create_server(
     previews = set()
     projects = {}
     progress = {}
+    runs = {}
+    run_order = []
     lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -132,10 +135,44 @@ def create_server(
                         ],
                     }
                 )
-            if path == "/api/progress":
+            if path == "/api/status":
+                store = manager.load()
+                active = store.profiles.get(store.active_profile)
+                return self.send_data(
+                    {
+                        "version": __version__,
+                        "lceda_available": discover_lceda_executable() is not None,
+                        "active_profile": active.redact(store.active_profile) if active else None,
+                        "active_model": active.redact(active.model) if active else None,
+                        "active_vendor": active.redact(active.vendor) if active else None,
+                    }
+                )
+            if path == "/api/runs":
                 with lock:
-                    traces = list(progress.get(query.get("id", [""])[0], []))
-                return self.send_data({"traces": traces})
+                    items = [runs[rid]["summary"] for rid in run_order if rid in runs]
+                return self.send_data({"runs": items})
+            if path.startswith("/api/runs/"):
+                run_id = unquote(path.removeprefix("/api/runs/"))
+                with lock:
+                    entry = runs.get(run_id)
+                if not entry:
+                    return self.send_data({"error": "未找到该设计记录"}, status=404)
+                return self.send_data(entry["payload"])
+            if path == "/api/progress":
+                job_id = query.get("id", [""])[0]
+                with lock:
+                    state = progress.get(job_id)
+                    if state is None:
+                        traces = []
+                        live = None
+                    else:
+                        traces = list(state["traces"])
+                        live = dict(state["live"])
+                        live["elapsed_ms"] = round(
+                            (time.perf_counter() - state["started_perf"]) * 1000, 1
+                        )
+                        live["events"] = list(state["events"])
+                return self.send_data({"traces": traces, "live": live})
             if path == "/api/download-project":
                 with lock:
                     published = projects.get(query.get("id", [""])[0])
@@ -306,22 +343,132 @@ def create_server(
             job = body.get("progress_id", run_dir.name)
             if not isinstance(job, str):
                 raise TypeError
+            started_perf = time.perf_counter()
+            created_at = time.time()
+            live_init = {
+                "status": "running",
+                "active_agent": "Style Profiler",
+                "stage_index": 1,
+                "total_stages": 5,
+                "elapsed_ms": 0.0,
+                "model": cfg.redact(cfg.model),
+                "vendor": cfg.redact(cfg.vendor),
+                "api_style": cfg.api_style,
+                "attempt": 1,
+                "max_attempts": 3 if cfg.api_style != "mock" else 1,
+                "max_tokens": max(cfg.max_tokens, 8192),
+                "channel": "idle",
+                "message": "正在启动五角色硬件协同工作流…",
+                "thinking_chars": 0,
+                "output_chars": 0,
+                "thinking_preview": "",
+                "output_preview": "",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+            }
             with lock:
                 if job in progress:
                     raise ValueError
-                progress[job] = []
+                progress[job] = {
+                    "started_perf": started_perf,
+                    "traces": [],
+                    "live": live_init,
+                    "events": [],
+                }
+
+            def append_event(agent_name: str, kind: str, text: str):
+                entry = {
+                    "ts_ms": round((time.perf_counter() - started_perf) * 1000, 1),
+                    "agent": agent_name,
+                    "type": kind,
+                    "text": cfg.redact(text),
+                }
+                events = progress[job]["events"]
+                events.append(entry)
+                if len(events) > 40:
+                    del events[:-40]
 
             def on_trace(step):
                 with lock:
-                    progress[job].append(step.model_dump())
+                    if job in progress:
+                        progress[job]["traces"].append(step.model_dump())
+
+            def on_event(event):
+                with lock:
+                    state = progress.get(job)
+                    if state is None:
+                        return
+                    live = state["live"]
+                    kind = event.get("type", "")
+                    agent_name = event.get("agent") or live["active_agent"]
+                    live["active_agent"] = agent_name
+                    if kind == "phase_start":
+                        live["stage_index"] = event.get("stage_index", live["stage_index"])
+                        live["total_stages"] = event.get("total_stages", 5)
+                        live["message"] = event.get("message") or live["message"]
+                        append_event(agent_name, kind, live["message"])
+                    elif kind == "llm_start":
+                        live["attempt"] = event.get("attempt", live["attempt"])
+                        live["max_attempts"] = event.get("max_attempts", live["max_attempts"])
+                        live["max_tokens"] = event.get("max_tokens", live["max_tokens"])
+                        live["model"] = event.get("model", live["model"])
+                        live["vendor"] = event.get("vendor", live["vendor"])
+                        live["channel"] = "thinking"
+                        live["thinking_chars"] = 0
+                        live["output_chars"] = 0
+                        live["thinking_preview"] = ""
+                        live["output_preview"] = ""
+                        live["message"] = event.get("message") or live["message"]
+                        append_event(agent_name, kind, live["message"])
+                    elif kind == "llm_delta":
+                        channel = event.get("channel", "thinking")
+                        live["channel"] = channel
+                        live["thinking_chars"] = event.get("thinking_chars", live["thinking_chars"])
+                        live["output_chars"] = event.get("output_chars", live["output_chars"])
+                        if "thinking_preview" in event:
+                            live["thinking_preview"] = event["thinking_preview"]
+                        if "output_preview" in event:
+                            live["output_preview"] = event["output_preview"]
+                        if channel == "content":
+                            live["message"] = (
+                                f"{live['model']} 正在输出电路拓扑 JSON（已生成 {live['output_chars']} 字）…"
+                            )
+                        else:
+                            live["message"] = (
+                                f"{live['model']} 正在思考电路方案（已思考 {live['thinking_chars']} 字）…"
+                            )
+                    elif kind == "llm_retry":
+                        live["attempt"] = event.get("next_attempt", live["attempt"])
+                        live["max_tokens"] = event.get("next_max_tokens", live["max_tokens"])
+                        live["message"] = event.get("message") or live["message"]
+                        append_event(agent_name, kind, live["message"])
+                    elif kind == "llm_done":
+                        live["channel"] = "idle"
+                        live["prompt_tokens"] = event.get("prompt_tokens", live["prompt_tokens"])
+                        live["completion_tokens"] = event.get(
+                            "completion_tokens", live["completion_tokens"]
+                        )
+                        live["message"] = event.get("message") or live["message"]
+                        append_event(agent_name, kind, live["message"])
+                    elif kind == "phase_done":
+                        summary = event.get("summary", "")
+                        status_label = event.get("status", "ok")
+                        append_event(agent_name, kind, f"{status_label} · {summary}")
 
             try:
                 result = HardwareWorkflowOrchestrator(client_factory(cfg)).run_wish(
-                    brief, run_dir, on_trace=on_trace
+                    brief, run_dir, on_trace=on_trace, on_event=on_event
                 )
             finally:
                 with lock:
-                    del progress[job]
+                    finished_state = progress.pop(job, None)
+            total_elapsed_ms = round((time.perf_counter() - started_perf) * 1000, 1)
+            live_snapshot = None
+            if finished_state is not None:
+                live_snapshot = dict(finished_state["live"])
+                live_snapshot["status"] = "done" if result.ok else "failed"
+                live_snapshot["elapsed_ms"] = total_elapsed_ms
+                live_snapshot["events"] = list(finished_state["events"])
             data = result.model_dump(
                 mode="json",
                 include={"ok", "exit_code", "traces", "critic_report", "artifacts", "output_dir"},
@@ -329,6 +476,11 @@ def create_server(
             data["metrics"] = (
                 result.placement_result.metrics.model_dump() if result.placement_result else {}
             )
+            data["run_id"] = run_dir.name
+            data["wish_text"] = wish_text.strip()
+            data["style_preset"] = style
+            data["provider_info"] = result.provider_info
+            data["live_summary"] = live_snapshot
             links = {}
             for name, filename in result.artifacts.items():
                 file = Path(filename)
@@ -349,8 +501,33 @@ def create_server(
                     files.append((file, Path(file.name)))
                 with lock:
                     projects[run_dir.name] = project, files
-                data.update(project_dir=str(project), run_id=run_dir.name)
+                data.update(project_dir=str(project))
             data["previews"] = links
+            project_title = (
+                result.design.project_name
+                if result.design
+                else (wish_text.strip()[:22] or "硬件设计")
+            )
+            summary = {
+                "id": run_dir.name,
+                "title": project_title,
+                "wish_text": wish_text.strip(),
+                "style_preset": style,
+                "provider": source,
+                "model": cfg.redact(cfg.model),
+                "vendor": cfg.redact(cfg.vendor),
+                "ok": result.ok,
+                "created_at": created_at,
+                "elapsed_ms": total_elapsed_ms,
+                "components": len(result.design.components) if result.design else 0,
+                "score": data["metrics"].get("overall_score"),
+            }
+            with lock:
+                runs[run_dir.name] = {"summary": summary, "payload": data}
+                run_order.insert(0, run_dir.name)
+                for stale_id in run_order[50:]:
+                    runs.pop(stale_id, None)
+                del run_order[50:]
             return self.send_data(data)
 
     return ThreadingHTTPServer((host, port), Handler)

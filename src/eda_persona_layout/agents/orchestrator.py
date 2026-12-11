@@ -120,8 +120,10 @@ class HardwareWorkflowOrchestrator:
         self.primary_client = primary_client
         self.critic_client = critic_client
 
-    def run_wish(self, brief: DesignBrief, output_dir: Path, *, on_trace=None) -> WorkflowResult:
-        return self._run(brief, Path(output_dir), None, on_trace)
+    def run_wish(
+        self, brief: DesignBrief, output_dir: Path, *, on_trace=None, on_event=None
+    ) -> WorkflowResult:
+        return self._run(brief, Path(output_dir), None, on_trace, on_event)
 
     def run_upgrade(
         self,
@@ -132,6 +134,9 @@ class HardwareWorkflowOrchestrator:
         enclosure: EnclosureProfile | None = None,
         allow_dual_side_fallback: bool = False,
         max_repair_rounds: int = 3,
+        *,
+        on_trace=None,
+        on_event=None,
     ) -> WorkflowResult:
         brief = DesignBrief(
             wish_text="Upgrade existing project",
@@ -141,9 +146,11 @@ class HardwareWorkflowOrchestrator:
             allow_dual_side_fallback=allow_dual_side_fallback,
             max_repair_rounds=max_repair_rounds,
         )
-        return self._run(brief, Path(output_dir), _directory(Path(project_dir)).resolve())
+        return self._run(
+            brief, Path(output_dir), _directory(Path(project_dir)).resolve(), on_trace, on_event
+        )
 
-    def _run(self, brief, output_dir, source, on_trace=None):
+    def _run(self, brief, output_dir, source, on_trace=None, on_event=None):
         out = output_dir.resolve()
         cfg = self.primary_client.config
         result = WorkflowResult(
@@ -167,6 +174,10 @@ class HardwareWorkflowOrchestrator:
         agent = "Style Profiler"
         start = perf_counter()
 
+        def emit(kind, **payload):
+            if on_event is not None:
+                on_event({"type": kind, "agent": agent, **payload})
+
         def trace(status, summary, **details):
             nonlocal start
             now = perf_counter()
@@ -182,6 +193,12 @@ class HardwareWorkflowOrchestrator:
             )
             if on_trace is not None:
                 on_trace(result.traces[-1])
+            emit(
+                "phase_done",
+                status=status,
+                summary=summary,
+                duration_ms=result.traces[-1].duration_ms,
+            )
             start = now
 
         def place(design):
@@ -206,6 +223,9 @@ class HardwareWorkflowOrchestrator:
         try:
             if not may_publish:
                 raise ValueError("Choose an output directory separate from the source project")
+            emit(
+                "phase_start", stage_index=1, total_stages=5, message="正在分析原理图个人风格模板…"
+            )
             result.style_profile, warnings = _style(brief)
             if not result.style_profile.avoid_a4_title_block:
                 result.style_profile.avoid_a4_title_block = True
@@ -216,6 +236,12 @@ class HardwareWorkflowOrchestrator:
                 warnings=warnings,
             )
             agent = "Architect"
+            emit(
+                "phase_start",
+                stage_index=2,
+                total_stages=5,
+                message="架构师正在规划电路拓扑与选型…",
+            )
             if source:
                 design = Eprj3IO.read(source)
                 if source.is_relative_to((out / design.project_name).resolve()):
@@ -224,7 +250,7 @@ class HardwareWorkflowOrchestrator:
                 warnings = design._eprj3_source.warnings
             else:
                 _, design = ArchitectAgent(self.primary_client).plan_from_wish(
-                    brief, result.style_profile
+                    brief, result.style_profile, on_event=on_event
                 )
                 warnings = []
                 if brief.enclosure and brief.enclosure.fixed_cavity:
@@ -254,6 +280,12 @@ class HardwareWorkflowOrchestrator:
                 if design.validate_integrity() or (source and design._eprj3_source.errors):
                     raise _Halt(original)
             agent = "Schematic"
+            emit(
+                "phase_start",
+                stage_index=3,
+                total_stages=5,
+                message="正在按风格重排原理图并校验网表等价…",
+            )
             styled = SchematicRestyler.apply(design, result.style_profile)
             result.design = styled.design
             restyled = [
@@ -267,6 +299,12 @@ class HardwareWorkflowOrchestrator:
                 title_block_intrusions=styled.title_block_intrusions,
             )
             agent = "Placement"
+            emit(
+                "phase_start",
+                stage_index=4,
+                total_stages=5,
+                message="正在执行物理约束与板壳协同布局…",
+            )
             result.design = place(result.design)
             placed = [
                 a.model_dump() for a in input_actions if a.action_type == "re_solve_placement"
@@ -278,6 +316,12 @@ class HardwareWorkflowOrchestrator:
                 score=result.placement_result.metrics.overall_score,
             )
             agent = "Critic"
+            emit(
+                "phase_start",
+                stage_index=5,
+                total_stages=5,
+                message="正在执行 E0–E6 电气审查与自愈校验…",
+            )
             while True:
                 report = DesignCritic.audit(
                     result.design,
@@ -318,6 +362,12 @@ class HardwareWorkflowOrchestrator:
                 )
             result.ok, result.exit_code = True, 0
             agent = "Delivery"
+            emit(
+                "phase_start",
+                stage_index=5,
+                total_stages=5,
+                message="正在生成立创EDA工程与3D外壳文件…",
+            )
             self._deliver(result)
             return result
         except _Halt as exc:

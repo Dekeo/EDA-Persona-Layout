@@ -90,18 +90,19 @@ def _mapping(design: CircuitDesign, profile: StyleProfile) -> tuple[dict[str, st
         if (rail and rail.is_ground) or GROUND.fullmatch(name):
             new = profile.gnd_name
             power.add(new)
-        elif rail or voltage:
-            if voltage:
-                value = voltage["voltage"].upper()
-                if "." in value:
-                    value = value.rstrip("V").replace(".", "V")
-            else:
-                v = format(rail.nominal_v, "g")
-                value = v.replace(".", "V") if "." in v else v + "V"
+        elif voltage:
+            value = voltage["voltage"].upper()
+            if "." in value:
+                value = value.rstrip("V").replace(".", "V")
             prefix = {"plus_prefix": "+", "bare_voltage": "", "vcc_prefix": "VCC_"}[
                 profile.power_rail_style
             ]
             new = (prefix if not value.startswith("-") or prefix != "+" else "") + value
+            power.add(new)
+        elif rail:
+            # Preserve distinct semantic rail names (e.g., VBAT, VBUS, VCC_SW) so multiple
+            # rails at the same nominal voltage never collide or lose their electrical meaning.
+            new = name
             power.add(new)
         else:
             words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)

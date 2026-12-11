@@ -234,3 +234,132 @@ def test_ping_accepts_reasoning_model_empty_content():
 
     result = client_for(handle).ping()
     assert result.ok and result.status_code == 200 and "推理模型" in result.message
+
+
+def test_openai_sse_streaming_emits_live_events():
+    events = []
+    sse_body = (
+        'data: {"model":"deepseek-r","choices":[{"delta":{"reasoning_content":"Plan power rail sk-secret9999"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"{\\"ok\\": "}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":12}}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def handle(request):
+        assert json.loads(request.content)["stream"] is True
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            content=sse_body.encode("utf-8"),
+        )
+
+    client = UnifiedLLMClient(
+        ProviderConfig(
+            vendor="deepseek",
+            model="deepseek-r",
+            api_style="openai_compatible",
+            base_url="https://provider.invalid",
+            api_key="sk-secret9999",
+        ),
+        httpx.MockTransport(handle),
+    )
+    reply = client.chat([], expect_json=True, on_event=events.append)
+    assert reply.parsed_json == {"ok": True}
+    assert any(e["type"] == "llm_delta" and e["thinking_chars"] > 0 for e in events)
+    assert all("sk-secret9999" not in str(e) for e in events)
+
+
+def test_architect_escalates_max_tokens_on_reasoning_exhaustion():
+    from eda_persona_layout.agents.architect import ArchitectAgent
+    from eda_persona_layout.agents.schemas import DesignBrief
+    from eda_persona_layout.persona.profile import get_builtin_profile
+
+    seen_budgets = []
+    events = []
+    valid_plan = {
+        "project_name": "EscalatedBoard",
+        "board": {"width_mm": 40, "height_mm": 30},
+        "components": [
+            {
+                "designator": "J1",
+                "name": "Power In",
+                "role": "connector",
+                "package": "HDR-2",
+                "edge_preference": "left",
+                "pins": [
+                    {"number": "1", "name": "VBUS", "net": "VBUS"},
+                    {"number": "2", "name": "GND", "net": "GND"},
+                ],
+            },
+            {
+                "designator": "R1",
+                "name": "10k",
+                "role": "passive",
+                "package": "R0603",
+                "pins": [
+                    {"number": "1", "name": "1", "net": "VBUS"},
+                    {"number": "2", "name": "2", "net": "GND"},
+                ],
+            },
+        ],
+        "power_rails": [
+            {"net_name": "VBUS", "nominal_v": 5, "source_designator": "J1"},
+            {"net_name": "GND", "nominal_v": 0, "is_ground": True},
+        ],
+    }
+
+    def handle(request):
+        body = json.loads(request.content)
+        seen_budgets.append(body["max_tokens"])
+        if len(seen_budgets) == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "", "reasoning_content": "long CoT"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(valid_plan)}}]},
+        )
+
+    client = UnifiedLLMClient(
+        ProviderConfig(
+            vendor="deepseek",
+            model="deepseek-r",
+            api_style="openai_compatible",
+            base_url="https://provider.invalid",
+            max_tokens=4096,
+        ),
+        httpx.MockTransport(handle),
+    )
+    _, design = ArchitectAgent(client).plan_from_wish(
+        DesignBrief(wish_text="Simple power test"),
+        get_builtin_profile("modular_netlabel"),
+        on_event=events.append,
+    )
+    assert seen_budgets == [8192, 16384]
+    assert design.project_name == "EscalatedBoard"
+    assert any(e["type"] == "llm_retry" and e["next_max_tokens"] == 16384 for e in events)
+
+
+def test_server_status_runs_and_live_summary(tmp_path):
+    with create_server(port=0, output_root=tmp_path) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False
+            ) as client:
+                status = client.get("/api/status").json()
+                assert "version" in status and isinstance(status["lceda_available"], bool)
+                assert client.get("/api/runs").json() == {"runs": []}
+                run = client.post("/api/wish", json={"wish_text": "555呼吸灯"}).json()
+                assert run["live_summary"]["status"] == "done"
+                assert run["live_summary"]["events"]
+                runs = client.get("/api/runs").json()["runs"]
+                assert len(runs) == 1 and runs[0]["id"] == run["run_id"]
+                reloaded = client.get("/api/runs/" + run["run_id"]).json()
+                assert reloaded["run_id"] == run["run_id"] and reloaded["ok"] is True
+                assert client.get("/api/runs/missing").status_code == 404
+        finally:
+            server.shutdown()
+            thread.join()
