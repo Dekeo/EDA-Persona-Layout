@@ -1,0 +1,63 @@
+"""Private application preferences. Model bindings refer to provider profiles by name."""
+
+from typing import Literal
+
+from pydantic import ConfigDict, Field, ValidationError
+
+from ..core.models import Model
+from .provider import BUILTIN_PROVIDERS, ProviderConfig, infer_vendor_from_model
+from .store import AtomicConfigStore, ProviderStoreManager
+
+
+class ModelRef(Model):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    profile: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+
+
+class RoleRoutingConfig(Model):
+    model_config = ConfigDict(extra="forbid")
+    style_profiler: ModelRef | None = None
+    architect: ModelRef | None = None
+    schematic: ModelRef | None = None
+    placement: ModelRef | None = None
+    critic: ModelRef | None = None
+
+
+class AppSettings(Model):
+    model_config = ConfigDict(extra="forbid")
+    execution_mode: Literal["single", "role_routing"] = "single"
+    default_model: ModelRef | None = None
+    fallback_models: list[ModelRef] = Field(default_factory=list)
+    role_models: RoleRoutingConfig = Field(default_factory=RoleRoutingConfig)
+    output_root: str | None = None
+    lceda_path: str | None = None
+    auto_open_in_eda: bool = False
+    max_repair_rounds: int = Field(default=3, ge=1, le=5)
+
+
+def resolve_model_config(ref: ModelRef, provider_manager: ProviderStoreManager) -> ProviderConfig:
+    if ref.profile == "mock":
+        return BUILTIN_PROVIDERS["mock"].model_copy(deep=True)
+    cfg = provider_manager.load().profiles.get(ref.profile)
+    if cfg is None:
+        raise ValueError("Unknown provider profile")
+    return cfg.model_copy(
+        update={"model": ref.model, "vendor": infer_vendor_from_model(ref.model, cfg.vendor)}
+    )
+
+
+class AppSettingsManager(AtomicConfigStore):
+    filename = "settings.json"
+    resolve_model_config = staticmethod(resolve_model_config)
+
+    def load(self) -> AppSettings:
+        try:
+            return AppSettings.model_validate_json(self.config_path.read_bytes())
+        except FileNotFoundError:
+            return AppSettings()
+        except ValidationError:
+            raise ValueError("Invalid settings.json") from None
+
+    def save(self, store: AppSettings):
+        super().save(AppSettings.model_validate(store.model_dump()))

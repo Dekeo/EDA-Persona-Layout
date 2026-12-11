@@ -208,7 +208,7 @@ class DesignCritic:
                     [],
                 )
         report.findings_by_designator = dict(grouped)
-        if reviewer_client and reviewer_client.config.api_style != "mock":
+        if reviewer_client:
             try:
                 note = reviewer_client.chat(
                     [

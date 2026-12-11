@@ -407,6 +407,22 @@ def provider_remove(name: str):
 
 
 @app.command()
+def desktop(
+    output_root: Path = Path("outputs/ui"),
+    cases_dir: Path = Path("cases"),
+    width: Annotated[int, typer.Option(min=1)] = 1360,
+    height: Annotated[int, typer.Option(min=1)] = 860,
+):
+    """Open EDA Persona Studio in a native desktop window."""
+    from .desktop import launch_desktop_app
+
+    try:
+        launch_desktop_app(output_root=output_root, cases_dir=cases_dir, width=width, height=height)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command()
 def ui(
     host: str = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,

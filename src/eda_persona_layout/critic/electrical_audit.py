@@ -25,6 +25,21 @@ def _resistor(c: ComponentSpec) -> bool:
     )
 
 
+def _is_series_protection(c: ComponentSpec) -> bool:
+    if re.search(r"tvs|esd|zener|varistor|mov|clamp|瞬态|稳压|压敏", c.name, re.IGNORECASE):
+        return False
+    return bool(
+        c.is_series_passive
+        or re.fullmatch(r"(?:F|FU|PTC|FB)\d+[A-Z]?", c.designator, re.IGNORECASE)
+        or (
+            len(c.pins) == 2
+            and re.search(
+                r"fuse|ptc|ferrite|保险丝|自恢复|熔断器|磁珠|防反接", c.name, re.IGNORECASE
+            )
+        )
+    )
+
+
 class Connectivity:
     def __init__(self, design):
         self.volts = {r.net_name: r.nominal_v for r in design.power_rails}
@@ -129,8 +144,11 @@ def run_electrical_audit(
         ref = c.designator
         pins = circuit.pins[ref]
         connected = [n for n in pins.values() if n]
-        if c.role == "protection" and not any(
-            n in grounds or n.upper() == "GND" for n in connected
+        series_protection = _is_series_protection(c)
+        if (
+            c.role == "protection"
+            and not series_protection
+            and not any(n in grounds or n.upper() == "GND" for n in connected)
         ):
             flag(
                 "E5_PROTECTION_NO_GND",
@@ -144,7 +162,8 @@ def run_electrical_audit(
             continue
         a, b = connected
         series = (
-            c.is_series_passive
+            series_protection
+            or c.is_series_passive
             or _resistor(c)
             or (
                 c.role in ("passive", "other")

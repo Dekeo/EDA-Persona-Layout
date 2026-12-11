@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 from threading import Thread
+from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
@@ -27,9 +28,9 @@ requires_editor = pytest.mark.skipif(
 )
 
 
-def project(tmp_path, case):
+def project(tmp_path, case, *, name="Case01"):
     if case == "01":
-        design = breathing_light("Case01").to_design()
+        design = breathing_light(name).to_design()
     else:
         design = CircuitDesign.model_validate_json(
             (CASES / "case03_buck_control_placement/board.json").read_bytes()
@@ -103,7 +104,8 @@ def test_official_streams(tmp_path, case):
 
 @requires_editor
 def test_headless_placement(tmp_path):
-    root = project(tmp_path, "01")
+    # The desktop client retains project names across independent pytest directories.
+    root = project(tmp_path, "01", name=f"Case01_{uuid4().hex[:12]}")
     design = Eprj3IO.read(root)
     bridge = LcedaCliBridge(dry_run=False)
     opened = CliRunner().invoke(app, ["open-in-eda", str(root), "--headless", "--live"])

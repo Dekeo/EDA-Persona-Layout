@@ -27,6 +27,7 @@
       <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" /></symbol>
       <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" /></symbol>
       <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h7l4.5 4.5v11a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5v-14A1.5 1.5 0 0 1 7 3.5z" /><path d="M14 3.5V8h4.5" /></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></symbol>
       <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z" /></symbol>
     </svg>
 
@@ -54,6 +55,9 @@
             <button type="button" data-view="eval">
               <svg class="ic"><use href="#i-chart" /></svg>兼容性评测
             </button>
+            <button type="button" data-view="settings" data-tab="settings">
+              <svg class="ic"><use href="#i-sliders" /></svg>设置
+            </button>
           </nav>
 
           <div class="workspace">
@@ -63,7 +67,7 @@
                 <button type="button" class="icon-btn sm" id="search-toggle" aria-label="搜索设计记录" title="搜索设计记录">
                   <svg class="ic"><use href="#i-search" /></svg>
                 </button>
-                <button type="button" class="icon-btn sm" data-view="providers" aria-label="供应商设置" title="供应商设置">
+                <button type="button" class="icon-btn sm" data-view="settings" aria-label="设置" title="设置">
                   <svg class="ic"><use href="#i-gear" /></svg>
                 </button>
               </span>
@@ -117,7 +121,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.9 实时版</span>
+                <span class="ver-badge">v0.10 编排版</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -132,6 +136,10 @@
                       <option value="">快捷模板</option>
                     </select>
                   </label>
+                  <button type="button" class="chip chip-btn" id="save-root-chip" title="工程保存位置">
+                    <svg class="ic"><use href="#i-folder" /></svg>
+                    <span class="ellipsis" id="save-root-label">保存至：默认目录</span>
+                  </button>
                   <span id="model-pill" class="pill ellipsis">Mock · 离线</span>
                 </div>
 
@@ -150,9 +158,12 @@
                         </button>
                         <div id="template-menu" class="tpl-menu" role="menu" hidden></div>
                       </div>
-                      <select name="provider" class="mini-select" aria-label="模型供应商">
-                        <option value="mock">Mock · 离线生成</option>
-                        <option value="active">当前激活供应商</option>
+                      <select name="model_choice" id="model-choice" class="mini-select" aria-label="模型与调度方式">
+                        <optgroup label="智能编排">
+                          <option value="mode:role_routing">✨ 五角色分模型协同（按设置）</option>
+                          <option value="mode:active">⚡ 当前激活供应商</option>
+                          <option value="mode:mock">🧪 Mock · 离线生成</option>
+                        </optgroup>
                       </select>
                     </div>
                     <div class="composer-right">
@@ -212,7 +223,163 @@
             </form>
             <div id="ranking"></div>
           </section>
+
+          <!-- 设置 -->
+          <section id="settings" class="view page settings-page" hidden>
+            <div class="settings-head">
+              <h2>设置</h2>
+              <label class="set-search">
+                <svg class="ic"><use href="#i-search" /></svg>
+                <input id="settings-search" type="search" placeholder="搜索配置项（字段名 / 描述 / 模型…）" aria-label="搜索配置项" />
+              </label>
+            </div>
+            <div class="settings-layout">
+              <nav class="settings-nav" id="settings-nav" aria-label="设置分组">
+                <button type="button" data-target="set-group-models" class="on">AI 角色模型</button>
+                <button type="button" data-target="set-group-project">工程与目录</button>
+                <button type="button" data-target="set-group-desktop">桌面与客户端</button>
+              </nav>
+
+              <div class="settings-main">
+                <div class="set-group" id="set-group-models">
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>执行方式</h3>
+                      <p>选择硬件设计工作流的模型调度方式。</p>
+                    </header>
+                    <div class="set-row" data-keywords="execution_mode 调度模式 单模型 五角色 role_routing single">
+                      <div class="set-label"><strong>调度模式</strong><small>execution_mode</small></div>
+                      <div class="set-control">
+                        <div class="segmented" id="exec-mode" role="radiogroup" aria-label="调度模式">
+                          <button type="button" role="radio" data-mode="single">单模型统一执行</button>
+                          <button type="button" role="radio" data-mode="role_routing">五角色分模型协同</button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>主模型与自动回退</h3>
+                      <p>当未为单个角色指定模型时，使用默认主模型；主模型失败时按回退链切换。</p>
+                    </header>
+                    <div class="set-row" data-keywords="default_model 默认主模型 主模型">
+                      <div class="set-label"><strong>默认主模型</strong><small>留空时使用当前激活供应商默认模型</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-default_model"></span>
+                        <button type="button" class="pick-model" data-slot="default_model">选择模型…</button>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="fallback_models 回退模型 回退链 llm_fallback">
+                      <div class="set-label"><strong>回退模型列表</strong><small>主模型请求失败或超时时，按顺序自动切换</small></div>
+                      <div class="set-control wrap">
+                        <div class="fallback-list" id="fallback-list"></div>
+                        <button type="button" class="pick-model" data-slot="fallback">＋ 添加回退</button>
+                      </div>
+                    </div>
+                  </article>
+
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>五角色独立模型编排（SubAgent 路由）</h3>
+                      <p>可将同一中转站下的不同模型或不同厂商模型分别分配给五个环节。</p>
+                    </header>
+                    <p class="set-mode-hint" id="role-mode-hint" hidden>当前为「单模型统一执行」，切换为「五角色分模型协同」后以下编排才会生效。</p>
+                    <div class="set-row" data-keywords="role_models style_profiler 风格画像师">
+                      <div class="set-label"><strong>1. Style Profiler · 风格画像师</strong><small>role_models.style_profiler</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-role-style_profiler"></span>
+                        <button type="button" class="pick-model" data-slot="role:style_profiler">选择模型…</button>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="role_models architect 电路架构师">
+                      <div class="set-label"><strong>2. Circuit Architect · 电路架构师</strong><small>role_models.architect</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-role-architect"></span>
+                        <button type="button" class="pick-model" data-slot="role:architect">选择模型…</button>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="role_models schematic 原理图师">
+                      <div class="set-label"><strong>3. Schematic Restyler · 原理图师</strong><small>role_models.schematic</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-role-schematic"></span>
+                        <button type="button" class="pick-model" data-slot="role:schematic">选择模型…</button>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="role_models placement 物理布局师">
+                      <div class="set-label"><strong>4. Placement Solver · 物理布局师</strong><small>role_models.placement</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-role-placement"></span>
+                        <button type="button" class="pick-model" data-slot="role:placement">选择模型…</button>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="role_models critic 电气审查官">
+                      <div class="set-label"><strong>5. Electrical Critic · 电气审查官</strong><small>role_models.critic</small></div>
+                      <div class="set-control">
+                        <span class="set-value" id="val-role-critic"></span>
+                        <button type="button" class="pick-model" data-slot="role:critic">选择模型…</button>
+                      </div>
+                    </div>
+                  </article>
+                </div>
+
+                <div class="set-group" id="set-group-project">
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>工程与本地保存目录</h3>
+                      <p>生成的 .eprj3 工程、SVG 预览与 3D 外壳将保存在此目录下。</p>
+                    </header>
+                    <div class="set-row stack" data-keywords="output_root 默认工程保存位置 目录 文件夹 保存">
+                      <div class="set-label"><strong>默认工程保存位置</strong><small id="output-root-hint">留空使用控制台默认目录</small></div>
+                      <div class="set-control grow">
+                        <input id="set-output-root" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\MyPCBProjects" aria-label="默认工程保存位置" />
+                        <button type="button" class="btn" id="pick-output-root"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                        <button type="button" class="btn ghost" id="reset-output-root">恢复默认</button>
+                      </div>
+                    </div>
+                  </article>
+                </div>
+
+                <div class="set-group" id="set-group-desktop">
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>桌面与嘉立创EDA 客户端</h3>
+                      <p>配置本机嘉立创EDA专业版客户端与自愈策略。</p>
+                    </header>
+                    <div class="set-row stack" data-keywords="lceda_path 客户端路径 lceda-pro.exe 嘉立创EDA">
+                      <div class="set-label"><strong>客户端路径（可选）</strong><small>lceda_path · 需为 lceda-pro.exe 的绝对路径</small></div>
+                      <div class="set-control grow">
+                        <input id="set-lceda-path" class="set-input mono" type="text" spellcheck="false" placeholder="留空自动探测本机 lceda-pro.exe" aria-label="客户端路径" />
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="max_repair_rounds 最大自愈轮数 自愈 修复">
+                      <div class="set-label"><strong>最大自愈轮数</strong><small>Critic 发现问题后自动修复的最大轮数（1–5）</small></div>
+                      <div class="set-control">
+                        <select id="set-max-repair" class="set-select" aria-label="最大自愈轮数">
+                          <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="set-row" data-keywords="auto_open_in_eda 自动打开 立创EDA">
+                      <div class="set-label"><strong>生成后自动在立创EDA中打开</strong><small>auto_open_in_eda</small></div>
+                      <div class="set-control">
+                        <label class="switch"><input type="checkbox" id="set-auto-open" aria-label="生成后自动在立创EDA中打开" /><span class="switch-track"></span></label>
+                      </div>
+                    </div>
+                  </article>
+                </div>
+
+                <p class="set-empty" id="settings-empty" hidden>没有匹配的配置项</p>
+              </div>
+            </div>
+            <div class="savebar" id="settings-savebar">
+              <span class="savebar-text" id="savebar-text">所有设置已保存</span>
+              <button type="button" class="btn" id="settings-discard" disabled>放弃修改</button>
+              <button type="button" class="btn primary" id="settings-save" disabled>保存设置</button>
+            </div>
+          </section>
         </div>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       </main>
     </div>
 
@@ -296,6 +463,23 @@
           <button type="submit" class="btn primary">保存供应商</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="model-selector" aria-labelledby="ms-title">
+      <div class="dialog-head">
+        <div>
+          <h2 id="ms-title">选择模型</h2>
+          <p class="ms-sub" id="ms-sub"></p>
+        </div>
+        <button type="button" class="icon-btn" id="ms-close" aria-label="关闭">
+          <svg class="ic"><use href="#i-x" /></svg>
+        </button>
+      </div>
+      <div class="ms-search">
+        <svg class="ic"><use href="#i-search" /></svg>
+        <input id="ms-query" type="search" placeholder="按模型名或供应商名过滤" aria-label="过滤模型" />
+      </div>
+      <div class="ms-list" id="ms-list"></div>
     </dialog>
 
     <dialog id="lightbox" aria-labelledby="lightbox-title">

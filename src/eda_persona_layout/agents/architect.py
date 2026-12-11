@@ -5,7 +5,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..core.models import CircuitDesign
-from ..llm.provider import LLMError, LLMMessage, LLMResponseFormatError, UnifiedLLMClient
+from ..llm.provider import (
+    LLMError,
+    LLMMessage,
+    LLMResponseFormatError,
+    LLMTransientError,
+    UnifiedLLMClient,
+)
 from ..persona.profile import StyleProfile
 from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
@@ -17,8 +23,12 @@ class ArchitectureContractError(LLMResponseFormatError):
 
 
 class ArchitectAgent:
-    def __init__(self, client: UnifiedLLMClient):
+    def __init__(
+        self, client: UnifiedLLMClient, fallback_clients: list[UnifiedLLMClient] | None = None
+    ):
         self.client = client
+        self.active_client = client
+        self.fallback_clients = fallback_clients or []
 
     def plan_from_wish(
         self,
@@ -27,7 +37,31 @@ class ArchitectAgent:
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[ArchitecturePlan, CircuitDesign]:
-        cfg = self.client.config
+        clients = iter([self.client, *self.fallback_clients])
+        self.active_client = next(clients)
+        while True:
+            try:
+                return self._plan(brief, style, on_event)
+            except (ArchitectureContractError, LLMTransientError, ConnectionError, TimeoutError):
+                previous = self.active_client.config
+                fallback = next(clients, None)
+                if fallback is None:
+                    raise
+                self.active_client = fallback
+                if on_event:
+                    model = fallback.config.redact(fallback.config.model)
+                    on_event(
+                        {
+                            "type": "llm_fallback",
+                            "agent": "Architect",
+                            "from_model": previous.redact(previous.model),
+                            "to_model": model,
+                            "message": f"主模型调用失败，自动切换回退模型 {model}",
+                        }
+                    )
+
+    def _plan(self, brief, style, on_event):
+        cfg = self.active_client.config
 
         def emit(payload: dict[str, Any]):
             if on_event is not None:
@@ -145,7 +179,7 @@ class ArchitectAgent:
                 }
             )
             try:
-                response = self.client.chat(
+                response = self.active_client.chat(
                     messages,
                     expect_json=True,
                     max_tokens=current_max_tokens,

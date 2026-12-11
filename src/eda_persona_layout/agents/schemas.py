@@ -50,6 +50,7 @@ class WorkflowResult(Model):
     enclosure_spec: EnclosureSpec | None = None
     output_dir: Path | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
+    project_files: list[Path] = Field(default_factory=list, exclude=True, repr=False)
     repair_rounds: int = 0
     traces: list[AgentStepTrace] = Field(default_factory=list)
-    provider_info: dict[str, str] = Field(default_factory=dict)
+    provider_info: dict[str, str | dict[str, str]] = Field(default_factory=dict)

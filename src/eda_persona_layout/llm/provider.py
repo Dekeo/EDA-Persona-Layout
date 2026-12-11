@@ -22,6 +22,15 @@ class LLMResponseFormatError(LLMError):
     pass
 
 
+class LLMTransientError(LLMError):
+    """A transport or upstream availability failure after request retries."""
+
+
+def _http_error(status: int) -> LLMError:
+    error = LLMTransientError if status == 429 or status >= 500 else LLMError
+    return error(f"Provider returned HTTP {status}")
+
+
 def mask_secret(secret: str | None) -> str:
     if not secret:
         return ""
@@ -456,7 +465,7 @@ class UnifiedLLMClient:
                                 ):
                                     time.sleep(0.25 * 2**attempt)
                                     continue
-                                raise LLMError(f"Provider returned HTTP {response.status_code}")
+                                raise _http_error(response.status_code)
                             ctype = response.headers.get("content-type", "").lower()
                             if "text/event-stream" not in ctype:
                                 response.read()
@@ -466,7 +475,7 @@ class UnifiedLLMClient:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:
                         if attempt + 1 == attempts:
-                            raise LLMError(_transport_message(exc)) from None
+                            raise LLMTransientError(_transport_message(exc)) from None
                     time.sleep(0.25 * 2**attempt)
         except (httpx.InvalidURL, UnicodeError):
             raise LLMError("Invalid provider URL or HTTP header") from None
@@ -659,7 +668,7 @@ class UnifiedLLMClient:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:
                         if attempt + 1 == attempts:
-                            raise LLMError(_transport_message(exc)) from None
+                            raise LLMTransientError(_transport_message(exc)) from None
                     else:
                         if (
                             response.is_success
@@ -762,7 +771,7 @@ class UnifiedLLMClient:
                     timeout_sec=effective_timeout,
                 )
                 if not response.is_success:
-                    raise LLMError(f"Provider returned HTTP {response.status_code}")
+                    raise _http_error(response.status_code)
                 content, prompt, completion, reported = self._content(response, expect_json)
             if isinstance(reported, str):
                 self.reported_models.add(cfg.redact(reported))

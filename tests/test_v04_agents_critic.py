@@ -141,6 +141,7 @@ def test_e0_e6_and_negative_topology_exception():
     d.get_component("R1").is_series_passive = False
     remove(d, "R6")
     d.get_component("R7").role = "protection"
+    d.get_component("R7").name = "TVS clamp"  # Inject an ungrounded shunt protection device.
     other = d.get_component("U2").model_copy(deep=True)
     other.designator, other.role = "U3", "ic"
     other.pins = [PinDef(number="1", name="VCC"), PinDef(number="2", name="IO")]

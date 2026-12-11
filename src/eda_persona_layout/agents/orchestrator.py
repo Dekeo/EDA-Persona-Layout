@@ -1,8 +1,10 @@
 """Coordinate deterministic design, bounded repairs and transactional project delivery."""
 
 import json
+from concurrent.futures import Future, wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import perf_counter
 
 from ..core.models import ComponentSpec, PinDef, origin
@@ -10,7 +12,7 @@ from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import Eprj3IO, publish_files
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
-from ..llm.provider import UnifiedLLMClient
+from ..llm.provider import LLMMessage, UnifiedLLMClient
 from ..persona.profile import get_builtin_profile, load_profile_safe, save_profile
 from ..persona.profiler import StyleProfiler
 from ..persona.schematic_restyler import (
@@ -115,10 +117,34 @@ class _Halt(Exception):
 
 class HardwareWorkflowOrchestrator:
     def __init__(
-        self, primary_client: UnifiedLLMClient, critic_client: UnifiedLLMClient | None = None
+        self,
+        primary_client: UnifiedLLMClient,
+        critic_client: UnifiedLLMClient | None = None,
+        *,
+        fallback_clients: list[UnifiedLLMClient] | None = None,
+        role_models: dict[str, str] | None = None,
+        role_clients: dict[str, UnifiedLLMClient] | None = None,
     ):
         self.primary_client = primary_client
         self.critic_client = critic_client
+        self.fallback_clients = fallback_clients or []
+        self.role_clients = role_clients or {}
+        self.role_models = dict.fromkeys(
+            ("style_profiler", "architect", "schematic", "placement", "critic"), "确定性算法"
+        )
+        for role, client in {
+            **self.role_clients,
+            "architect": primary_client,
+            "critic": critic_client,
+        }.items():
+            if client:
+                self.role_models[role] = self.model_label(client)
+        self.role_models.update(role_models or {})
+
+    @staticmethod
+    def model_label(client):
+        cfg = client.config
+        return cfg.redact(f"{cfg.name or cfg.vendor} / {cfg.model}")
 
     def run_wish(
         self, brief: DesignBrief, output_dir: Path, *, on_trace=None, on_event=None
@@ -153,6 +179,7 @@ class HardwareWorkflowOrchestrator:
     def _run(self, brief, output_dir, source, on_trace=None, on_event=None):
         out = output_dir.resolve()
         cfg = self.primary_client.config
+        labels = dict(self.role_models)
         result = WorkflowResult(
             ok=False,
             exit_code=3,
@@ -164,23 +191,56 @@ class HardwareWorkflowOrchestrator:
                 "vendor": cfg.redact(cfg.vendor),
                 "model": cfg.redact(cfg.model),
                 "api_style": cfg.api_style,
+                "role_models": labels,
             },
         )
         if self.critic_client:
             result.provider_info.update(
-                critic_vendor=self.critic_client.config.vendor,
-                critic_model=self.critic_client.config.model,
+                critic_vendor=self.critic_client.config.redact(self.critic_client.config.vendor),
+                critic_model=self.critic_client.config.redact(self.critic_client.config.model),
             )
         agent = "Style Profiler"
         start = perf_counter()
+        advisors = {}
+
+        def advise(context):
+            role = agent.lower().replace(" ", "_")
+            client = self.role_clients.get(role)
+            if client is None:
+                return
+            note = advisors[agent] = Future()
+            prompt = f"Give one short actionable {agent} engineering suggestion.\n{context}"
+
+            def request():
+                try:
+                    reply = client.chat([LLMMessage(role="user", content=prompt)], max_tokens=180)
+                    note.set_result(client.config.redact(reply.content)[:1200])
+                except Exception:  # noqa: BLE001 -- optional advice cannot stop deterministic design
+                    note.set_result("辅助模型暂不可用")
+
+            Thread(target=request, daemon=True).start()
+
+        def collect_notes():
+            if advisors:
+                # Advice runs alongside the deterministic stages and never gates delivery.
+                wait(advisors.values(), timeout=0.1)
+                for step in result.traces:
+                    if note := advisors.get(step.agent):
+                        step.details["advisor_note"] = (
+                            note.result() if note.done() else "本次交付前未收到辅助模型建议"
+                        )
 
         def emit(kind, **payload):
             if on_event is not None:
+                if kind == "phase_start":
+                    payload["role_models"] = labels.copy()
                 on_event({"type": kind, "agent": agent, **payload})
 
         def trace(status, summary, **details):
             nonlocal start
             now = perf_counter()
+            if (note := advisors.get(agent)) and note.done():
+                details["advisor_note"] = note.result()
             result.traces.append(
                 AgentStepTrace(
                     step_index=len(result.traces) + 1,
@@ -226,6 +286,7 @@ class HardwareWorkflowOrchestrator:
             emit(
                 "phase_start", stage_index=1, total_stages=5, message="正在分析原理图个人风格模板…"
             )
+            advise(f"{brief.style_preset}\n{brief.wish_text}")
             result.style_profile, warnings = _style(brief)
             if not result.style_profile.avoid_a4_title_block:
                 result.style_profile.avoid_a4_title_block = True
@@ -249,8 +310,26 @@ class HardwareWorkflowOrchestrator:
                     raise ValueError("Project destination overlaps the source project")
                 warnings = design._eprj3_source.warnings
             else:
-                _, design = ArchitectAgent(self.primary_client).plan_from_wish(
-                    brief, result.style_profile, on_event=on_event
+                architect = ArchitectAgent(self.primary_client, self.fallback_clients)
+
+                def architect_event(event):
+                    if event.get("type") == "llm_fallback":
+                        active = architect.active_client.config
+                        labels["architect"] = self.model_label(architect.active_client)
+                        result.provider_info.update(
+                            vendor=active.redact(active.vendor),
+                            model=active.redact(active.model),
+                            api_style=active.api_style,
+                            role_models=labels.copy(),
+                        )
+                        event = {**event, "role_models": labels.copy()}
+                    if on_event:
+                        on_event(event)
+
+                _, design = architect.plan_from_wish(
+                    brief,
+                    result.style_profile,
+                    on_event=architect_event if self.fallback_clients or on_event else None,
                 )
                 warnings = []
                 if brief.enclosure and brief.enclosure.fixed_cavity:
@@ -286,6 +365,9 @@ class HardwareWorkflowOrchestrator:
                 total_stages=5,
                 message="正在按风格重排原理图并校验网表等价…",
             )
+            advise(
+                f"{design.project_name}, {len(design.nets)} nets, style: {result.style_profile.profile_name}. {brief.wish_text}"
+            )
             styled = SchematicRestyler.apply(design, result.style_profile)
             result.design = styled.design
             restyled = [
@@ -304,6 +386,9 @@ class HardwareWorkflowOrchestrator:
                 stage_index=4,
                 total_stages=5,
                 message="正在执行物理约束与板壳协同布局…",
+            )
+            advise(
+                f"{design.project_name}, board: {design.board.width_mm} × {design.board.height_mm} mm, {len(design.components)} parts. {brief.wish_text}"
             )
             result.design = place(result.design)
             placed = [
@@ -368,6 +453,7 @@ class HardwareWorkflowOrchestrator:
                 total_stages=5,
                 message="正在生成立创EDA工程与3D外壳文件…",
             )
+            collect_notes()
             self._deliver(result)
             return result
         except _Halt as exc:
@@ -382,6 +468,7 @@ class HardwareWorkflowOrchestrator:
             result.critic_report = CriticReport.failure(code, str(exc))
         result.ok, result.exit_code = False, result.critic_report.exit_code
         trace("failed", "Workflow stopped", findings=result.critic_report.findings_by_designator)
+        collect_notes()
         if may_publish:
             try:
                 self._deliver(result)
@@ -437,5 +524,7 @@ class HardwareWorkflowOrchestrator:
                         Path(artifacts["eprj3"]).parent
                     )
             publish_files(out, files)
+            if result.ok:
+                result.project_files = [out / rel for rel in files if rel.parts[0] == project.name]
             artifacts.update({p.stem: str(out / p) for p in files if len(p.parts) == 1})
             result.artifacts = artifacts

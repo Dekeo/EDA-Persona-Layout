@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eda-persona-layout"
-version = "0.9.0"
+version = "0.10.0"
 description = "Style-aware & physics-guided multi-agent hardware design system for EasyEDA Pro (.eprj3 + CLI)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +24,7 @@ Homepage = "https://github.com/Dekeo/EDA-Persona-Layout"
 Repository = "https://github.com/Dekeo/EDA-Persona-Layout"
 
 [project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
 dev = [
     "pytest>=8.0",
     "PyYAML>=6",

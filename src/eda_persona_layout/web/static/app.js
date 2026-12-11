@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.9 — local console.
+/* EDA Persona Studio v0.10 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes; no innerHTML, no inline handlers in markup. */
 
@@ -155,7 +155,7 @@ let wishMode = "welcome";
 let resultTitle = "";
 function showView(name) {
   view = name;
-  for (const id of ["wish", "providers", "eval"]) $(id).hidden = id !== name;
+  for (const id of ["wish", "providers", "eval", "settings"]) $(id).hidden = id !== name;
   document.querySelectorAll(".side-nav [data-view]").forEach((b) => {
     if (b.dataset.view === name) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -163,6 +163,11 @@ function showView(name) {
   notice();
   updateTopbar();
   $("scroll").scrollTop = 0;
+  if (name === "settings") {
+    markSettingsNav("set-group-models");
+    if (!settingsData) loadSettings();
+    else renderSettings();
+  }
   if (narrow()) setCollapsed(true);
 }
 function setWishMode(mode) {
@@ -178,7 +183,9 @@ function updateTopbar() {
       ? "供应商管理"
       : view === "eval"
         ? "兼容性评测"
-        : inResult
+        : view === "settings"
+          ? "设置"
+          : inResult
           ? "硬件工作台 · " + (resultTitle || "新设计")
           : "";
   $("topbar-new").hidden = !inResult;
@@ -206,6 +213,29 @@ $("new-design").onclick = $("ws-new").onclick = $("topbar-new").onclick = () => 
 $("close-wish-result").onclick = () => newDesign(false);
 
 /* ------------------------------------------------------------------ status */
+const ROLES = ["style_profiler", "architect", "schematic", "placement", "critic"];
+const MOCK_REF = { profile: "mock", model: "deterministic" };
+let settingsData = null; // last payload from GET/POST /api/settings
+let draftSettings = null; // editable copy shown on the settings page
+let sessionOutputRoot = null; // folder picked from the workbench chip for this session
+
+function shortModel(label) {
+  if (!label) return "";
+  if (label === "确定性算法") return "确定性";
+  const i = String(label).lastIndexOf(" / ");
+  return i >= 0 ? label.slice(i + 3) : String(label);
+}
+function isLlmLabel(label) {
+  return !!label && label !== "确定性算法" && label !== "跟随激活供应商";
+}
+function roleModelCount() {
+  return new Set(Object.values(status?.role_models || {}).filter(isLlmLabel)).size;
+}
+function baseName(path) {
+  const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
+  return parts.at(-1) || String(path || "");
+}
+
 async function loadStatus() {
   try {
     status = await api("/api/status");
@@ -213,40 +243,202 @@ async function loadStatus() {
     status = null;
   }
   const ready = !!status?.lceda_available;
-  $("side-model").textContent = status?.active_profile
-    ? status.active_profile + " · " + (status.active_model || "default")
-    : "未激活供应商 · Mock 离线";
+  $("side-model").textContent =
+    status?.execution_mode === "role_routing"
+      ? "五角色协同 · " + (shortModel(status.role_models?.architect) || "主模型")
+      : status?.active_profile
+        ? status.active_profile + " · " + (status.active_model || "default")
+        : "未激活供应商 · Mock 离线";
   $("side-eda").textContent = ready ? "嘉立创EDA 已就绪" : "离线生成模式";
   $("side-eda-dot").className = "dot " + (ready ? "ok" : "idle");
   $("eda-float-dot").className = "dot " + (ready ? "ok" : "idle");
   $("eda-float-text").textContent =
     (ready ? "嘉立创EDA就绪" : "离线生成模式") + (status?.version ? " · v" + status.version : "");
-  const activeOpt = wishFields.provider.options[1];
+  syncSaveRoot();
+  rebuildModelChoice();
+}
+
+/* Composer model selector: orchestration modes + every saved model, grouped by provider. */
+function defaultChoice() {
+  if (status?.execution_mode === "role_routing") return "mode:role_routing";
+  return status?.active_profile ? "mode:active" : "mode:mock";
+}
+function rebuildModelChoice() {
+  const sel = $("model-choice");
+  const prev = sel.value;
+  while (sel.children.length > 1) sel.lastElementChild.remove();
+  const activeOpt = sel.querySelector('option[value="mode:active"]');
   activeOpt.disabled = !status?.active_profile;
   activeOpt.textContent = status?.active_profile
-    ? "当前激活 · " + status.active_profile
-    : "当前激活供应商（未配置）";
-  if (!status?.active_profile) wishFields.provider.value = "mock";
+    ? "⚡ 当前激活供应商（" + status.active_profile + "）"
+    : "⚡ 当前激活供应商（未配置）";
+  for (const p of settingsData?.model_catalog || []) {
+    const group = el("optgroup");
+    group.label = p.profile + (p.vendor && p.vendor !== p.profile ? " · " + p.vendor : "");
+    for (const model of p.models || [])
+      group.append(new Option(model, "single:" + JSON.stringify({ profile: p.profile, model })));
+    if (group.children.length) sel.append(group);
+  }
+  const usable = [...sel.options].filter((o) => !o.disabled).map((o) => o.value);
+  sel.value = sel.dataset.user === "1" && usable.includes(prev) ? prev : defaultChoice();
   syncModelLabels();
 }
+function currentChoice() {
+  const value = $("model-choice").value || "mode:mock";
+  if (value.startsWith("single:")) {
+    const ref = JSON.parse(value.slice(7));
+    return { mode: "single", profile: ref.profile, model: ref.model };
+  }
+  return { mode: value.slice(5) };
+}
+function choiceModelLabel(c = currentChoice()) {
+  if (c.mode === "single") return c.model;
+  if (c.mode === "mock") return "Mock 离线";
+  if (c.mode === "role_routing") {
+    const n = roleModelCount();
+    return "五角色协同 · " + (n ? n + " 模型" : "确定性");
+  }
+  return status?.active_model || "未激活供应商";
+}
+function choiceVendorLabel(c = currentChoice()) {
+  if (c.mode === "single") return c.profile;
+  if (c.mode === "mock") return "mock";
+  if (c.mode === "role_routing") {
+    const arch = status?.role_models?.architect || "";
+    return arch.includes(" / ") ? arch.split(" / ")[0] : "五角色协同";
+  }
+  return status?.active_vendor || status?.active_profile || "—";
+}
 function currentModel() {
-  return wishFields.provider.value === "active" && status?.active_profile
-    ? status.active_model || "default"
-    : "Mock 离线";
+  return choiceModelLabel();
 }
 function currentVendor() {
-  return wishFields.provider.value === "active" && status?.active_profile
-    ? status.active_vendor || status.active_profile
-    : "mock";
+  return choiceVendorLabel();
 }
 function syncModelLabels() {
-  const active = wishFields.provider.value === "active" && status?.active_profile;
-  $("model-hint").textContent = currentModel();
-  $("model-pill").textContent = active
-    ? (status.active_vendor || status.active_profile) + " · " + status.active_model
-    : "Mock · 离线生成";
+  const c = currentChoice();
+  $("model-hint").textContent = choiceModelLabel(c);
+  $("model-hint").title = choiceVendorLabel(c) + " · " + choiceModelLabel(c);
+  $("model-pill").textContent =
+    c.mode === "single"
+      ? c.profile + " · " + c.model
+      : c.mode === "role_routing"
+        ? "架构师 · " + (shortModel(status?.role_models?.architect) || "主模型")
+        : c.mode === "active"
+          ? status?.active_profile
+            ? (status.active_vendor || status.active_profile) + " · " + status.active_model
+            : "未激活供应商"
+          : "Mock · 离线生成";
 }
-wishFields.provider.onchange = syncModelLabels;
+$("model-choice").onchange = () => {
+  $("model-choice").dataset.user = "1";
+  syncModelLabels();
+};
+
+/* Save location chip and the native folder picker. */
+function effectiveRoot() {
+  return sessionOutputRoot || status?.effective_output_root || "";
+}
+function syncSaveRoot() {
+  const root = effectiveRoot();
+  $("save-root-label").textContent =
+    "保存至：" + (root ? baseName(root) : "默认目录") + (sessionOutputRoot ? "（本次）" : "");
+  $("save-root-chip").title = root
+    ? "工程保存位置：" + root + "\n点击选择其他文件夹"
+    : "点击选择工程保存位置";
+}
+async function pickDirectory(initial) {
+  const response = await fetch("/api/pick-directory", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(initial ? { initial_dir: initial } : {}),
+  });
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    /* handled below */
+  }
+  if (response.status === 501) {
+    const err = Error(data.error || "当前环境无法打开文件夹选择窗口。");
+    err.noGui = true;
+    throw err;
+  }
+  if (!response.ok) throw Error(data.error || "请求失败");
+  return data.cancelled ? null : data.path;
+}
+function focusOutputRootInput() {
+  const input = $("set-output-root");
+  input.scrollIntoView({ block: "center", behavior: "smooth" });
+  input.focus({ preventScroll: true });
+}
+$("save-root-chip").onclick = async () => {
+  const chip = $("save-root-chip");
+  chip.disabled = true;
+  toast("正在打开文件夹选择窗口…");
+  try {
+    const path = await pickDirectory(effectiveRoot());
+    if (!path) {
+      hideToast();
+      return;
+    }
+    sessionOutputRoot = path;
+    syncSaveRoot();
+    toast("本次设计将保存至 " + path, "ok", [["设为默认目录", () => saveDefaultRoot(path)]]);
+  } catch (e) {
+    if (e.noGui) {
+      showView("settings");
+      focusOutputRootInput();
+      toast("当前环境无法打开文件夹选择窗口，请在「默认工程保存位置」中直接填写本地目录。", "warn");
+    } else toast(e.message, "bad");
+  } finally {
+    chip.disabled = false;
+  }
+};
+async function saveDefaultRoot(path) {
+  if (!settingsData) await loadSettings();
+  const wasDirty = settingsDirty();
+  try {
+    const body = normalizeSettings({ ...clone(settingsData.settings), output_root: path });
+    settingsData = await api("/api/settings", "POST", body);
+    if (wasDirty) draftSettings.output_root = settingsData.settings.output_root;
+    else draftSettings = clone(settingsData.settings);
+    sessionOutputRoot = null;
+    await loadStatus();
+    renderSettings(true);
+    toast("已将默认工程保存位置设为 " + settingsData.settings.output_root, "ok");
+  } catch (e) {
+    toast("设为默认失败：" + e.message, "bad");
+  }
+}
+
+/* Lightweight toast in the canvas corner. */
+let toastTimer = 0;
+function hideToast() {
+  clearTimeout(toastTimer);
+  $("toast").hidden = true;
+}
+function toast(message, kind = "", actions = []) {
+  const t = $("toast");
+  clearTimeout(toastTimer);
+  t.className = "toast" + (kind ? " " + kind : "") + (view === "settings" ? " raised" : "");
+  t.replaceChildren(el("span", message, "toast-text"));
+  for (const [label, handler] of actions) {
+    const b = btn(label, "toast-action");
+    b.onclick = () => {
+      hideToast();
+      handler();
+    };
+    t.append(b);
+  }
+  const close = btn("", "toast-close");
+  close.setAttribute("aria-label", "关闭提示");
+  close.append(icon("x"));
+  close.onclick = hideToast;
+  t.append(close);
+  t.hidden = false;
+  toastTimer = setTimeout(hideToast, actions.length ? 10000 : kind ? 4500 : 15000);
+}
 
 /* ------------------------------------------------------------------ composer */
 function syncComposer() {
@@ -330,10 +522,11 @@ function createMonitor() {
     const mark = el("span", undefined, "step-mark");
     const text = el("span", undefined, "step-text");
     const time = el("span", "等待中", "step-time");
-    text.append(el("span", i + 1 + ". " + name, "step-name"), time);
+    const model = el("span", undefined, "step-model");
+    text.append(el("span", i + 1 + ". " + name, "step-name"), time, model);
     li.append(mark, text, el("span", undefined, "step-bar"));
     stepper.append(li);
-    return { li, mark, time };
+    return { li, mark, time, model };
   });
 
   const term = el("div", undefined, "term");
@@ -368,7 +561,9 @@ function createMonitor() {
   m.events = el("ol", undefined, "term-pane events");
   m.body.append(m.thinking, m.output, m.events);
   term.append(tabs, m.body);
-  m.root.append(head, stepper, term);
+  m.fallback = el("div", undefined, "mon-fallback");
+  m.fallback.hidden = true;
+  m.root.append(head, m.fallback, stepper, term);
   selectTab(m, "thinking");
   setOpen(m, false);
   m.thinkingText = m.outputText = null;
@@ -403,7 +598,7 @@ function writePane(pre, text, placeholder, cursor) {
   if (cursor) pre.append(el("span", "▍", "cursor"));
   if (stick) pre.scrollTop = pre.scrollHeight;
 }
-function renderSteps(m, live, traces, state) {
+function renderSteps(m, live, traces, state, roleModels) {
   const agg = STAGES.map(() => ({ ms: 0, rank: -1, n: 0 }));
   for (const t of traces || []) {
     const i = STAGE_OF[t.agent];
@@ -440,13 +635,18 @@ function renderSteps(m, live, traces, state) {
     s.li.className = "step " + cls;
     s.mark.textContent = mark;
     s.time.textContent = time;
+    const label = roleModels?.[ROLES[i]];
+    s.model.textContent = label ? shortModel(label) : "";
+    s.model.title = label || "";
+    s.model.className = "step-model" + (isLlmLabel(label) ? " llm" : "");
   });
 }
 function updateMonitor(m, live, traces, finalState) {
   const state = finalState || "running";
   m.state = state;
   m.root.className = "monitor " + state;
-  renderSteps(m, live, traces, state);
+  if (live?.role_models) m.roleModels = live.role_models;
+  renderSteps(m, live, traces, state, m.roleModels);
   if (!live) {
     if (finalState) {
       m.msg.textContent = finalState === "done" ? "已完成" : "已中止";
@@ -512,10 +712,13 @@ function updateMonitor(m, live, traces, finalState) {
       ...(events.length
         ? events.map((ev) => {
             const li = el("li", undefined, "ev ev-" + String(ev.type || "").replace(/[^a-z_]/g, ""));
+            const text = el("span", undefined, "ev-text");
+            if (ev.type === "llm_fallback") text.append(el("span", "自动回退", "ev-flag"));
+            text.append(document.createTextNode(ev.text || ev.type || ""));
             li.append(
               el("span", ((Number(ev.ts_ms) || 0) / 1000).toFixed(1) + "s", "ev-ts mono"),
               el("span", ev.agent || "—", "ev-agent"),
-              el("span", ev.text || ev.type || "", "ev-text"),
+              text,
             );
             return li;
           })
@@ -523,6 +726,18 @@ function updateMonitor(m, live, traces, finalState) {
     );
     if (stick) m.events.scrollTop = m.events.scrollHeight;
   }
+  const fallback = events.filter((ev) => ev.type === "llm_fallback").at(-1);
+  m.fallback.hidden = !fallback;
+  if (fallback)
+    m.fallback.replaceChildren(
+      el("span", "自动回退", "ev-flag"),
+      document.createTextNode(
+        (fallback.from_model || "主模型") +
+          " 请求失败，已切换至 " +
+          (fallback.to_model || "回退模型") +
+          (fallback.text ? " · " + fallback.text : ""),
+      ),
+    );
 
   if (running) {
     if (!m.userTab) {
@@ -560,6 +775,7 @@ function buildRunView(meta) {
 }
 function setTags(v, meta) {
   v.tags.replaceChildren(
+    ...(meta.mode_label ? [el("span", meta.mode_label, "tag accent")] : []),
     el("span", styleLabel(meta.style_preset), "tag"),
     el("span", meta.model || "—", "tag"),
     el("span", meta.vendor || "—", "tag"),
@@ -578,6 +794,7 @@ function finishRunView(v, r) {
   v.meta.model = live?.model || info.model || v.meta.model;
   v.meta.vendor = live?.vendor || info.vendor || v.meta.vendor;
   setTags(v, v.meta);
+  if (r.role_models && Object.keys(r.role_models).length) v.monitor.roleModels = r.role_models;
   updateMonitor(v.monitor, live, r.traces, r.ok ? "done" : "failed");
   showDelivery(v.delivery, r);
 }
@@ -594,18 +811,29 @@ async function submitWish() {
   }
   closeTemplateMenu();
   notice();
+  const choice = currentChoice();
   const data = {
     wish_text: text,
     style_preset: wishFields.style_preset.value || "modular_netlabel",
-    provider: wishFields.provider.value,
+    model_mode: choice.mode,
     progress_id: crypto.randomUUID(),
   };
+  if (choice.mode === "single") {
+    data.profile = choice.profile;
+    data.model = choice.model;
+  }
+  if (sessionOutputRoot) data.output_root = sessionOutputRoot;
   const v = buildRunView({
     wish_text: text,
     style_preset: data.style_preset,
-    model: currentModel(),
-    vendor: currentVendor(),
+    model:
+      choice.mode === "role_routing"
+        ? "架构师 · " + (shortModel(status?.role_models?.architect) || "主模型")
+        : choiceModelLabel(choice),
+    vendor: choiceVendorLabel(choice),
+    mode_label: choice.mode === "role_routing" ? "五角色协同" : "",
   });
+  if (choice.mode === "role_routing" && status?.role_models) v.monitor.roleModels = status.role_models;
   const title = text.length > 22 ? text.slice(0, 22) + "…" : text;
   job = { view: v, title, started: Date.now() };
   selectedRun = null;
@@ -678,14 +906,15 @@ async function openRun(id) {
     if (selectedRun !== id) return;
     const summary = runsCache.find((x) => x.id === id);
     const v = buildRunView({
-      wish_text: r.wish_text,
+      wish_text: r.wish_text || summary?.wish_text || summary?.title || id,
       style_preset: r.style_preset,
       model: summary?.model,
       vendor: summary?.vendor,
+      mode_label: summary?.provider === "role_routing" ? "五角色协同" : "",
     });
     v.runId = id;
     finishRunView(v, r);
-    mountRunView(v, summary?.title || r.wish_text.slice(0, 22));
+    mountRunView(v, summary?.title || String(r.wish_text || id).slice(0, 22));
   } catch (e) {
     notice(e.message, "bad");
     await loadRuns();
@@ -837,8 +1066,11 @@ function showDelivery(d, r) {
       el("strong", "工程已交付"),
       el("span", "解压后在嘉立创EDA专业版中打开 " + String(r.artifacts?.eprj3 || "").split(/[\\/]/).pop(), "muted"),
     );
+    if (r.saved_root || r.project_dir)
+      txt.append(el("span", "已保存至 " + (r.project_dir || r.saved_root), "mono-path ready-path"));
     ready.append(el("span", "✓", "ready-mark"), txt);
     d.append(ready, deliveryActions(r));
+    if (r.open_warning) d.append(el("p", r.open_warning, "inline-warn"));
   } else if (!r.ok) {
     const failed = (r.traces || []).filter((t) => t.status === "failed");
     const reason = failed.length
@@ -911,7 +1143,20 @@ function showDelivery(d, r) {
     links.append(a);
   });
   if (links.children.length) d.append(sectionTitle("产物文件"), links);
-  if (r.output_dir) d.append(el("p", "输出目录 · " + r.output_dir, "muted small mono-path"));
+  const paths = [
+    ["保存目录", r.saved_root],
+    ["工程目录", r.project_dir],
+    ["输出目录", r.output_dir],
+  ].filter(([, value]) => value);
+  if (paths.length) {
+    const dl = el("dl", undefined, "paths");
+    for (const [label, value] of paths) {
+      const row = el("div", undefined, "path-row");
+      row.append(el("dt", label), el("dd", value, "mono-path"));
+      dl.append(row);
+    }
+    d.append(sectionTitle("本地保存位置"), dl);
+  }
 }
 function abortCard(reason, wishText) {
   const card = el("div", undefined, "abort-card");
@@ -931,6 +1176,400 @@ function abortCard(reason, wishText) {
 function showError(d, message, wishText) {
   d.replaceChildren(abortCard("生成请求失败：" + message, wishText));
 }
+
+/* ------------------------------------------------------------------ settings */
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const sameRef = (a, b) => !!a && !!b && a.profile === b.profile && a.model === b.model;
+const SLOT_TITLES = {
+  default_model: "默认主模型",
+  fallback: "添加回退模型",
+  "role:style_profiler": "Style Profiler · 风格画像师",
+  "role:architect": "Circuit Architect · 电路架构师",
+  "role:schematic": "Schematic Restyler · 原理图师",
+  "role:placement": "Placement Solver · 物理布局师",
+  "role:critic": "Electrical Critic · 电气审查官",
+};
+
+function normalizeSettings(s) {
+  const c = clone(s);
+  c.output_root = (c.output_root || "").trim() || null;
+  c.lceda_path = (c.lceda_path || "").trim() || null;
+  c.max_repair_rounds = Number(c.max_repair_rounds) || 3;
+  c.auto_open_in_eda = !!c.auto_open_in_eda;
+  return c;
+}
+function settingsDirty() {
+  return (
+    !!settingsData &&
+    !!draftSettings &&
+    JSON.stringify(normalizeSettings(draftSettings)) !==
+      JSON.stringify(normalizeSettings(settingsData.settings))
+  );
+}
+async function loadSettings() {
+  try {
+    settingsData = await api("/api/settings");
+  } catch (e) {
+    notice("读取设置失败：" + e.message, "bad");
+    return;
+  }
+  if (!draftSettings || !settingsDirty()) draftSettings = clone(settingsData.settings);
+  renderSettings();
+  rebuildModelChoice();
+}
+function catalogHas(ref) {
+  return (
+    ref.profile === "mock" ||
+    (settingsData?.model_catalog || []).some((p) => p.profile === ref.profile)
+  );
+}
+function refLabel(ref) {
+  return ref.profile === "mock" ? "Mock · 离线确定性" : ref.profile + " · " + ref.model;
+}
+function mainModelRef() {
+  if (draftSettings?.default_model) return draftSettings.default_model;
+  return status?.active_profile && status.active_model
+    ? { profile: status.active_profile, model: status.active_model }
+    : null;
+}
+function setValue(id, ref, emptyText) {
+  const node = $(id);
+  node.replaceChildren();
+  node.classList.toggle("is-empty", !ref);
+  if (ref) {
+    node.append(el("span", refLabel(ref), "ellipsis"));
+    if (!catalogHas(ref)) node.append(el("span", "供应商已删除", "tag warn"));
+    node.title = refLabel(ref);
+  } else {
+    node.append(el("span", emptyText, "ellipsis"));
+    node.title = emptyText;
+  }
+}
+function renderSettings(force = false) {
+  if (!draftSettings) return;
+  const s = draftSettings;
+  $("exec-mode")
+    .querySelectorAll("button")
+    .forEach((b) => {
+      const on = b.dataset.mode === s.execution_mode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    });
+  const routing = s.execution_mode === "role_routing";
+  $("role-mode-hint").hidden = routing;
+  $("role-mode-hint").closest(".set-card").classList.toggle("dim", !routing);
+
+  setValue(
+    "val-default_model",
+    s.default_model,
+    status?.active_profile
+      ? "跟随当前激活供应商（" + status.active_profile + " · " + status.active_model + "）"
+      : "跟随当前激活供应商（未配置）",
+  );
+  const list = $("fallback-list");
+  list.replaceChildren();
+  (s.fallback_models || []).forEach((ref, i) => {
+    const chip = el("span", undefined, "ref-chip" + (catalogHas(ref) ? "" : " stale"));
+    chip.title = refLabel(ref);
+    chip.append(el("span", i + 1 + ". " + refLabel(ref), "ellipsis"));
+    const x = btn("", "ref-chip-x");
+    x.setAttribute("aria-label", "移除回退模型 " + refLabel(ref));
+    x.append(icon("x"));
+    x.onclick = () => {
+      draftSettings.fallback_models.splice(i, 1);
+      renderSettings();
+    };
+    chip.append(x);
+    list.append(chip);
+  });
+  if (!list.children.length) list.append(el("span", "未配置回退模型", "set-value is-empty"));
+  for (const role of ROLES)
+    setValue(
+      "val-role-" + role,
+      s.role_models?.[role],
+      role === "architect" ? "跟随默认主模型" : "确定性算法（默认）",
+    );
+
+  const out = $("set-output-root"),
+    exe = $("set-lceda-path");
+  if (force || document.activeElement !== out) out.value = s.output_root || "";
+  if (force || document.activeElement !== exe) exe.value = s.lceda_path || "";
+  $("output-root-hint").textContent =
+    "当前生效：" +
+    (settingsData?.effective_output_root || "—") +
+    (s.output_root ? "" : "（控制台默认目录）");
+  $("set-max-repair").value = String(s.max_repair_rounds || 3);
+  $("set-auto-open").checked = !!s.auto_open_in_eda;
+  syncSaveBar();
+}
+function syncSaveBar() {
+  const dirty = settingsDirty();
+  $("settings-savebar").classList.toggle("dirty", dirty);
+  $("savebar-text").textContent = dirty ? "有未保存的设置更改" : "所有设置已保存";
+  $("settings-save").disabled = $("settings-discard").disabled = !dirty;
+}
+$("exec-mode")
+  .querySelectorAll("button")
+  .forEach((b) => {
+    b.onclick = () => {
+      if (!draftSettings) return;
+      draftSettings.execution_mode = b.dataset.mode;
+      renderSettings();
+    };
+  });
+$("set-output-root").oninput = () => {
+  if (!draftSettings) return;
+  draftSettings.output_root = $("set-output-root").value.trim() || null;
+  syncSaveBar();
+};
+$("set-lceda-path").oninput = () => {
+  if (!draftSettings) return;
+  draftSettings.lceda_path = $("set-lceda-path").value.trim() || null;
+  syncSaveBar();
+};
+$("set-max-repair").onchange = () => {
+  if (!draftSettings) return;
+  draftSettings.max_repair_rounds = Number($("set-max-repair").value);
+  syncSaveBar();
+};
+$("set-auto-open").onchange = () => {
+  if (!draftSettings) return;
+  draftSettings.auto_open_in_eda = $("set-auto-open").checked;
+  syncSaveBar();
+};
+$("reset-output-root").onclick = () => {
+  if (!draftSettings) return;
+  draftSettings.output_root = null;
+  renderSettings(true);
+};
+$("pick-output-root").onclick = async () => {
+  const b = $("pick-output-root");
+  b.disabled = true;
+  try {
+    const path = await pickDirectory(
+      draftSettings?.output_root || settingsData?.effective_output_root || "",
+    );
+    if (path && draftSettings) {
+      draftSettings.output_root = path;
+      renderSettings(true);
+      toast("已选择 " + path + "，点击「保存设置」后生效。", "ok");
+    }
+  } catch (e) {
+    if (e.noGui) {
+      focusOutputRootInput();
+      toast("当前环境无法打开文件夹选择窗口，请直接在输入框中填写本地目录路径。", "warn");
+    } else toast(e.message, "bad");
+  } finally {
+    b.disabled = false;
+  }
+};
+$("settings-discard").onclick = () => {
+  if (!settingsData) return;
+  draftSettings = clone(settingsData.settings);
+  renderSettings(true);
+};
+$("settings-save").onclick = async () => {
+  const b = $("settings-save");
+  b.disabled = true;
+  try {
+    settingsData = await api("/api/settings", "POST", normalizeSettings(draftSettings));
+    draftSettings = clone(settingsData.settings);
+    $("model-choice").dataset.user = "";
+    sessionOutputRoot = null;
+    await loadStatus();
+    renderSettings(true);
+    toast("设置已保存", "ok");
+  } catch (e) {
+    toast("保存失败：" + e.message, "bad");
+    syncSaveBar();
+  }
+};
+
+/* Search filter across every setting row (title, description, field name, current value). */
+$("settings-search").oninput = () => {
+  const q = $("settings-search").value.trim().toLowerCase();
+  let any = false;
+  document.querySelectorAll("#settings .set-group").forEach((group) => {
+    let groupVisible = false;
+    group.querySelectorAll(".set-card").forEach((card) => {
+      const headHit = !!q && card.querySelector(".set-card-head").textContent.toLowerCase().includes(q);
+      let visible = 0;
+      card.querySelectorAll(".set-row").forEach((row) => {
+        const hay = (row.textContent + " " + (row.dataset.keywords || "")).toLowerCase();
+        const hit = !q || headHit || hay.includes(q);
+        row.hidden = !hit;
+        if (hit) visible++;
+      });
+      card.hidden = !visible;
+      if (visible) groupVisible = true;
+    });
+    group.hidden = !groupVisible;
+    if (groupVisible) any = true;
+  });
+  $("settings-empty").hidden = any;
+};
+
+/* Sub-navigation: smooth scroll + scroll-spy highlight. */
+function markSettingsNav(id) {
+  $("settings-nav")
+    .querySelectorAll("button")
+    .forEach((b) => b.classList.toggle("on", b.dataset.target === id));
+}
+$("settings-nav")
+  .querySelectorAll("button")
+  .forEach((b) => {
+    b.onclick = () => {
+      const group = $(b.dataset.target);
+      if (group.hidden) {
+        $("settings-search").value = "";
+        $("settings-search").oninput();
+      }
+      markSettingsNav(b.dataset.target);
+      group.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  });
+$("scroll").addEventListener("scroll", () => {
+  if (view !== "settings") return;
+  const sc = $("scroll");
+  const top = sc.getBoundingClientRect().top;
+  const groups = [...document.querySelectorAll("#settings .set-group")].filter((g) => !g.hidden);
+  if (!groups.length) return;
+  let current = groups[0].id;
+  for (const g of groups) if (g.getBoundingClientRect().top - top <= 96) current = g.id;
+  if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) current = groups.at(-1).id;
+  markSettingsNav(current);
+});
+
+/* Unified grouped model selector dialog. */
+let msSlot = null;
+function slotRef(slot) {
+  if (!draftSettings) return null;
+  if (slot === "default_model") return draftSettings.default_model;
+  if (slot.startsWith("role:")) return draftSettings.role_models?.[slot.slice(5)] || null;
+  return null;
+}
+function quickOptions(slot) {
+  if (slot === "fallback") return [];
+  if (slot === "default_model" || slot === "role:architect") {
+    return [
+      {
+        title: slot === "default_model" ? "跟随当前激活供应商" : "跟随默认主模型",
+        desc: status?.active_profile
+          ? "当前激活：" + status.active_profile + " · " + status.active_model
+          : "尚未激活任何供应商",
+        ref: null,
+      },
+      { title: "Mock · 离线确定性", desc: "不调用任何模型，适合离线演示与回归测试", ref: MOCK_REF },
+    ];
+  }
+  const main = mainModelRef();
+  return [
+    { title: "确定性算法（不调用模型）", desc: "使用内置确定性算法完成该环节", ref: null },
+    {
+      title: "跟随主模型",
+      desc: main ? "使用 " + refLabel(main) : "尚未配置主模型或激活供应商",
+      ref: main,
+      disabled: !main,
+    },
+  ];
+}
+function openModelSelector(slot) {
+  if (!draftSettings) return;
+  msSlot = slot;
+  $("ms-title").textContent = "选择模型 · " + (SLOT_TITLES[slot] || "");
+  $("ms-sub").textContent =
+    slot === "fallback"
+      ? "主模型失败或超时时按顺序切换到这些模型"
+      : "单击即选定，点击「保存设置」后生效";
+  $("ms-query").value = "";
+  renderModelSelector();
+  $("model-selector").showModal();
+  $("ms-query").focus();
+}
+function applySlot(ref) {
+  const slot = msSlot;
+  if (slot === "default_model") draftSettings.default_model = ref ? clone(ref) : null;
+  else if (slot === "fallback") {
+    if (ref && !draftSettings.fallback_models.some((r) => sameRef(r, ref)))
+      draftSettings.fallback_models.push(clone(ref));
+  } else if (slot?.startsWith("role:")) draftSettings.role_models[slot.slice(5)] = ref ? clone(ref) : null;
+  $("model-selector").close();
+  renderSettings();
+}
+function renderModelSelector() {
+  const q = $("ms-query").value.trim().toLowerCase();
+  const list = $("ms-list");
+  const current = slotRef(msSlot);
+  const nodes = [];
+  const quick = quickOptions(msSlot).filter(
+    (o) => !q || (o.title + " " + o.desc).toLowerCase().includes(q),
+  );
+  if (quick.length) {
+    const sec = el("div", undefined, "ms-section");
+    sec.append(el("div", "快捷选项", "ms-section-title"));
+    for (const o of quick) {
+      const selected = o.ref === null ? current === null : o.ref === MOCK_REF ? sameRef(current, MOCK_REF) : false;
+      const b = btn("", "ms-option" + (selected ? " on" : ""));
+      b.disabled = !!o.disabled;
+      const txt = el("span", undefined, "ms-option-text");
+      txt.append(el("strong", o.title), el("small", o.desc));
+      b.append(txt, el("span", selected ? "✓" : "", "ms-check"));
+      b.onclick = () => applySlot(o.ref);
+      sec.append(b);
+    }
+    nodes.push(sec);
+  }
+  const catalog = settingsData?.model_catalog || [];
+  for (const p of catalog) {
+    const head = (p.profile + " " + (p.vendor || "") + " " + (p.note || "")).toLowerCase();
+    const models = (p.models || []).filter((m) => !q || head.includes(q) || m.toLowerCase().includes(q));
+    if (!models.length) continue;
+    const sec = el("div", undefined, "ms-section");
+    const title = el("div", undefined, "ms-group-head");
+    title.append(
+      el("span", String(p.vendor || p.profile).slice(0, 2).toUpperCase(), "vendor-icon"),
+      el("strong", p.profile, "ellipsis"),
+    );
+    if (p.vendor && p.vendor !== p.profile) title.append(el("small", p.vendor));
+    if (p.is_active) title.append(el("span", "当前激活", "badge ok"));
+    title.append(el("span", models.length + " 个模型", "ms-count"));
+    const grid = el("div", undefined, "ms-models");
+    for (const model of models) {
+      const ref = { profile: p.profile, model };
+      const inFallback =
+        msSlot === "fallback" && draftSettings.fallback_models.some((r) => sameRef(r, ref));
+      const selected = sameRef(current, ref) || inFallback;
+      const b = btn("", "ms-model" + (selected ? " on" : ""));
+      b.title = p.profile + " · " + model;
+      b.disabled = inFallback;
+      b.append(el("span", model, "ellipsis"), el("span", inFallback ? "已添加" : selected ? "✓" : "", "ms-check"));
+      b.onclick = () => applySlot(ref);
+      grid.append(b);
+    }
+    sec.append(title, grid);
+    nodes.push(sec);
+  }
+  if (!catalog.length) {
+    const empty = el("div", undefined, "ms-empty");
+    empty.append(el("p", "尚未配置任何供应商，请先添加供应商并获取模型列表。"));
+    const go = btn("前往供应商管理", "btn primary sm", "plug");
+    go.onclick = () => {
+      $("model-selector").close();
+      showView("providers");
+    };
+    empty.append(go);
+    nodes.push(empty);
+  } else if (!nodes.length) nodes.push(el("p", "没有匹配的模型", "ms-empty"));
+  list.replaceChildren(...nodes);
+}
+$("ms-query").oninput = renderModelSelector;
+$("ms-close").onclick = () => $("model-selector").close();
+$("model-selector").onclick = (event) => {
+  if (event.target === $("model-selector")) $("model-selector").close();
+};
+document.querySelectorAll(".pick-model").forEach((b) => {
+  b.onclick = () => openModelSelector(b.dataset.slot);
+});
 
 /* ------------------------------------------------------------------ provider editor */
 function edit(profile, existing = false) {
@@ -1232,6 +1871,7 @@ async function refresh() {
     $("vendors").append(new Option(p.vendor));
   });
   await loadStatus();
+  await loadSettings();
 }
 
 /* ------------------------------------------------------------------ evaluation */

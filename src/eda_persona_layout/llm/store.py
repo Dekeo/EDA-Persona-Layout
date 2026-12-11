@@ -17,10 +17,12 @@ class SavedProviderStore(Model):
     profiles: dict[str, ProviderConfig] = Field(default_factory=dict)
 
 
-class ProviderStoreManager:
+class AtomicConfigStore:
+    filename: str
+
     def __init__(self, config_path: Path | None = None):
         directory = Path(os.environ.get("EDA_PERSONA_CONFIG_DIR") or Path.home() / ".eda-persona")
-        self.config_path = (config_path or directory / "providers.json").expanduser().resolve()
+        self.config_path = (config_path or directory / self.filename).expanduser().resolve()
 
     @contextmanager
     def _locked(self):
@@ -48,14 +50,6 @@ class ProviderStoreManager:
                 else:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def load(self) -> SavedProviderStore:
-        try:
-            return SavedProviderStore.model_validate_json(self.config_path.read_bytes())
-        except FileNotFoundError:
-            return SavedProviderStore()
-        except ValidationError:
-            raise ValueError("Invalid providers.json") from None
-
     def _write(self, store):
         tmp = None
         try:
@@ -71,9 +65,21 @@ class ProviderStoreManager:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
 
-    def save(self, store: SavedProviderStore):
+    def save(self, store):
         with self._locked():
             self._write(store)
+
+
+class ProviderStoreManager(AtomicConfigStore):
+    filename = "providers.json"
+
+    def load(self) -> SavedProviderStore:
+        try:
+            return SavedProviderStore.model_validate_json(self.config_path.read_bytes())
+        except FileNotFoundError:
+            return SavedProviderStore()
+        except ValidationError:
+            raise ValueError("Invalid providers.json") from None
 
     def add_or_update(self, profile: ProviderConfig, set_active: bool = False):
         if not profile.name or not profile.name.strip():

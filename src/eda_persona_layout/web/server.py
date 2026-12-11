@@ -16,11 +16,14 @@ from .. import __version__
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.eprj3 import publish_files
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, ProviderConfig, UnifiedLLMClient
+from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
 from ..persona.profile import get_builtin_profile, list_builtin_profiles
+from .workspace import output_directory, preview_links, published_file, recent_runs
 
 STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
@@ -38,18 +41,108 @@ def create_server(
     output_root=Path("outputs/ui"),
     cases_dir=Path("cases"),
     manager=None,
+    settings_manager=None,
+    pick_directory=None,
     client_factory=UnifiedLLMClient,
 ):
     if host not in {"localhost", "127.0.0.1"}:
         raise ValueError("Use a loopback host (127.0.0.1 or localhost)")
     manager = manager or ProviderStoreManager()
+    settings_manager = settings_manager or AppSettingsManager(
+        manager.config_path.with_name("settings.json")
+    )
     root = Path(output_root).resolve()
-    previews = set()
+    previews = {}
     projects = {}
     progress = {}
     runs = {}
     run_order = []
     lock = Lock()
+    dialog_lock = Lock()
+
+    def restore(folder):
+        for summary, payload, files in recent_runs(folder):
+            rid = summary["id"]
+            with lock:
+                if rid not in runs:
+                    runs[rid] = {"summary": summary, "payload": payload}
+                    previews.update(files)
+                    run_order.append(rid)
+
+    restore(output_directory(settings_manager.load().output_root, root))
+
+    def settings_payload(settings):
+        store = manager.load()
+        catalog = []
+        for name, cfg in store.profiles.items():
+            catalog.append(
+                {
+                    "profile": cfg.redact(name),
+                    "vendor": cfg.redact(cfg.vendor),
+                    "note": cfg.redact(cfg.note),
+                    "is_active": name == store.active_profile,
+                    "models": list(dict.fromkeys(cfg.redact(m) for m in (cfg.model, *cfg.models))),
+                }
+            )
+        return {
+            "settings": settings.model_dump(),
+            "default_output_root": str(root),
+            "effective_output_root": str(output_directory(settings.output_root, root)),
+            "model_catalog": catalog,
+        }
+
+    def workflow_for(body, mode, settings):
+        role_refs = settings.role_models if mode == "role_routing" else None
+        ref = (role_refs and role_refs.architect) or settings.default_model
+        if mode == "single" and (body.get("profile") is not None or body.get("model") is not None):
+            ref = ModelRef(profile=body.get("profile"), model=body.get("model"))
+        if mode == "mock":
+            cfg = BUILTIN_PROVIDERS["mock"]
+        elif mode == "active" or (mode in {"single", "role_routing"} and ref is None):
+            cfg = manager.get_active()
+        elif mode in {"single", "role_routing"}:
+            cfg = resolve_model_config(ref, manager)
+        else:
+            raise ValueError("Unknown model mode")
+        if cfg is None:
+            raise ValueError("No active model")
+
+        def client(ref):
+            return client_factory(resolve_model_config(ref, manager))
+
+        advisors = {}
+        if role_refs:
+            for role in ("style_profiler", "schematic", "placement"):
+                if advisor := getattr(role_refs, role):
+                    advisors[role] = client(advisor)
+        return HardwareWorkflowOrchestrator(
+            client_factory(cfg),
+            client(role_refs.critic) if role_refs and role_refs.critic else None,
+            fallback_clients=[client(r) for r in settings.fallback_models]
+            if mode != "mock"
+            else [],
+            role_clients=advisors,
+        )
+
+    def choose_folder(initial):
+        with dialog_lock:
+            if pick_directory:
+                return pick_directory(initial)
+            # ThreadingHTTPServer dispatches this request off the main thread.
+            from tkinter import Tk, filedialog
+
+            window = Tk()
+            try:
+                window.withdraw()
+                return filedialog.askdirectory(parent=window, initialdir=initial)
+            finally:
+                window.destroy()
+
+    def open_index(index, settings):
+        if not published_file(index):
+            return False
+        bridge = LcedaCliBridge(executable=settings.lceda_path, dry_run=False)
+        return bridge.run_command(bridge.build_open_project_cmd(index)).ok
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -70,7 +163,9 @@ def create_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+                if media == "image/svg+xml"
+                else "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             )
             self.end_headers()
             self.wfile.write(data)
@@ -137,13 +232,35 @@ def create_server(
                         ],
                     }
                 )
+            if path == "/api/settings":
+                return self.send_data(settings_payload(settings_manager.load()))
             if path == "/api/status":
                 store = manager.load()
                 active = store.profiles.get(store.active_profile)
+                settings = settings_manager.load()
+                roles = {}
+                for name, ref in settings.role_models:
+                    ref = ref if settings.execution_mode == "role_routing" else None
+                    if name == "architect":
+                        ref = ref or settings.default_model
+                    cfg = store.profiles.get(ref.profile) if ref else active
+                    if ref:
+                        label = f"{ref.profile} / {ref.model}"
+                        roles[name] = cfg.redact(label) if cfg else label
+                    elif name == "architect" and active:
+                        roles[name] = active.redact(f"{active.name} / {active.model}")
+                    else:
+                        roles[name] = "跟随激活供应商" if name == "architect" else "确定性算法"
                 return self.send_data(
                     {
                         "version": __version__,
-                        "lceda_available": discover_lceda_executable() is not None,
+                        "lceda_available": Path(settings.lceda_path).is_file()
+                        if settings.lceda_path
+                        else discover_lceda_executable() is not None,
+                        "effective_output_root": str(output_directory(settings.output_root, root)),
+                        "execution_mode": settings.execution_mode,
+                        "desktop_mode": pick_directory is not None,
+                        "role_models": roles,
                         "active_profile": active.redact(store.active_profile) if active else None,
                         "active_model": active.redact(active.model) if active else None,
                         "active_vendor": active.redact(active.vendor) if active else None,
@@ -176,35 +293,68 @@ def create_server(
                         live["events"] = list(state["events"])
                 return self.send_data({"traces": traces, "live": live})
             if path == "/api/download-project":
+                run_id = query.get("id", [""])[0]
+                if Path(run_id).name != run_id or run_id in {".", ".."}:
+                    return self.send_data({"error": "无权访问该工程"}, status=403)
                 with lock:
-                    published = projects.get(query.get("id", [""])[0])
+                    published = projects.get(run_id)
                 if not published:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
                 buffer = io.BytesIO()
                 with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
                     for file, relative in files:
-                        if file.resolve() != file or not file.is_file():
+                        if not published_file(file):
                             return self.send_data({"error": "工程文件已变更"}, status=403)
                         archive.write(file, Path(project.name) / relative)
                 return self.send_data(
                     buffer.getvalue(), "application/zip", filename=project.name + ".zip"
                 )
             if path == "/api/artifact":
-                # Only hand out exact files published by wishes in this server session.
-                candidate = root / query.get("path", [""])[0]
                 with lock:
-                    allowed = candidate in previews
-                if (
-                    not allowed
-                    or not candidate.resolve().is_relative_to(root)
-                    or candidate.resolve() != candidate
-                ):
+                    candidate = previews.get(query.get("path", [""])[0])
+                if candidate is None or not published_file(candidate):
                     return self.send_data({"error": "无权访问该文件"}, status=403)
                 return self.send_data(candidate.read_bytes(), MEDIA[candidate.suffix])
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body):
+            if self.command == "POST" and path == "/api/settings":
+                settings = AppSettings.model_validate(body)
+                folder = output_directory(settings.output_root, root, require_writable=True)
+                if settings.output_root:
+                    settings.output_root = str(folder)
+                if settings.lceda_path:
+                    exe = Path(settings.lceda_path)
+                    if (
+                        not exe.is_absolute()
+                        or exe.name.lower()
+                        not in {"lceda-pro", "easyeda-pro", "lceda-pro.exe", "easyeda-pro.exe"}
+                        or not exe.is_file()
+                    ):
+                        raise ValueError("请选择嘉立创EDA可执行文件")
+                old_root = settings_manager.load().output_root
+                settings_manager.save(settings)
+                if settings.output_root != old_root:
+                    restore(folder)
+                return self.send_data(settings_payload(settings))
+            if self.command == "POST" and path == "/api/pick-directory":
+                initial = body.get("initial_dir") or str(
+                    output_directory(settings_manager.load().output_root, root)
+                )
+                try:
+                    selected = choose_folder(initial)
+                except Exception:  # noqa: BLE001 -- GUI backends raise platform-specific errors
+                    return self.send_data(
+                        {"error": "当前环境无法打开文件夹选择窗口，请直接输入本地目录。"},
+                        status=501,
+                    )
+                return self.send_data(
+                    {
+                        "path": str(Path(selected).resolve()) if selected else None,
+                        "cancelled": not selected,
+                    }
+                )
             if self.command == "POST" and path == "/api/open-project":
                 candidate = Path(body.get("project_dir", ""))
                 with lock:
@@ -214,9 +364,7 @@ def create_server(
                 index = candidate / (candidate.name + ".eprj3")
                 if index.resolve() != index or not index.is_file():
                     return self.send_data({"error": "工程索引已变更"}, status=403)
-                bridge = LcedaCliBridge(dry_run=False)
-                result = bridge.run_command(bridge.build_open_project_cmd(index))
-                if not result.ok:
+                if not open_index(index, settings_manager.load()):
                     return self.send_data(
                         {"error": "嘉立创EDA 打开失败，请检查本机客户端。"}, status=502
                     )
@@ -328,20 +476,25 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def wish(self, body):
-            source = body.get("provider", "mock")
-            if source not in {"active", "mock"}:
-                raise ValueError
-            cfg = manager.get_active() if source == "active" else BUILTIN_PROVIDERS["mock"]
-            if cfg is None:
-                raise ValueError
+            settings = settings_manager.load()
+            source = body.get("model_mode", body.get("provider", "mock"))
+            workflow = workflow_for(body, source, settings)
+            cfg = workflow.primary_client.config
             style = body.get("style_preset", "modular_netlabel")
             if style not in list_builtin_profiles():
                 raise ValueError
             wish_text = body.get("wish_text")
             if not isinstance(wish_text, str):
                 raise TypeError
-            brief = DesignBrief(wish_text=wish_text.strip(), style_preset=style)
-            run_dir = root / uuid4().hex
+            brief = DesignBrief(
+                wish_text=wish_text.strip(),
+                style_preset=style,
+                max_repair_rounds=settings.max_repair_rounds,
+            )
+            effective_root = output_directory(
+                body.get("output_root") or settings.output_root, root, require_writable=True
+            )
+            run_dir = effective_root / uuid4().hex
             job = body.get("progress_id", run_dir.name)
             if not isinstance(job, str):
                 raise TypeError
@@ -354,6 +507,7 @@ def create_server(
                 "total_stages": 5,
                 "elapsed_ms": 0.0,
                 "model": cfg.redact(cfg.model),
+                "role_models": workflow.role_models.copy(),
                 "vendor": cfg.redact(cfg.vendor),
                 "api_style": cfg.api_style,
                 "attempt": 1,
@@ -378,12 +532,13 @@ def create_server(
                     "events": [],
                 }
 
-            def append_event(agent_name: str, kind: str, text: str):
+            def append_event(agent_name: str, kind: str, text: str, **fields):
                 entry = {
                     "ts_ms": round((time.perf_counter() - started_perf) * 1000, 1),
                     "agent": agent_name,
                     "type": kind,
                     "text": cfg.redact(text),
+                    **fields,
                 }
                 events = progress[job]["events"]
                 events.append(entry)
@@ -404,11 +559,22 @@ def create_server(
                     kind = event.get("type", "")
                     agent_name = event.get("agent") or live["active_agent"]
                     live["active_agent"] = agent_name
+                    if "role_models" in event:
+                        live["role_models"] = event["role_models"]
                     if kind == "phase_start":
                         live["stage_index"] = event.get("stage_index", live["stage_index"])
                         live["total_stages"] = event.get("total_stages", 5)
                         live["message"] = event.get("message") or live["message"]
                         append_event(agent_name, kind, live["message"])
+                    elif kind == "llm_fallback":
+                        live["message"] = event["message"]
+                        append_event(
+                            agent_name,
+                            kind,
+                            live["message"],
+                            from_model=event["from_model"],
+                            to_model=event["to_model"],
+                        )
                     elif kind == "llm_start":
                         live["attempt"] = event.get("attempt", live["attempt"])
                         live["max_attempts"] = event.get("max_attempts", live["max_attempts"])
@@ -458,9 +624,7 @@ def create_server(
                         append_event(agent_name, kind, f"{status_label} · {summary}")
 
             try:
-                result = HardwareWorkflowOrchestrator(client_factory(cfg)).run_wish(
-                    brief, run_dir, on_trace=on_trace, on_event=on_event
-                )
+                result = workflow.run_wish(brief, run_dir, on_trace=on_trace, on_event=on_event)
             finally:
                 with lock:
                     finished_state = progress.pop(job, None)
@@ -482,20 +646,19 @@ def create_server(
             data["wish_text"] = wish_text.strip()
             data["style_preset"] = style
             data["provider_info"] = result.provider_info
+            data["role_models"] = result.provider_info["role_models"]
+            data["saved_root"] = str(effective_root)
             data["live_summary"] = live_snapshot
-            links = {}
-            for name, filename in result.artifacts.items():
-                file = Path(filename)
-                if file.suffix in MEDIA and file.resolve().is_relative_to(run_dir):
-                    with lock:
-                        previews.add(file)
-                    links[name] = "/api/artifact?path=" + quote(file.relative_to(root).as_posix())
+            links, preview_files = preview_links(
+                run_dir,
+                (Path(f).name for f in result.artifacts.values() if Path(f).parent == run_dir),
+            )
             if result.ok and (filename := result.artifacts.get("eprj3")):
                 index = Path(filename)
                 project = index.parent
                 if project.parent != run_dir or index.resolve() != index:
                     raise ValueError("Unexpected project location")
-                files = [(f, f.relative_to(project)) for f in project.rglob("*") if f.is_file()]
+                files = [(f, f.relative_to(project)) for f in result.project_files]
                 for name in ("enclosure_spec", "enclosure_shell"):
                     file = Path(result.artifacts[name])
                     if file.parent != run_dir:
@@ -504,6 +667,13 @@ def create_server(
                 with lock:
                     projects[run_dir.name] = project, files
                 data.update(project_dir=str(project))
+                if settings.auto_open_in_eda:
+                    try:
+                        opened = open_index(index, settings)
+                    except (OSError, ValueError):
+                        opened = False
+                    if not opened:
+                        data["open_warning"] = "工程已保存，嘉立创EDA未能自动打开。"
             data["previews"] = links
             project_title = (
                 result.design.project_name
@@ -516,16 +686,24 @@ def create_server(
                 "wish_text": wish_text.strip(),
                 "style_preset": style,
                 "provider": source,
-                "model": cfg.redact(cfg.model),
-                "vendor": cfg.redact(cfg.vendor),
+                "model": result.provider_info["model"],
+                "vendor": result.provider_info["vendor"],
                 "ok": result.ok,
                 "created_at": created_at,
                 "elapsed_ms": total_elapsed_ms,
                 "components": len(result.design.components) if result.design else 0,
                 "score": data["metrics"].get("overall_score"),
             }
+            if run_dir.is_dir():
+                meta = json.dumps(
+                    {**summary, "metrics": data["metrics"]}, ensure_ascii=False
+                ).encode()
+                publish_files(run_dir, {Path("ui_summary.json"): meta})
             with lock:
+                previews.update(preview_files)
                 runs[run_dir.name] = {"summary": summary, "payload": data}
+                if run_dir.name in run_order:
+                    run_order.remove(run_dir.name)
                 run_order.insert(0, run_dir.name)
                 for stale_id in run_order[50:]:
                     runs.pop(stale_id, None)
