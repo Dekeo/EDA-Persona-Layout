@@ -263,6 +263,13 @@ for (const id of input.ids) {
     for (const row of Array.isArray(hit) ? hit : hit ? [hit] : []) {
         const d = await eda.lib_Device.get(row.uuid, input.library);
         if (!d?.association?.symbol || !d.association.footprint) continue;
+        let symPins = null;
+        try {
+            const g = await eda.lib_Symbol.getGeometry(d.association.symbol.uuid, input.library);
+            symPins = (g?.pins || []).map(({ pinNumber, pinName }) => ({ pinNumber, pinName }));
+        } catch (_e) {
+            symPins = null;
+        }
         result.push({
             uuid: d.uuid,
             displayTitle: d.name,
@@ -274,6 +281,7 @@ for (const id of input.ids) {
             },
             supplierId: d.property?.supplierId,
             attributes: d.property?.otherProperty || {},
+            ...(symPins ? { pins: symPins } : {}),
         });
     }
 }
