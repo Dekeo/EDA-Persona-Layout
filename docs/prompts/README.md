@@ -17,7 +17,7 @@
 | :---: | :---: | :--- | :--- | :---: |
 | 01 | `v0.1` | [01_v0.1_foundation.md](01_v0.1_foundation.md) | 领域模型 + 真实 `.eprj3` 双竖线流读写校验 + `lceda-pro` CLI 桥接 + SVG 预览器 | 已完成 (`v0.1.0`) |
 | 02 | `v0.2` | [02_v0.2_style_profiler.md](02_v0.2_style_profiler.md) | 官方 `format validate` 0-Error 补齐 + 个人习惯 DNA 提取器（Style Profiler）+ 原理图风格重构 | 已完成 (`v0.2.0`) |
-| 03 | `v0.3` | [03_v0.3_physics_placement.md](03_v0.3_physics_placement.md) | 物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 门禁 + 外壳交接包（JSON/SVG/SCAD） | 已就绪（下一棒） |
-| 04 | `v0.4` | `04_v0.4_multi_agent_critic.md`（待生成） | 多模型统一 Adapter + 五角色协同闭环 + E0–E6 电气算术 Critic 自愈 | 待生成 |
+| 03 | `v0.3` | [03_v0.3_physics_placement.md](03_v0.3_physics_placement.md) | 物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 门禁 + 外壳交接包（JSON/SVG/SCAD） | 已完成 (`v0.3.0`) |
+| 04 | `v0.4` | [04_v0.4_multi_agent_critic.md](04_v0.4_multi_agent_critic.md) | 多模型统一 Adapter（10 厂商+Ollama）+ 五角色许愿闭环 + E0–E6 电气算术 Critic 自愈 | 已就绪（下一棒） |
 | 05 | `v0.5` | `05_v0.5_cases_and_eval.md`（待生成） | 3 正常 + 3 异常真实案例 + 6–10 家全球模型厂商一键同版本评测 | 待生成 |
 | 06 | `v1.0` | `06_v1.0_skill_and_polish.md`（待生成） | `SKILL.md` 生态封装 + 老师实评对比报告 + 终版交付 | 待生成 |
