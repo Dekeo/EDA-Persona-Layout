@@ -23,6 +23,7 @@ class BoardEdgeConstraint(Model):
 class MicroClusterConstraint(Model):
     name: str
     anchor_designator: str
+    anchor_pin: str | None = None
     member_designators: list[str]
     max_distance_mm: Positive
     cluster_type: Literal["decoupling", "crystal", "power_loop", "general"]
@@ -76,6 +77,8 @@ class EnclosureProfile(Model):
     max_internal_height_mm: Positive = 12
     height_keepout_zones: list[HeightKeepoutZone] = Field(default_factory=list)
     fixed_cavity: bool = False
+    board_width_mm: Positive | None = None
+    board_height_mm: Positive | None = None
 
 
 class PlacementConstraintSet(Model):

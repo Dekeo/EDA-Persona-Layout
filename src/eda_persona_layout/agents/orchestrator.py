@@ -1,0 +1,385 @@
+"""Coordinate deterministic design, bounded repairs and transactional project delivery."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+from ..core.models import ComponentSpec, PinDef, origin
+from ..critic.critic import CriticReport, DesignCritic
+from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.eprj3 import Eprj3IO, publish_files
+from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
+from ..llm.provider import UnifiedLLMClient
+from ..persona.profile import get_builtin_profile, load_profile_safe, save_profile
+from ..persona.profiler import StyleProfiler
+from ..persona.schematic_restyler import (
+    SchematicRestyler,
+    verify_netlist_equivalence,
+    verify_pin_connections,
+)
+from ..placement.constraints import EnclosureProfile
+from ..placement.enclosure_handoff import (
+    build_enclosure_spec,
+    export_openscad_shell,
+    write_enclosure_spec,
+)
+from ..placement.extractor import ConstraintExtractor
+from ..placement.solver import PhysicsEnclosurePlacer
+from .architect import ArchitectAgent, ArchitectureContractError
+from .schemas import AgentStepTrace, DesignBrief, WorkflowResult
+
+
+def _directory(path):
+    return path.parent if path.is_file() and path.suffix.lower() == ".eprj3" else path
+
+
+def _style(brief):
+    warnings = []
+    if brief.reference_projects:
+        extraction = StyleProfiler.extract_from_projects(
+            [_directory(p) for p in brief.reference_projects]
+        )
+        warnings.extend(extraction.warnings)
+        if extraction.source_projects:
+            return extraction.profile, warnings
+    path = Path(brief.style_preset)
+    if path.is_file() or path.suffix.lower() == ".json":
+        profile, issues = load_profile_safe(path)
+        return profile, warnings + issues
+    return get_builtin_profile(brief.style_preset), warnings
+
+
+def _repair_connections(design, actions, package):
+    nets = {n.net_name: n for n in design.nets}
+    for action in actions:
+        if action.action_type == "swap_polarity_pins":
+            (ref,) = action.target_designators
+            c = design.get_component(ref)
+            numbers = sorted({p for n in design.nets for r, p in n.nodes if r == ref})
+            if len(numbers) != 2:
+                raise ValueError(f"Cannot identify both polarity pins of {ref}")
+            swap = dict(zip(numbers, reversed(numbers)))
+            for n in design.nets:
+                n.nodes = [(r, swap[p] if r == ref else p) for r, p in n.nodes]
+            connected = {p: n.net_name for n in design.nets for r, p in n.nodes if r == ref}
+            for p in c.pins:
+                p.net = connected[p.number]
+        elif action.action_type == "add_i2c_pullup":
+            signal, rail = action.params["net"], action.params["rail"]
+            i = 1
+            while design.get_component(f"R{i}"):
+                i += 1
+            ref = f"R{i}"
+            owner = next(
+                (
+                    c
+                    for c in design.components
+                    if c.designator in action.target_designators
+                    and c.role in {"mcu", "ic", "connector"}
+                ),
+                None,
+            )
+            dimensions = {"0402": (1, 0.5), "0603": (1.6, 0.8), "0805": (2, 1.25)}
+            package = package if package in dimensions else "0603"
+            w, d = dimensions[package]
+            c = ComponentSpec(
+                designator=ref,
+                name="I2C pull-up resistor",
+                value="4.7k",
+                role="passive",
+                module=owner.module if owner else "I2C",
+                package=package,
+                width_mm=w,
+                footprint_depth_mm=d,
+                height_mm=0.6,
+                rated_voltage=25,
+                is_series_passive=True,
+                sch_pos=origin(),
+                pcb_pos=origin(),
+                pins=[
+                    PinDef(number="1", name="1", net=signal),
+                    PinDef(number="2", name="2", net=rail),
+                ],
+            )
+            design.components.append(c)
+            for p in c.pins:
+                nets[p.net].nodes.append((ref, p.number))
+            action.params["added_designator"] = ref
+
+
+class _Halt(Exception):
+    def __init__(self, report):
+        self.report = report
+
+
+class HardwareWorkflowOrchestrator:
+    def __init__(
+        self, primary_client: UnifiedLLMClient, critic_client: UnifiedLLMClient | None = None
+    ):
+        self.primary_client = primary_client
+        self.critic_client = critic_client
+
+    def run_wish(self, brief: DesignBrief, output_dir: Path) -> WorkflowResult:
+        return self._run(brief, Path(output_dir), None)
+
+    def run_upgrade(
+        self,
+        project_dir: Path,
+        output_dir: Path,
+        style_preset_or_path: str | None = None,
+        reference_projects: list[Path] | None = None,
+        enclosure: EnclosureProfile | None = None,
+        allow_dual_side_fallback: bool = False,
+        max_repair_rounds: int = 3,
+    ) -> WorkflowResult:
+        brief = DesignBrief(
+            wish_text="Upgrade existing project",
+            style_preset=style_preset_or_path or "modular_netlabel",
+            reference_projects=reference_projects or [],
+            enclosure=enclosure,
+            allow_dual_side_fallback=allow_dual_side_fallback,
+            max_repair_rounds=max_repair_rounds,
+        )
+        return self._run(brief, Path(output_dir), _directory(Path(project_dir)).resolve())
+
+    def _run(self, brief, output_dir, source):
+        out = output_dir.resolve()
+        cfg = self.primary_client.config
+        result = WorkflowResult(
+            ok=False,
+            exit_code=3,
+            mode="upgrade" if source else "wish",
+            output_dir=out,
+            style_profile=get_builtin_profile("modular_netlabel"),
+            critic_report=CriticReport(exit_code=3, passed=False),
+            provider_info={"vendor": cfg.vendor, "model": cfg.model, "api_style": cfg.api_style},
+        )
+        if self.critic_client:
+            result.provider_info.update(
+                critic_vendor=self.critic_client.config.vendor,
+                critic_model=self.critic_client.config.model,
+            )
+        agent = "Style Profiler"
+        start = perf_counter()
+
+        def trace(status, summary, **details):
+            nonlocal start
+            now = perf_counter()
+            result.traces.append(
+                AgentStepTrace(
+                    step_index=len(result.traces) + 1,
+                    agent=agent,
+                    duration_ms=(now - start) * 1000,
+                    status=status,
+                    summary=summary,
+                    details=details,
+                )
+            )
+            start = now
+
+        def place(design):
+            rules = ConstraintExtractor.extract(design, brief.enclosure)
+            fit = PhysicsEnclosurePlacer.solve(
+                design, rules, allow_dual_side_fallback=brief.allow_dual_side_fallback
+            )
+            result.placement_result = fit
+            if not fit.feasible:
+                width, height = fit.recommended_min_board_mm
+                reason = "; ".join(fit.infeasibility_reasons)
+                raise _Halt(
+                    CriticReport.failure(
+                        2, f"{reason}. Recommended board size {width:g} x {height:g} mm"
+                    )
+                )
+            fit.design.metadata["enclosure_profile"] = fit.constraints.enclosure.model_dump()
+            return fit.design
+
+        # Failure diagnostics must never be written into the source project.
+        may_publish = not source or not out.is_relative_to(source)
+        try:
+            if not may_publish:
+                raise ValueError("Choose an output directory separate from the source project")
+            result.style_profile, warnings = _style(brief)
+            if not result.style_profile.avoid_a4_title_block:
+                result.style_profile.avoid_a4_title_block = True
+                warnings.append("The workflow reserves the calibrated A4 title block")
+            trace(
+                "warning" if warnings else "ok",
+                result.style_profile.profile_name,
+                warnings=warnings,
+            )
+            agent = "Architect"
+            if source:
+                design = Eprj3IO.read(source)
+                if source.is_relative_to((out / design.project_name).resolve()):
+                    may_publish = False
+                    raise ValueError("Project destination overlaps the source project")
+                warnings = design._eprj3_source.warnings
+            else:
+                _, design = ArchitectAgent(self.primary_client).plan_from_wish(
+                    brief, result.style_profile
+                )
+                warnings = []
+                if brief.enclosure and brief.enclosure.fixed_cavity:
+                    if brief.enclosure.board_width_mm:
+                        design.board.width_mm = brief.enclosure.board_width_mm
+                    if brief.enclosure.board_height_mm:
+                        design.board.height_mm = brief.enclosure.board_height_mm
+            result.design = design
+            trace(
+                "warning" if warnings else "ok",
+                design.project_name,
+                components=len(design.components),
+                warnings=warnings,
+            )
+            input_actions = []
+            if source or design.validate_integrity():
+                agent = "Critic"
+                original = DesignCritic.audit(
+                    design, ConstraintExtractor.extract(design, brief.enclosure)
+                )
+                trace(
+                    "ok" if original.passed else "warning",
+                    "Input project audit",
+                    findings=original.findings_by_designator,
+                )
+                input_actions = original.repair_actions
+                if design.validate_integrity() or (source and design._eprj3_source.errors):
+                    raise _Halt(original)
+            agent = "Schematic"
+            styled = SchematicRestyler.apply(design, result.style_profile)
+            result.design = styled.design
+            restyled = [
+                a.model_dump() for a in input_actions if a.action_type == "restyle_schematic"
+            ]
+            trace(
+                "repaired" if restyled else "ok",
+                "Restyled schematic",
+                actions=restyled,
+                equivalent=styled.equivalence.is_equivalent,
+                title_block_intrusions=styled.title_block_intrusions,
+            )
+            agent = "Placement"
+            result.design = place(result.design)
+            placed = [
+                a.model_dump() for a in input_actions if a.action_type == "re_solve_placement"
+            ]
+            trace(
+                "repaired" if placed else "ok",
+                "Solved enclosure placement",
+                actions=placed,
+                score=result.placement_result.metrics.overall_score,
+            )
+            agent = "Critic"
+            while True:
+                report = DesignCritic.audit(
+                    result.design,
+                    result.placement_result.constraints,
+                    result.style_profile,
+                    self.critic_client,
+                )
+                result.critic_report = report
+                trace(
+                    "ok" if report.passed else "warning",
+                    "Deterministic audit",
+                    round=result.repair_rounds,
+                    findings=report.findings_by_designator,
+                )
+                if report.passed:
+                    break
+                if (
+                    not report.repair_actions
+                    or result.repair_rounds >= brief.max_repair_rounds
+                    or report.exit_code == 2
+                ):
+                    raise _Halt(report)
+                actions = report.repair_actions
+                # Keep the last audited design intact if the proposed repair cannot be placed.
+                candidate = result.design.model_copy(deep=True)
+                _repair_connections(
+                    candidate, actions, result.style_profile.preferred_passive_package
+                )
+                if any(a.action_type != "re_solve_placement" for a in actions):
+                    candidate = SchematicRestyler.apply(candidate, result.style_profile).design
+                result.design = place(candidate)
+                result.repair_rounds += 1
+                trace(
+                    "repaired",
+                    "Applied repairs and regenerated dependent geometry",
+                    round=result.repair_rounds,
+                    actions=[a.model_dump() for a in actions],
+                )
+            result.ok, result.exit_code = True, 0
+            agent = "Delivery"
+            self._deliver(result)
+            return result
+        except _Halt as exc:
+            result.critic_report = exc.report
+        except (ValueError, OSError) as exc:
+            code = (
+                2
+                if isinstance(exc, ArchitectureContractError)
+                or (agent == "Schematic" and isinstance(exc, ValueError))
+                else 3
+            )
+            result.critic_report = CriticReport.failure(code, str(exc))
+        result.ok, result.exit_code = False, result.critic_report.exit_code
+        trace("failed", "Workflow stopped", findings=result.critic_report.findings_by_designator)
+        if may_publish:
+            try:
+                self._deliver(result)
+            except (OSError, ValueError) as exc:
+                result.exit_code = 3
+                result.critic_report = CriticReport.failure(3, str(exc))
+                trace("failed", "Cannot publish diagnostics", error=str(exc))
+        return result
+
+    @staticmethod
+    def _deliver(result):
+        out = result.output_dir
+        artifacts = {}
+        with TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            if result.ok:
+                design = result.design
+                spec = build_enclosure_spec(design, result.placement_result.constraints)
+                project = Eprj3IO.write(design, stage)
+                written = Eprj3IO.read(project)
+                equivalent = verify_netlist_equivalence(design, written, {})
+                errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
+                if errors:
+                    raise ValueError("Export verification: " + "; ".join(errors))
+                result.enclosure_spec = spec
+                save_profile(result.style_profile, stage / "style_profile.json")
+                render_schematic_svg(design, stage / "sch_preview.svg")
+                render_pcb_svg(design, stage / "pcb_preview.svg")
+                render_enclosure_overlay_svg(
+                    design,
+                    result.placement_result.constraints,
+                    spec,
+                    stage / "enclosure_preview.svg",
+                )
+                write_enclosure_spec(spec, stage / "enclosure_spec.json")
+                export_openscad_shell(spec, stage / "enclosure_shell.scad")
+                artifacts["eprj3"] = str(out / project.name / f"{project.name}.eprj3")
+            (stage / "critic_report.json").write_text(
+                result.critic_report.model_dump_json(indent=2), encoding="utf-8"
+            )
+            trace = result.model_dump(
+                mode="json",
+                include={"ok", "exit_code", "mode", "provider_info", "repair_rounds", "traces"},
+            )
+            (stage / "workflow_trace.json").write_text(
+                json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            files = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+            if result.ok and Path(artifacts["eprj3"]).exists():
+                executable = discover_lceda_executable()
+                if executable:
+                    LcedaCliBridge(executable, dry_run=False).require_closed_project(
+                        Path(artifacts["eprj3"]).parent
+                    )
+            publish_files(out, files)
+            artifacts.update({p.stem: str(out / p) for p in files if len(p.parts) == 1})
+            result.artifacts = artifacts

@@ -59,13 +59,14 @@ class ConstraintExtractor:
                 if pin.net and pin.name.upper() in {"VDD", "VCC", "VIN", "VOUT", "VBUS", "AVDD"}:
                     rails.add(pin.net)
 
-        def cluster(c, members, kind, limit):
+        def cluster(c, members, kind, limit, anchor_pin=None):
             refs = sorted({m.designator for m in members} - {c.designator})
             if refs:
                 result.micro_clusters.append(
                     MicroClusterConstraint(
                         name=f"{kind}_{c.designator}_{refs[0]}",
                         anchor_designator=c.designator,
+                        anchor_pin=anchor_pin,
                         member_designators=refs,
                         cluster_type=kind,
                         max_distance_mm=limit,
@@ -143,7 +144,15 @@ class ConstraintExtractor:
                             a.designator,
                         ),
                     )
-                    cluster(anchor, [c], "decoupling", 7)
+                    pin = next(
+                        (
+                            p.number
+                            for p in anchor.pins
+                            if p.net in rails & nets[ref] and (p.offset.x or p.offset.y)
+                        ),
+                        None,
+                    )
+                    cluster(anchor, [c], "decoupling", 7, pin)
             elif c.role == "crystal":
                 signals = nets[ref] - rails - grounds
                 signal_parts = [a for a in connected if signals & nets[a.designator]]

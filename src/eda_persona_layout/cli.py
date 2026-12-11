@@ -1,5 +1,6 @@
 """Command-line entry points for offline EasyEDA Pro projects."""
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -7,6 +8,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from .agents.orchestrator import HardwareWorkflowOrchestrator
+from .agents.schemas import DesignBrief
 from .core.models import (
     BoardOutline,
     CircuitDesign,
@@ -19,6 +22,7 @@ from .core.models import (
     Role,
     WireSegment,
 )
+from .critic.critic import CriticReport, DesignCritic
 from .eda.cli_bridge import LcedaCliBridge
 from .eda.eprj3 import Eprj3IO
 from .eda.svg_preview import (
@@ -27,6 +31,7 @@ from .eda.svg_preview import (
     render_pcb_svg,
     render_schematic_svg,
 )
+from .llm.provider import BUILTIN_PROVIDERS, UnifiedLLMClient, resolve_provider
 from .persona.profile import (
     get_builtin_profile,
     list_builtin_profiles,
@@ -55,6 +60,106 @@ console = Console()
 
 def _enclosure(path):
     return EnclosureProfile.model_validate_json(path.read_bytes()) if path else None
+
+
+@app.command()
+def providers() -> None:
+    """List built-in providers and credential availability."""
+    table = Table("Vendor", "Model", "API style", "Base URL", "Environment", "Set")
+    for column in table.columns:
+        column.overflow = "fold"
+    for cfg in BUILTIN_PROVIDERS.values():
+        configured = bool(cfg.api_key_env and os.getenv(cfg.api_key_env))
+        table.add_row(
+            cfg.vendor,
+            cfg.model,
+            cfg.api_style,
+            cfg.base_url or "local",
+            cfg.api_key_env or "—",
+            ("yes" if configured else "no") if cfg.api_key_env else "local",
+        )
+    console.print(table)
+
+
+@app.command()
+def audit(
+    project_dir: Path,
+    enclosure: Annotated[Path | None, typer.Option()] = None,
+    json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
+) -> None:
+    """Audit a project without modifying its placement or connectivity."""
+    try:
+        design = Eprj3IO.read(
+            project_dir.parent
+            if project_dir.is_file() and project_dir.suffix.lower() == ".eprj3"
+            else project_dir
+        )
+        report = DesignCritic.audit(
+            design, ConstraintExtractor.extract(design, _enclosure(enclosure))
+        )
+    except (ValueError, OSError) as exc:
+        report = CriticReport.failure(3, str(exc))
+    table = Table("Designator", "Severity", "Code", "Nets", "Finding")
+    for ref, issues in report.findings_by_designator.items():
+        for i, issue in enumerate(issues):
+            table.add_row(
+                ref if i == 0 else "",
+                issue["severity"],
+                issue["code"],
+                ", ".join(issue.get("net_names", [])),
+                issue["message"],
+            )
+    console.print(table)
+    console.print("  ".join(f"{k}={v}" for k, v in report.summary_by_severity.items()))
+    if json_out:
+        try:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        except OSError as exc:
+            console.print(str(exc), markup=False)
+            raise typer.Exit(3) from exc
+    raise typer.Exit(report.exit_code)
+
+
+@app.command()
+def wish(
+    wish_text: str,
+    out: Annotated[Path, typer.Option()],
+    profile: Annotated[str, typer.Option()] = "modular_netlabel",
+    ref: Annotated[list[Path] | None, typer.Option("--ref")] = None,
+    provider: Annotated[str, typer.Option()] = "mock",
+    model: Annotated[str | None, typer.Option()] = None,
+    base_url: Annotated[str | None, typer.Option("--base-url")] = None,
+    critic_provider: Annotated[str | None, typer.Option("--critic-provider")] = None,
+    enclosure: Annotated[Path | None, typer.Option()] = None,
+    allow_dual_side: Annotated[bool, typer.Option("--allow-dual-side")] = False,
+) -> None:
+    """Generate a reviewed project and enclosure handoff from a design brief."""
+    try:
+        primary = UnifiedLLMClient(resolve_provider(provider, model, base_url))
+        reviewer = UnifiedLLMClient(resolve_provider(critic_provider)) if critic_provider else None
+        brief = DesignBrief(
+            wish_text=wish_text,
+            style_preset=profile,
+            reference_projects=ref or [],
+            enclosure=_enclosure(enclosure),
+            allow_dual_side_fallback=allow_dual_side,
+        )
+        result = HardwareWorkflowOrchestrator(primary, reviewer).run_wish(brief, out)
+    except (ValueError, OSError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(3) from exc
+    table = Table("Step", "Agent", "Status", "Summary")
+    for step in result.traces:
+        table.add_row(str(step.step_index), step.agent, step.status, step.summary)
+    console.print(table)
+    if not result.ok:
+        for group in result.critic_report.findings_by_designator.values():
+            for issue in group:
+                console.print(issue["message"], markup=False)
+    for label, path in result.artifacts.items():
+        console.print(f"{label}  {path}", markup=False)
+    raise typer.Exit(result.exit_code)
 
 
 @app.command()

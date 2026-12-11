@@ -951,7 +951,7 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     return files
 
 
-def _publish(root: Path, files: dict[Path, bytes]) -> None:
+def publish_files(root: Path, files: dict[Path, bytes]) -> None:
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root.parent) as temp:
         stage, backup = Path(temp) / "new", Path(temp) / "previous"
@@ -989,7 +989,7 @@ class Eprj3IO:
         root = Path(output_parent_dir) / _name(design.project_name)
         source = getattr(design, "_eprj3_source", None)
         project = deepcopy(source) if source else _fresh(design)
-        _publish(root, _encode(design, project))
+        publish_files(root, _encode(design, project))
         return root
 
     @staticmethod

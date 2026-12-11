@@ -49,7 +49,7 @@ flowchart LR
 - [x] **v0.1（底座打通）**：`.eprj3` 双竖线流读写解析器、结构校验器、SVG 预览器与 `lceda-pro` CLI 桥接层（46 项测试通过，真实 88 器件工程往返无损）
 - [x] **v0.2（痛点一攻克）**：官方 `lceda-pro format validate` 0-Error 合规补齐 + `Style Profiler` 个人习惯 DNA 提取器 + `SchematicRestyler` 原理图风格化重构引擎（58 项测试通过，网表 100% 电气等价，0 侵入 A4 标题栏）
 - [x] **v0.3（痛点二攻克）**：物理约束 + 板壳机电协同 PCB 布局求解器 + 嘉立创 DFM 布局门禁 + 外壳联动交接包（`enclosure_spec.json` / SVG / `.scad`）
-- [ ] **v0.4（多 Agent 许愿闭环）**：`Architect → Schematic → Placement → Critic` 完整协同闭环与统一多模型 Provider 适配层
+- [x] **v0.4** 五角色许愿与工程改造、十家模型配置、E0–E6 算术审查、限轮修复和交付前网表回读。
 - [ ] **v0.5（多模型实测与真机验证）**：3 个正常案例 + 3 个异常案例全量验证、多厂商模型实测记录与嘉立创EDA真机联调
 - [ ] **v1.0（最终交付）**：Agent Skill 封装、一键复现脚本、A/B 对比演示视频与完整文档
 
@@ -64,9 +64,9 @@ flowchart LR
 | 核心模块 | M1 | `.eprj3` 读写解析 + `lceda-pro` CLI 桥接双通道 | 已完成 (`v0.1.0`) |
 | 核心模块 | M2 | `Style Profiler` 个人习惯提取与风格化原理图生成 | 已完成 (`v0.2.0`) |
 | 核心模块 | M3 | 物理约束 + 板壳协同确定性 PCB 布局求解器（飞线降幅 ≥25%，0 重叠，外壳联动） | 已完成 (`v0.3.0`) |
-| 核心模块 | M4 | Multi-Agent 协同闭环 + Critic 自动检错修复 | 待开发 |
-| 核心模块 | M5 | 统一多模型适配层与同版本同样例自动化评测 | 待开发 |
-| 正常测试 | T1 | 案例 1：Type-C 供电 555/LED 呼吸灯充电板端到端闭环 | 待验证 |
+| 核心模块 | M4 | Multi-Agent 协同闭环 + Critic 自动检错修复 | 已完成 (`v0.4.0`) |
+| 核心模块 | M5 | 统一多模型适配层与同版本同样例自动化评测 | 四种 HTTP 协议已离线验证，厂商同题实测待 v0.5 |
+| 正常测试 | T1 | 案例 1：Type-C 供电 555/LED 呼吸灯充电板端到端闭环 | 已验证 (`v0.4.0`) |
 | 正常测试 | T2 | 案例 2：STM32/ESP32 最小系统板双风格迁移对比 | 已验证 (`v0.2.0`) |
 | 正常测试 | T3 | 案例 3：带 Type-C + Buck DC-DC + 晶振控制板物理与板壳协同布局优化 | 已验证 (`v0.3.0`) |
 | 异常测试 | E1 | 异常 1：板框尺寸过小触发空间冲突拦截与扩容/双面建议 | 已验证 (`v0.3.0`) |
@@ -89,6 +89,39 @@ pip install -e ".[dev]"
 pytest
 ```
 
+### v0.4 许愿、审查与工程改造
+
+```powershell
+.\.venv\Scripts\eda-persona.exe providers
+.\.venv\Scripts\eda-persona.exe wish "做一块锂电池供电的 555 呼吸灯板，要能 Type-C 充电" --provider mock --out outputs/case01
+.\.venv\Scripts\eda-persona.exe audit outputs/case01/555-Breathing-Light --json-out outputs/case01/audit.json
+```
+
+`wish` 默认使用离线 `mock`。555 电路使用 TP4056 给带保护的单节锂电池充电，开关接通后由升压模块向 NE555 提供 5.1 V。STM32、ESP32 和 Buck 模板可分别用对应关键词调用。`--profile` 接受预设名或 JSON 路径，重复传入 `--ref` 可从历史工程提取风格。参考工程不可读时，降级原因写入 `workflow_trace.json`。
+
+切换模型时先按 `.env.example` 在当前进程环境中设置所选厂商的变量，再传入 `--provider`。可用 `--model` 覆盖模型名或豆包接入点 ID，用 `--base-url` 指定 API 根地址，用 `--critic-provider` 增加独立复核。Ollama 默认连接本机 11434 端口，模型需已在本地安装。真实模型接收设计需求与风格，复核模型接收确定性审查结果。
+
+已有工程可通过 Python 接口改造，输入和输出使用独立目录。
+
+```python
+from pathlib import Path
+from eda_persona_layout.agents.orchestrator import HardwareWorkflowOrchestrator
+from eda_persona_layout.llm.provider import UnifiedLLMClient, resolve_provider
+
+workflow = HardwareWorkflowOrchestrator(UnifiedLLMClient(resolve_provider("mock")))
+result = workflow.run_upgrade(
+    Path("outputs/case01/555-Breathing-Light"),
+    Path("outputs/upgraded"),
+    style_preset_or_path="compact_signal_flow",
+    max_repair_rounds=3,
+)
+print(result.exit_code, result.artifacts)
+```
+
+成功后，输出目录包含工程子目录、三张 SVG 预览、风格画像、外壳 JSON 与 OpenSCAD 文件、Critic 报告和逐步追踪。退出码 `0` 表示通过，`1` 表示仍有电气或版面违例，`2` 表示契约冲突，`3` 表示配置、环境或读写失败。审查保留 P2 电气裕量提示。布局违例会拦截交付。固定外壳可在 `--enclosure` JSON 中设置 `fixed_cavity`、`board_width_mm`、`board_height_mm` 和 `max_internal_height_mm`。失败运行可从输出目录的报告与追踪中查看原因。
+
+本里程碑交付到 PCB 布局阶段。离线模板使用抽象符号、引脚网表和封装包络。投板前仍需核对库封装和焊盘、完成布线并运行客户端 DRC。
+
 ### PCB 布局与外壳导出
 
 ```powershell
@@ -101,7 +134,7 @@ pytest
 
 新建器件时用 `width_mm`、`footprint_depth_mm` 指定平面尺寸，用 `height_mm` 指定 Z 高度。读入旧工程时沿用原生 `HeightMm` 作为封装纵深，缺失的 Z 高度取 1.5 mm。默认 PCB 厚度为 1.6 mm、支撑高度为 2 mm，两者均可在壳体参数中调整。交接包的 XY 原点在板框左下，Z 原点在底壳外底面，开孔宽高各增加 0.4 mm 总装配余量。
 
-基线和优化版均按每个网络的器件中心到质心的星型长度估算飞线。交叉数统计不同网络线段的内部交点，微集群距离按器件中心计算。
+基线和优化版均按每个网络的器件中心到质心的星型长度估算飞线。交叉数统计不同网络线段的内部交点。微集群默认使用器件中心距离，提供供电脚偏移后，去耦距离从该引脚起算。
 
 ---
 

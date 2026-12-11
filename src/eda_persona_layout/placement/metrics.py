@@ -82,6 +82,16 @@ def wire_cost(design):
     return length, crossings
 
 
+def pin_offset(component, number):
+    pin = next((p for p in component.pins if p.number == number), None)
+    if not pin:
+        return 0, 0
+    dx, dy = pin.offset.x, pin.offset.y
+    if component.layer == "bottom":
+        dx = -dx
+    return ((dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx))[int(component.pcb_rotation // 90)]
+
+
 def box_gap(a: BBox, b: BBox) -> float:
     return hypot(
         max(0, a.min_x - b.max_x, b.min_x - a.max_x), max(0, a.min_y - b.max_y, b.min_y - a.max_y)
@@ -175,6 +185,20 @@ def evaluate_layout(
         flag("unknown_designator", "P0", [r], "Constraint references a missing component")
     if not parts:
         flag("empty_board", "P0", [], "Board has no components")
+    if profile.fixed_cavity:
+        for axis, actual, maximum in (
+            ("width", board.width, profile.board_width_mm),
+            ("height", board.height, profile.board_height_mm),
+        ):
+            if maximum and actual > maximum + EPS:
+                flag(
+                    "fixed_board_size",
+                    "P1",
+                    [],
+                    f"Board {axis} exceeds fixed cavity",
+                    actual,
+                    maximum,
+                )
     overlaps, outside, boss_hits, high = [], [], set(), set()
     clearance = constraints.min_component_clearance_mm
     for a, b in combinations(parts, 2):
@@ -308,7 +332,8 @@ def evaluate_layout(
             if r not in parts or cluster.anchor_designator not in parts:
                 continue
             a, b = parts[r].pcb_pos, parts[cluster.anchor_designator].pcb_pos
-            distance = hypot(a.x - b.x, a.y - b.y)
+            dx, dy = pin_offset(parts[cluster.anchor_designator], cluster.anchor_pin)
+            distance = hypot(a.x - b.x - dx, a.y - b.y - dy)
             ok = distance <= cluster.max_distance_mm + EPS
             cluster_distances.append(ok)
             if cluster.cluster_type == "decoupling":

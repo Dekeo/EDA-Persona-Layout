@@ -22,6 +22,7 @@ from .metrics import (
     circle_gap,
     corner_position,
     evaluate_layout,
+    pin_offset,
     plug_envelope,
     plug_fits,
     wire_cost,
@@ -93,6 +94,13 @@ def _preflight(design, rules):
     holes = {h.designator: h.keepout_radius_mm for h in rules.mounting_keepouts}
     spans = defaultdict(list)
     reasons = design.validate_integrity()
+    if rules.enclosure.fixed_cavity:
+        for dimension, size in (("width", width), ("height", height)):
+            limit = getattr(rules.enclosure, f"board_{dimension}_mm")
+            if limit and size > limit + EPS:
+                reasons.append(
+                    f"Board {dimension} {size:g} mm exceeds fixed allowance {limit:g} mm"
+                )
     needed_w, needed_h = max(1, width), max(1, height)
     area = movable = 0.0
     for c in design.components:
@@ -169,8 +177,8 @@ class _Packing:
         self.groups = defaultdict(list)
         for g in rules.micro_clusters:
             for r in g.member_designators:
-                self.groups[r].append((g.anchor_designator, g.max_distance_mm))
-                self.groups[g.anchor_designator].append((r, g.max_distance_mm))
+                self.groups[r].append((g.anchor_designator, g.max_distance_mm, None, g.anchor_pin))
+                self.groups[g.anchor_designator].append((r, g.max_distance_mm, g.anchor_pin, None))
         self.isolate = defaultdict(list)
         for g in rules.isolations:
             for a, b in product(g.group_a, g.group_b):
@@ -269,9 +277,12 @@ class _Packing:
             for s, limit in self.isolate[r]
             if s in self.boxes
         ) and all(
-            hypot(self.parts[s].pcb_pos.x - x, self.parts[s].pcb_pos.y - y) <= limit + EPS
-            for s, limit in self.groups[r]
+            hypot(self.parts[s].pcb_pos.x + ox - x - dx, self.parts[s].pcb_pos.y + oy - y - dy)
+            <= limit + EPS
+            for s, limit, pin, other_pin in self.groups[r]
             if s in self.boxes
+            for dx, dy in [pin_offset(c, pin)]
+            for ox, oy in [pin_offset(self.parts[s], other_pin)]
         )
 
     def candidates(self, r, target):
@@ -484,7 +495,7 @@ class _Packing:
                 )
                 / limit
                 for a, neighbors in self.groups.items()
-                for b, limit in neighbors
+                for b, limit, _, _ in neighbors
             )
             return length + 1.5 * crossings + tightness
 

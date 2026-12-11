@@ -229,6 +229,94 @@ def _place(
                 c.sch_pos = Point2D(x=x, y=y)
                 c.sch_rotation = 0
             return boxes
+    # Mixed-size modules rarely share the same optimal column count. Try independent
+    # row shapes, keeping the lower-left region beside the title block available.
+    shapes = {}
+    for module, components in groups.items():
+        cells = []
+        for c in components:
+            pins = geometry[c.designator].values()
+            sx, sy = extents.get(c.designator, (7.62, 4.5))
+            stub = stub_lengths[c.designator]
+            half_w = units(max([sx] + [abs(x) + abs(dx) * stub for x, _, dx, _ in pins]) + 1.27)
+            half_h = units(max([sy] + [abs(y) + abs(dy) * stub for _, y, _, dy in pins]) + 1.27)
+            cells.append((c, half_w, half_h))
+        variants = []
+        for cols in range(1, min(len(cells), 10) + 1):
+            points = []
+            w = 0
+            y = 4
+            previous_row = None
+            for i in range(0, len(cells), cols):
+                row = cells[i : i + cols]
+                row_h = max(h for _, _, h in row)
+                y += (
+                    row_h
+                    if previous_row is None
+                    else max(previous_row + row_h + 1, units(profile.component_pitch_y_mm))
+                )
+                x, previous_w = 1, None
+                for c, half_w, _ in row:
+                    x += (
+                        half_w
+                        if previous_w is None
+                        else max(previous_w + half_w + 1, units(profile.component_pitch_x_mm))
+                    )
+                    points.append((c, x, y))
+                    previous_w = half_w
+                    w = max(w, x + half_w + 1)
+                previous_row = row_h
+            variants.append((w, y + previous_row + 1, points))
+        shapes[module] = sorted(variants, key=lambda v: (v[0] * v[1], v[1] if vertical else v[0]))
+
+    modules = list(groups)
+    budget = 20000
+
+    def pack(index, occupied):
+        nonlocal budget
+        if index == len(modules):
+            return occupied
+        if budget <= 0:
+            return None
+        budget -= 1
+        xs = {1} | {x + w + gap for _, x, _, w, _, _ in occupied}
+        ys = {1} | {y + h + gap for _, _, y, _, h, _ in occupied}
+        for y in sorted(ys):
+            for x in sorted(xs):
+                for w, h, points in shapes[modules[index]]:
+                    if x + w >= width or y + h >= height:
+                        continue
+                    if (
+                        floor
+                        and height - y - h <= floor
+                        and (x + w) * grid >= sch_unit_to_mm(A4_TITLE_BLOCK_FORBIDDEN[0])
+                    ):
+                        continue
+                    if any(
+                        x < xx + ww + gap
+                        and xx < x + w + gap
+                        and y < yy + hh + gap
+                        and yy < y + h + gap
+                        for _, xx, yy, ww, hh, _ in occupied
+                    ):
+                        continue
+                    if placed := pack(index + 1, [*occupied, (modules[index], x, y, w, h, points)]):
+                        return placed
+        return None
+
+    if placed := pack(0, []):
+        boxes = {}
+        for module, x, y, w, h, points in placed:
+            boxes[module] = BBox(
+                min_x=x * grid,
+                max_x=(x + w) * grid,
+                min_y=(height - y - h) * grid,
+                max_y=(height - y) * grid,
+            )
+            for c, dx, dy in points:
+                c.sch_pos = Point2D(x=(x + dx) * grid, y=(height - y - dy) * grid)
+                c.sch_rotation = 0
+        return boxes
     raise ValueError("Layout does not fit A4 at the requested grid, pitch and clearances")
 
 
@@ -265,6 +353,7 @@ def _direct_link(
         x = mid_x + step * profile.grid_mm
         paths.extend([[(tip[0], y), (other[0], y)], [(x, tip[1]), (x, other[1])]])
     for bends in paths:
+        bends = [_point(x, y) for x, y in bends]
         if any(
             not (
                 0 <= x <= sch_unit_to_mm(A4_SCH_WIDTH_UNITS)
@@ -433,6 +522,10 @@ class SchematicRestyler:
             n.net_name = mapping.get(n.net_name, n.net_name)
         for rail in copy.power_rails:
             rail.net_name = mapping.get(rail.net_name, rail.net_name)
+        if "intentional_inverted_rails" in copy.metadata:
+            copy.metadata["intentional_inverted_rails"] = [
+                mapping.get(n, n) for n in copy.metadata["intentional_inverted_rails"]
+            ]
         bom = {}
         for c in copy.components:
             for pin in c.pins:

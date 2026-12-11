@@ -57,6 +57,18 @@ class LcedaCliBridge:
     def build_session_list_cmd(self) -> list[str]:
         return [self.executable, "session", "list"]
 
+    def require_closed_project(self, project_dir: Path) -> None:
+        """Check session paths before replacing a previously exported project."""
+        result = self.run_command(self.build_session_list_cmd())
+        sessions = (result.parsed_json or {}).get("value")
+        if not result.ok or not isinstance(sessions, list):
+            raise ValueError("Cannot verify EDA sessions for the existing destination")
+        root = project_dir.resolve()
+        for session in sessions:
+            path = session.get("path")
+            if path and Path(path).resolve().is_relative_to(root):
+                raise ValueError(f"Destination project is open in the EDA client: {root}")
+
     def validate_file_official(self, target_path: Path) -> CliExecResult:
         result = self.run_command(self.build_format_validate_cmd(target_path))
         if result.ok and not result.dry_run:

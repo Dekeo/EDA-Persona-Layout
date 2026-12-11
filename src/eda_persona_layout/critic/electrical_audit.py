@@ -1,0 +1,242 @@
+"""Deterministic electrical checks over the actual pin-to-net connectivity."""
+
+import re
+from collections import defaultdict
+from itertools import product
+from typing import Literal
+
+from ..core.models import CircuitDesign, ComponentSpec, Model
+
+
+class ElectricalFinding(Model):
+    code: str
+    severity: Literal["P0", "P1", "P2", "P3"]
+    designators: list[str]
+    net_names: list[str]
+    message: str
+    repair_hint: str
+    auto_fixable: bool = False
+
+
+def _resistor(c: ComponentSpec) -> bool:
+    return c.role in ("passive", "other") and bool(
+        re.fullmatch(r"R\d+[A-Z]?", c.designator, re.IGNORECASE)
+        or re.search(r"\bresistor\b|电阻", c.name, re.IGNORECASE)
+    )
+
+
+class Connectivity:
+    def __init__(self, design):
+        self.volts = {r.net_name: r.nominal_v for r in design.power_rails}
+        self.parts = {c.designator: c for c in design.components}
+        self.pins = {c.designator: {p.number: p.net for p in c.pins} for c in design.components}
+        for n in design.nets:
+            if n.net_name.upper() == "GND":
+                self.volts.setdefault(n.net_name, 0)
+            for ref, number in n.nodes:
+                if ref in self.parts:
+                    self.pins[ref][number] = n.net_name
+        self.refs = defaultdict(set)
+        for ref, pins in self.pins.items():
+            for name in pins.values():
+                if name:
+                    self.refs[name].add(ref)
+
+    def supplies(self, c):
+        pins = self.pins[c.designator]
+        positive = {n for n in pins.values() if self.volts.get(n, 0) > 0}
+        named = {
+            pins[p.number]
+            for p in c.pins
+            if re.fullmatch(r"(?:VDDIO|VCCIO|IOVDD)\d*", p.name, re.IGNORECASE)
+        }
+        if not named:
+            named = {
+                pins[p.number]
+                for p in c.pins
+                if re.fullmatch(r"(?:VDD|VCC|VIN|V\+)\d*", p.name, re.IGNORECASE)
+            }
+        return positive & named if named else positive
+
+    def pullup_rail(self, net):
+        domains = set()
+        for ref in self.refs[net]:
+            c = self.parts[ref]
+            if c.role in {"mcu", "ic", "sensor"}:
+                domains.update(self.supplies(c))
+        choices = domains or {n for n, v in self.volts.items() if v > 0}
+        return next(iter(choices)) if len(choices) == 1 else None
+
+    def driven(self, rail):
+        refs = self.refs[rail.net_name]
+        if rail.source_designator in refs or any(
+            self.parts[r].role in {"connector", "power"} for r in refs
+        ):
+            return True
+        # A buck's regulated rail starts on the far side of the output inductor.
+        source_pins = self.pins.get(rail.source_designator, {})
+        for ref in refs:
+            if self.parts[ref].role == "passive" and re.fullmatch(
+                r"(?:L|FB)\d+", ref, re.IGNORECASE
+            ):
+                upstream = {
+                    n
+                    for n in self.pins[ref].values()
+                    if n and n != rail.net_name and self.volts.get(n) != 0
+                }
+                if len(self.pins[ref]) == 2 and upstream.intersection(source_pins.values()):
+                    return True
+        return False
+
+
+def run_electrical_audit(
+    design: CircuitDesign, intentional_inverted_rails: set[str] | None = None
+) -> list[ElectricalFinding]:
+    circuit = Connectivity(design)
+    volts = circuit.volts
+    exempt = set(design.metadata.get("intentional_inverted_rails", [])) | (
+        intentional_inverted_rails or set()
+    )
+    grounds = {r.net_name for r in design.power_rails if r.is_ground}
+    findings = []
+
+    def flag(code, level, refs, nets, msg, hint, fix=False):
+        findings.append(
+            ElectricalFinding(
+                code=code,
+                severity=level,
+                designators=sorted(refs),
+                net_names=list(dict.fromkeys(nets)),
+                message=msg,
+                repair_hint=hint,
+                auto_fixable=fix,
+            )
+        )
+
+    for rail in design.power_rails:
+        refs = circuit.refs[rail.net_name]
+        if rail.nominal_v and not rail.is_ground and not circuit.driven(rail):
+            flag(
+                "E0_UNDRIVEN_RAIL",
+                "P1",
+                refs,
+                [rail.net_name],
+                "Rail has no connected source",
+                "Connect the input or regulator output and declare its designator",
+            )
+
+    for c in design.components:
+        ref = c.designator
+        pins = circuit.pins[ref]
+        connected = [n for n in pins.values() if n]
+        if c.role == "protection" and not any(
+            n in grounds or n.upper() == "GND" for n in connected
+        ):
+            flag(
+                "E5_PROTECTION_NO_GND",
+                "P1",
+                [ref],
+                connected,
+                "Protection return is ungrounded",
+                "Connect the protection reference to ground",
+            )
+        if len(pins) != 2 or len(connected) != 2:
+            continue
+        a, b = connected
+        series = (
+            c.is_series_passive
+            or _resistor(c)
+            or (
+                c.role in ("passive", "other")
+                and (
+                    re.fullmatch(r"(FB|F|L)\d+", ref, re.IGNORECASE)
+                    or re.search(r"ferrite|fuse|磁珠|保险丝", c.name, re.IGNORECASE)
+                )
+            )
+        )
+        if series and a == b:
+            flag(
+                "E2_SERIES_SHORT",
+                "P1",
+                [ref],
+                [a],
+                "Both series terminals share one net",
+                "Restore the intended downstream net",
+            )
+        if a not in volts or b not in volts:
+            continue
+        delta = abs(volts[a] - volts[b])
+        if c.rated_voltage is not None and delta > 0.8 * c.rated_voltage:
+            over = delta > c.rated_voltage
+            flag(
+                "E1_OVERVOLTAGE" if over else "E1_LOW_VOLTAGE_MARGIN",
+                "P0" if over else "P2",
+                [ref],
+                [a, b],
+                f"{delta:g} V across {c.rated_voltage:g} V part",
+                "Select a part with adequate voltage margin",
+            )
+        if c.polarity != "none" and "1" in pins:
+            first = pins["1"]
+            second = next(net for num, net in pins.items() if num != "1")
+            anode, cathode = (first, second) if c.polarity == "pin1_anode" else (second, first)
+            if volts[anode] < volts[cathode]:
+                if any(n in exempt and volts[n] < 0 for n in (anode, cathode)):
+                    flag(
+                        "E6_INVERTED_RAIL_EXEMPT",
+                        "P3",
+                        [ref],
+                        [anode, cathode],
+                        "Intentional inverted rail exemption",
+                        "Documented topology",
+                    )
+                else:
+                    flag(
+                        "E6_REVERSE_POLARITY",
+                        "P0",
+                        [ref],
+                        [anode, cathode],
+                        f"Anode {volts[anode]:g} V below cathode {volts[cathode]:g} V",
+                        "Swap the two pin connections",
+                        True,
+                    )
+
+    for name, refs in sorted(circuit.refs.items()):
+        if name in volts:
+            continue
+        parts = [circuit.parts[r] for r in sorted(refs)]
+        if re.search(r"(?:^|[^A-Z]|I2C)(SDA|SCL)(?:\d*$|[^A-Z])", name.upper()):
+            pulled = any(
+                _resistor(c)
+                and len(circuit.pins[c.designator]) == 2
+                and any(volts.get(n, 0) > 0 for n in circuit.pins[c.designator].values())
+                for c in parts
+            )
+            if not pulled:
+                flag(
+                    "E3_I2C_MISSING_PULLUP",
+                    "P1",
+                    refs,
+                    [name],
+                    "I2C line has no pull-up",
+                    "Add a pull-up resistor to the bus supply; identify the domain before applying",
+                    True,
+                )
+        # A real series resistor or level shifter splits the two signal nets.
+        for low, high in product(
+            (c for c in parts if c.role == "mcu"), (c for c in parts if c.role == "ic")
+        ):
+            lo, hi = circuit.supplies(low), circuit.supplies(high)
+            if len(lo) != 1 or len(hi) != 1:
+                continue
+            vl, vh = volts[next(iter(lo))], volts[next(iter(hi))]
+            if 0.7 * vh > vl + 1e-9:
+                flag(
+                    "E4_LOGIC_LEVEL_MISMATCH",
+                    "P1",
+                    [low.designator, high.designator],
+                    [name],
+                    f"Estimated VIH {0.7 * vh:g} V exceeds MCU domain {vl:g} V",
+                    "Verify VIH or insert a level translator between separate nets",
+                )
+    return findings
