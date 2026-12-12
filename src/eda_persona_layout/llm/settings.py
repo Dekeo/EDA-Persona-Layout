@@ -31,6 +31,7 @@ class AppSettings(Model):
     fallback_models: list[ModelRef] = Field(default_factory=list)
     role_models: RoleRoutingConfig = Field(default_factory=RoleRoutingConfig)
     output_root: str | None = None
+    lceda_edition: Literal["auto", "mainland", "international"] = "auto"
     lceda_path: str | None = None
     auto_open_in_eda: bool = False
     max_repair_rounds: int = Field(default=3, ge=1, le=5)

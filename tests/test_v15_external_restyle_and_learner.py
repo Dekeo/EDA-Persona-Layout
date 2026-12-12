@@ -335,9 +335,14 @@ def test_international_easyeda_pro_discovery_and_terms(tmp_path, monkeypatch):
 
     fake_intl = tmp_path / "easyeda-pro.exe"
     fake_intl.write_text("", encoding="utf-8")
-    monkeypatch.delenv("LCEDA_PRO_PATH", raising=False)
+    fake_cn = tmp_path / "lceda-pro.exe"
+    fake_cn.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LCEDA_PRO_PATH", str(fake_cn))
     monkeypatch.setenv("EASYEDA_PRO_PATH", str(fake_intl))
-    found = discover_lceda_executable()
+    assert discover_lceda_executable("mainland") == str(fake_cn.resolve())
+    assert discover_lceda_executable("international") == str(fake_intl.resolve())
+    monkeypatch.delenv("LCEDA_PRO_PATH", raising=False)
+    found = discover_lceda_executable("auto")
     assert found == str(fake_intl.resolve())
     assert client_edition(found) == "international"
     assert LcedaCliBridge(found, dry_run=True).edition == "international"

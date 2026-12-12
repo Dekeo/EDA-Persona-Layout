@@ -16,40 +16,84 @@ from ..core.units import api_angle_to_file_angle, mm_to_pcb_mil
 _EDITIONS = ("lceda-pro", "easyeda-pro")
 
 
-def discover_lceda_executable() -> str | None:
+def discover_lceda_executable(edition: str = "auto") -> str | None:
     """Find the mainland (lceda-pro) or international (easyeda-pro) client.
 
     Both editions share the same CLI, API and .eprj3 format.
     """
-    for var in ("LCEDA_PRO_PATH", "EASYEDA_PRO_PATH"):
+    if edition not in {"auto", "mainland", "international"}:
+        raise ValueError(f"Unsupported edition: {edition}")
+    env_vars = (
+        ("LCEDA_PRO_PATH",)
+        if edition == "mainland"
+        else ("EASYEDA_PRO_PATH",)
+        if edition == "international"
+        else ("LCEDA_PRO_PATH", "EASYEDA_PRO_PATH")
+    )
+    for var in env_vars:
         override = os.environ.get(var)
         if override and Path(override).is_file():
             return str(Path(override).resolve())
-    for name in _EDITIONS:
+    names = (
+        ("lceda-pro",)
+        if edition == "mainland"
+        else ("easyeda-pro",)
+        if edition == "international"
+        else _EDITIONS
+    )
+    for name in names:
         if found := shutil.which(name):
             return found
     if os.name != "nt":
-        for path in (
-            Path("/Applications/EasyEDA-Pro.app/Contents/MacOS/easyeda-pro"),
-            Path("/Applications/LCEDA-Pro.app/Contents/MacOS/lceda-pro"),
-            Path("/opt/easyeda-pro/easyeda-pro"),
-            Path("/opt/lceda-pro/lceda-pro"),
-        ):
+        candidates = []
+        if edition in {"auto", "international"}:
+            candidates.extend(
+                (
+                    Path("/Applications/EasyEDA-Pro.app/Contents/MacOS/easyeda-pro"),
+                    Path("/opt/easyeda-pro/easyeda-pro"),
+                )
+            )
+        if edition in {"auto", "mainland"}:
+            candidates.extend(
+                (
+                    Path("/Applications/LCEDA-Pro.app/Contents/MacOS/lceda-pro"),
+                    Path("/opt/lceda-pro/lceda-pro"),
+                )
+            )
+        for path in candidates:
             if path.is_file():
                 return str(path)
         return None
+    folders: list[tuple[str, str]] = []
+    if edition in {"auto", "mainland"}:
+        folders.extend(
+            (
+                ("lceda-pro", "lceda-pro.exe"),
+                ("lichuang/lceda-pro", "lceda-pro.exe"),
+                ("Program Files/LCEDA-Pro", "lceda-pro.exe"),
+            )
+        )
+    if edition in {"auto", "international"}:
+        folders.extend(
+            (
+                ("easyeda-pro", "easyeda-pro.exe"),
+                ("Program Files/EasyEDA-Pro", "easyeda-pro.exe"),
+            )
+        )
     for drive in ("C:/", "D:/", "E:/"):
-        for folder, exe in (
-            ("lceda-pro", "lceda-pro.exe"),
-            ("lichuang/lceda-pro", "lceda-pro.exe"),
-            ("Program Files/LCEDA-Pro", "lceda-pro.exe"),
-            ("easyeda-pro", "easyeda-pro.exe"),
-            ("Program Files/EasyEDA-Pro", "easyeda-pro.exe"),
-        ):
+        for folder, exe in folders:
             path = Path(drive, folder, exe)
             if path.is_file():
                 return str(path)
     return None
+
+
+def discover_lceda_editions() -> dict[str, str | None]:
+    """Probe both mainland and international installations independently."""
+    return {
+        "mainland": discover_lceda_executable("mainland"),
+        "international": discover_lceda_executable("international"),
+    }
 
 
 def client_edition(executable: str | None) -> str:

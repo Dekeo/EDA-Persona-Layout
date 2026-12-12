@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import shutil
 import time
 import zipfile
@@ -18,7 +19,12 @@ from ..agents.architect import design_context
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
 from ..core.models import CircuitDesign
-from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.cli_bridge import (
+    LcedaCliBridge,
+    client_edition,
+    discover_lceda_editions,
+    discover_lceda_executable,
+)
 from ..eda.eprj3 import Eprj3IO
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
@@ -154,7 +160,7 @@ def _personal(body):
     return style.effective(body.get("once"))
 
 
-def _style_request(method, path, body, *, default_restyle_dir=None):
+def _style_request(method, path, body, *, default_restyle_dir=None, bridge=None):
     if method == "PUT" and path == "/api/style/personal":
         return edit_personal(body["preferences"]).payload()
     if method != "POST":
@@ -178,7 +184,9 @@ def _style_request(method, path, body, *, default_restyle_dir=None):
         )
         if not isinstance(preserve, bool) or not out_dir or not body.get("source_path"):
             raise ValueError("请检查输入、输出路径及保留网名开关")
-        return restyle_project(body["source_path"], out_dir, profile, preserve_net_names=preserve)
+        return restyle_project(
+            body["source_path"], out_dir, profile, preserve_net_names=preserve, bridge=bridge
+        )
     if path == "/api/style/learn-from-edit":
         return learn_from_edit(body["generated_dir"], body["edited_dir"])
     if path == "/api/style/learn-apply":
@@ -243,6 +251,11 @@ def create_server(
 
     restore(output_directory(settings_manager.load().output_root, root))
 
+    def resolve_lceda(settings):
+        if settings.lceda_path and Path(settings.lceda_path).is_file():
+            return settings.lceda_path
+        return discover_lceda_executable(settings.lceda_edition)
+
     def settings_payload(settings):
         store = manager.load()
         catalog = []
@@ -256,11 +269,15 @@ def create_server(
                     "models": list(dict.fromkeys(cfg.redact(m) for m in (cfg.model, *cfg.models))),
                 }
             )
+        detected = discover_lceda_editions()
+        resolved = resolve_lceda(settings)
         return {
             "settings": settings.model_dump(),
             "default_output_root": str(root),
             "effective_output_root": str(output_directory(settings.output_root, root)),
             "model_catalog": catalog,
+            "detected_editions": {k: bool(v) for k, v in detected.items()},
+            "active_lceda_edition": client_edition(resolved) if resolved else None,
         }
 
     def workflow_for(body, mode, settings):
@@ -296,7 +313,7 @@ def create_server(
             if mode != "mock"
             else [],
             role_clients=advisors,
-            lceda_path=settings.lceda_path or None,
+            lceda_path=resolve_lceda(settings),
         )
 
     def choose_folder(initial):
@@ -316,7 +333,7 @@ def create_server(
     def open_index(index, settings):
         if not published_file(index):
             return False
-        bridge = LcedaCliBridge(executable=settings.lceda_path, dry_run=False)
+        bridge = LcedaCliBridge(executable=resolve_lceda(settings), dry_run=False)
         return bridge.run_command(bridge.build_open_project_cmd(index)).ok
 
     def collect_delivery(result, folder, settings):
@@ -473,12 +490,18 @@ def create_server(
                         roles[name] = active.redact(f"{active.name} / {active.model}")
                     else:
                         roles[name] = "跟随激活供应商" if name == "architect" else "确定性算法"
+                resolved_eda = resolve_lceda(settings)
                 return self.send_data(
                     {
                         "version": __version__,
-                        "lceda_available": Path(settings.lceda_path).is_file()
-                        if settings.lceda_path
-                        else discover_lceda_executable() is not None,
+                        "lceda_available": resolved_eda is not None,
+                        "lceda_edition": settings.lceda_edition,
+                        "active_lceda_edition": client_edition(resolved_eda)
+                        if resolved_eda
+                        else None,
+                        "detected_editions": {
+                            k: bool(v) for k, v in discover_lceda_editions().items()
+                        },
                         "effective_output_root": str(output_directory(settings.output_root, root)),
                         "execution_mode": settings.execution_mode,
                         "desktop_mode": pick_directory is not None,
@@ -554,17 +577,27 @@ def create_server(
             if path.startswith("/api/style/") or path == "/api/restyle":
                 try:
                     token = uuid4().hex[:12]
+                    settings = settings_manager.load()
                     default_dir = (
-                        output_directory(
-                            settings_manager.load().output_root, root, require_writable=True
-                        )
+                        output_directory(settings.output_root, root, require_writable=True)
                         / "restyle"
                         / token
                         if path == "/api/restyle"
                         else None
                     )
+                    restyle_bridge = None
+                    if (
+                        path == "/api/restyle"
+                        and os.getenv("EDA_PERSONA_OFFLINE_ONLY") != "1"
+                        and (exe := resolve_lceda(settings))
+                    ):
+                        restyle_bridge = LcedaCliBridge(exe, dry_run=False)
                     payload = _style_request(
-                        self.command, path, body, default_restyle_dir=default_dir
+                        self.command,
+                        path,
+                        body,
+                        default_restyle_dir=default_dir,
+                        bridge=restyle_bridge,
                     )
                     if path == "/api/restyle":
                         project = Path(payload["project_path"]).parent
@@ -613,7 +646,7 @@ def create_server(
                     return self.send_data({"error": "工程文件已变更"}, status=403)
                 try:
                     folder = export_mfg(
-                        project / f"{project.name}.eprj3", settings_manager.load().lceda_path
+                        project / f"{project.name}.eprj3", resolve_lceda(settings_manager.load())
                     )
                 except ValueError as exc:
                     return self.send_data({"error": str(exc)}, status=422)
