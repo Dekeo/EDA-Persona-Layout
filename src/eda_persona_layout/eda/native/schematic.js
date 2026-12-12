@@ -17,6 +17,8 @@ function clear(a,b,net) {
 }
 function line(a,b,net) {
     if (a[0]===b[0] && a[1]===b[1]) return;
+    if (![a,b].every(([x,y])=>x>=10 && x<=1160 && y>=10 && y<=815 && (x<465 || y>190)))
+        throw Error('Wire outside A4 drawing area: '+net);
     wires.push({net,x:a[0],y:a[1],endX:b[0],endY:b[1]});
 }
 const ids = new Map();
@@ -24,15 +26,17 @@ for (const p of input.parts) {
     if (p.device.libraryUuid==='project') {
         const placed=await eda.sch_SourcePrimitiveComponent.add({...input.identity,
             libraryUuid:'project', name:p.catalogName, x:p.x,y:p.y,rotation:p.rotation,designator:p.ref,
-            properties:{'Value':p.value,'Supplier Part':p.lcsc,'Name':p.value || p.name}});
+            properties:{...p.catalogProperties,'Supplier Part':p.lcsc}});
         if (!placed.ok) throw Error(p.ref+': '+JSON.stringify(placed.error));
         ids.set(p.ref,placed.value.primitiveId);
     } else {
         const item = await components.create(p.device, p.x, p.y, undefined, p.rotation, false, true, true);
         if (!item) throw Error('Cannot place ' + p.ref);
         const id = item.getState_PrimitiveId();
-        if (!await components.modify(id, {designator:p.ref, name:p.value || p.name, supplierId:p.lcsc,
-                                          otherProperty:{Value:p.value}})) throw Error('Cannot label ' + p.ref);
+        // Keep the supplier's canonical Value (including Ω) and Name expression.
+        // Functional names and the requested value remain in the domain model.
+        if (!await components.modify(id, {designator:p.ref, supplierId:p.lcsc}))
+            throw Error('Cannot label ' + p.ref);
         ids.set(p.ref,id);
     }
 }
@@ -51,28 +55,47 @@ for (const p of input.parts) {
         const endX = x + dx * p.stub, endY = y + dy * p.stub;
         const tip=[endX,endY];
         line([x,y],tip,net);
-        if (flags.has(net)) rails.push({net,tip,dx,dy,stub:p.stub});
+        if (flags.has(net)) rails.push({net,tip,dx,dy,stub:p.stub,ref:p.ref});
         else {
             if (!tips.has(net)) tips.set(net,[]);
             tips.get(net).push({tip,module:p.module,ref:p.ref});
         }
     }
 }
-for (const {net,tip,dx,dy,stub} of rails) {
+// Join adjacent, collinear power stubs on one symbol before placing a single flag.
+const branches = [];
+for (const pin of rails) {
+    const {ref,net,tip,dx,dy}=pin;
+    const axis=dx ? 1 : 0;
+    const neighbor=branches.find(p=>p.ref===ref && p.net===net && p.dx===dx && p.dy===dy &&
+        p.tip[1-axis]===tip[1-axis] && Math.abs(p.tip[axis]-tip[axis])<=35 && clear(p.tip,tip,net));
+    if (neighbor) line(neighbor.tip,tip,net);
+    else branches.push(pin);
+}
+for (const {net,tip,dx,dy,stub} of branches) {
     const sign = flags.get(net)==='Ground' ? -1 : 1;
-    let end=tip;
-    if (dy!==sign) {
-        for (const offset of (dx ? [0,dx*stub/2,dx*stub] : [stub,-stub])) {
-            const bend=[tip[0]+offset,tip[1]];
-            const next=[bend[0],bend[1]+sign*Math.min(10,stub)];
-            if (!clear(tip,bend,net) || !clear(bend,next,net)) continue;
-            line(tip,bend,net);
-            line(bend,next,net);
-            end=next;
-            break;
-        }
+    const half=Math.max(12,net.length*4);
+    const offsets=dx ? [0,dx*35,dx*25,dx*15,dx*10] : [0,15,-15,30,-30];
+    let choice;
+    for (const offset of offsets) {
+        const bend=[tip[0]+offset,tip[1]];
+        const next=[bend[0],bend[1]+(dy===sign ? 0 : sign*Math.min(10,stub))];
+        const [x,y]=next;
+        if (x-half<10 || x+half>1160 || y<40 || y>785 || (x+half>=465 && y<=220)) continue;
+        if (!clear(tip,bend,net) || !clear(bend,next,net)) continue;
+        const collision=flagEnds.some(f=>Math.abs(x-f.end[0])<half+f.half+3 &&
+            Math.abs(y+sign*13-f.end[1]-f.sign*13)<28);
+        if (!choice || !collision) choice={bend,next};
+        if (!collision) break;
     }
-    flagEnds.push({net,end});
+    // Opposing power/ground flags one pitch apart may have no free vertical elbow.
+    // The already connected horizontal stub remains a valid attachment point.
+    if (!choice && tip[0]-half>=10 && tip[0]+half<=1160 && tip[1]>=40 && tip[1]<=785 &&
+        (tip[0]+half<465 || tip[1]>220)) choice={bend:tip,next:tip};
+    if (!choice) throw Error('No safe A4 power flag for '+net+' at '+tip);
+    line(tip,choice.bend,net);
+    line(choice.bend,choice.next,net);
+    flagEnds.push({net,end:choice.next,half,sign});
 }
 for (const [net,pins] of tips) {
     if (pins.length!==2 || pins[0].module!==pins[1].module || pins[0].ref===pins[1].ref) continue;

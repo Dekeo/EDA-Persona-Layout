@@ -4,6 +4,8 @@ import re
 from collections import defaultdict
 from copy import deepcopy
 
+from ..core.passives import passive_kind, passive_value
+
 _ROLES = {
     "resistor": "passive",
     "capacitor": "passive",
@@ -62,6 +64,9 @@ def _normalize_part(part):
     if "designator" in part:
         part["designator"] = _ref(part["designator"])
     role = str(part.get("role", "other")).strip().lower()
+    if not str(part.get("value") or "").strip():
+        ref, name = str(part.get("designator", "")), str(part.get("name", ""))
+        part["value"] = passive_value(passive_kind(ref, name, role), name)
     role = part["role"] = _ROLES.get(role, role)
     if role == "mounting_hole":
         part.update(name="M3 mounting hole", package="NPTH-3.2", pins=[])
@@ -82,7 +87,50 @@ def _normalize_part(part):
                 pin.setdefault("name", pin["number"])
 
 
-def _normalize_nets(nets, pin_nodes):
+def _short_references(parts):
+    """Reserve existing numbers before assigning the first unused number per family."""
+    aliases = {"LED": "D", "RES": "R", "CAP": "C", "IND": "L", "IC": "U"}
+    refs = {
+        _ref(p["designator"]): p
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("designator"), str)
+    }
+    used = {r.upper() for r in refs}
+    renamed = {}
+    for ref, part in refs.items():
+        if re.fullmatch(r"[A-Za-z]{1,3}\d+", ref):
+            continue
+        role = str(part.get("role", "")).lower()
+        match = re.match(r"(LED|RES|CAP|IND|IC|SW|TP|[RCLDUQJH])(?=[_\d-])", ref.upper())
+        kind = passive_kind(ref, str(part.get("name", "")), role)
+        prefix = (
+            aliases.get(match[1], match[1])
+            if match
+            else {
+                "resistor": "R",
+                "capacitor": "C",
+                "inductor": "L",
+                "led": "D",
+                "connector": "J",
+                "button": "SW",
+                "switch": "SW",
+                "ic": "U",
+            }.get(kind or role)
+        )
+        if not prefix and (
+            match := re.match(r"(LED|RES|CAP|IND|IC|SW|TP|[RCLDUQJH])", ref.upper())
+        ):
+            prefix = aliases.get(match[1], match[1])
+        if prefix:
+            index = 1
+            while f"{prefix}{index}" in used:
+                index += 1
+            renamed[ref] = f"{prefix}{index}"
+            used.add(renamed[ref])
+    return renamed
+
+
+def _normalize_nets(nets, pin_nodes, renamed):
     """Supplement missing nodes but retain contradictory declarations for the integrity gate."""
     if nets is None:
         nets = []
@@ -96,11 +144,11 @@ def _normalize_nets(nets, pin_nodes):
         seen.add(name)
         nodes = net.setdefault("nodes", [])
         if isinstance(nodes, list):
-            for pair in nodes:
-                if isinstance(pair, list) and len(pair) == 2:
-                    pair[0] = _ref(pair[0])
-                    if isinstance(pair[1], int):
-                        pair[1] = str(pair[1])
+            for i, pair in enumerate(nodes):
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    ref, pin = _ref(pair[0]), pair[1]
+                    if isinstance(ref, str) and isinstance(pin, (str, int)):
+                        nodes[i] = [renamed.get(ref, ref), str(pin).strip()]
             nodes.extend(node for node in pin_nodes[name] if node not in nodes)
     nets.extend({"net_name": n, "nodes": pins} for n, pins in pin_nodes.items() if n not in seen)
     return nets
@@ -112,10 +160,16 @@ def normalize_plan(raw):
     if not isinstance(parts, list):
         return plan
     pin_nodes = defaultdict(list)
+    renamed = _short_references(parts)
     unique = []
     by_ref = {}
     for part in parts:
         if isinstance(part, dict):
+            raw_ref = _ref(part.get("designator"))
+            if isinstance(raw_ref, str) and raw_ref in renamed:
+                part["designator"] = renamed[raw_ref]
+                if not part.get("name"):
+                    part["name"] = raw_ref
             _normalize_part(part)
             ref = part.get("designator")
             if isinstance(ref, str):
@@ -132,7 +186,7 @@ def normalize_plan(raw):
                             pin_nodes[pin["net"]].append([ref, pin.get("number")])
         unique.append(part)
     plan["components"] = unique
-    nets = plan["nets"] = _normalize_nets(plan.get("nets"), pin_nodes)
+    nets = plan["nets"] = _normalize_nets(plan.get("nets"), pin_nodes, renamed)
     if plan.get("power_rails") is None:
         plan["power_rails"] = []
     rails = plan["power_rails"]
@@ -142,7 +196,9 @@ def normalize_plan(raw):
             if isinstance(rail, dict):
                 declared.append(rail.get("net_name"))
                 if "source_designator" in rail:
-                    rail["source_designator"] = _ref(rail["source_designator"])
+                    source = _ref(rail["source_designator"])
+                    if isinstance(source, str):
+                        rail["source_designator"] = renamed.get(source, source)
         for net in nets:
             name = net.get("net_name") if isinstance(net, dict) else None
             if isinstance(name, str) and name not in declared and (v := _volts(name)) is not None:

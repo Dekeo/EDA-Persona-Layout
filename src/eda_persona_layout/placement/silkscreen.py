@@ -9,7 +9,7 @@ def _function(component):
     if component.role == "button":
         return "SW"
     if component.role == "led":
-        if "done" in name:
+        if "done" in name or "complete" in name or "standby" in name:
             return "DONE"
         if "charg" in name:
             return "CHG"

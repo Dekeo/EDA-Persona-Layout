@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from math import isclose
 
 from ..core.models import CircuitDesign, ComponentSpec, PinDef
+from ..core.passives import PASSIVES, passive_kind, passive_value
 from .cli_bridge import LcedaCliBridge
 
 
@@ -26,6 +27,7 @@ class ResolvedPart:
     # Additional contacts electrically parallel to the original terminal.
     parallel_pins: dict[str, list[str]] = field(default_factory=dict)
     symbol_pins: dict[str, str] = field(default_factory=dict)
+    catalog_properties: dict[str, str] = field(default_factory=dict)
 
 
 def valid_lcsc(value):
@@ -74,6 +76,7 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
     ("C", 1e-8, "0603"): "C57112",
     ("C", 1e-7, "0603"): "C14663",
     ("C", 1e-6, "0603"): "C15849",
+    ("C", 1e-5, "0603"): "C70225",
     ("C", 1e-8, "0805"): "C1710",
     ("C", 1e-7, "0805"): "C49678",
     ("C", 1e-5, "0805"): "C15850",
@@ -142,18 +145,65 @@ _COMMON_LEDS = {
     ("0805", "白"): "C34499",
 }
 
+_BJT = re.compile(r"NPN|PNP|BJT|三极管|MMBT390[46]|2N390[46]|S8[05]50|BC847|BCV47", re.IGNORECASE)
+_MOS = re.compile(
+    r"[NP][- ]?MOS|MOSFET|[NP][- ]?CHANNEL|场效应|AO34\d\d|2N7002|[NP]沟道", re.IGNORECASE
+)
+_OPTICAL = re.compile(
+    r"LED|发光|光电|光敏|光耦|opto|photo[- ]?(?:transistor|diode|coupler)", re.IGNORECASE
+)
+_TRANSISTOR_PINS = {"bjt": set("BCE"), "mosfet": set("GDS")}
+
+
+def _component_kind(c: ComponentSpec) -> str:
+    if kind := passive_kind(c.designator, c.name, c.role):
+        return kind
+    ref = c.designator.upper()
+    if c.role == "connector" or re.match(r"^(?:J|CN|CON)[\d_-]", ref):
+        return "connector"
+    if c.role == "button" or re.match(r"^SW[\d_-]", ref):
+        return "switch"
+    desc = f"{c.name} {c.value}"
+    pins = {_pin_role(p.name, p.number, False) for p in c.pins}
+    if pins == _TRANSISTOR_PINS["bjt"] or _BJT.search(desc):
+        return "bjt"
+    if pins == _TRANSISTOR_PINS["mosfet"] or _MOS.search(desc):
+        return "mosfet"
+    if (
+        c.role == "led"
+        or ref.startswith("LED")
+        or re.search(r"\bLED\b|发光二极管", desc, re.IGNORECASE)
+        and not ref.startswith(("U", "Q"))
+    ):
+        return "led"
+    if ref.startswith("D") or pins == {"A", "K"} or re.search(r"diode|二极管", desc, re.IGNORECASE):
+        return "diode"
+    if c.role in {"power", "ic", "mcu"} or ref.startswith("U"):
+        return "ic"
+    return "other"
+
+
+def _value(c):
+    return c.value.strip() or passive_value(_component_kind(c), c.name)
+
 
 def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
     desc = f"{c.name} {c.package} {c.value}".upper()
     pkg = _size(c.package)
-    if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and c.value:
-        qty = _quantity(c.value)
+    category = _component_kind(c)
+    if category in PASSIVES.values():
+        qty = _quantity(_value(c))
         if qty is not None:
-            kind = c.designator[0].upper()
+            if category == "capacitor" and "X7R" in desc:
+                if pkg == "0603" and isclose(qty, 1e-6):
+                    return "C59782"
+                if pkg == "0805" and isclose(qty, 1e-5):
+                    return "C408142"
             for (k, v, p), code in _COMMON_LCSC_BY_PASSIVE.items():
-                if k == kind and p == pkg and isclose(qty, v, rel_tol=0.02):
+                if PASSIVES[k] == category and p == pkg and isclose(qty, v):
                     return code
-    if c.role == "led":
+        return None
+    if category == "led":
         return _COMMON_LEDS.get((pkg, _color(desc)))
     kind = _connector_kind(c)
     if kind == "typec":
@@ -171,6 +221,11 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
         ("TP4056", "C16581"),
         ("TLC555", "C6986"),
         ("NE555", "C7593"),
+        ("MMBT3904", "C20526"),
+        ("2N3904", "C112667" if "SOT23" in _identity(c.package).upper() else "C2874602"),
+        ("S8050", "C2146"),
+        ("S8550", "C2914406"),
+        ("BC847", "C3027113"),
         ("BCV47", "C182127"),
         ("MSK12C02", "C431540"),
         ("JSTPH2", "C265438"),
@@ -189,7 +244,9 @@ _MODELS = (
     "AMS1117-3.3",
     "1N5819",
     "SS14",
+    "MMBT3904",
     "S8050",
+    "S8550",
     "2N3904",
     "BC847",
     "BCV47",
@@ -205,14 +262,17 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
     if c.role == "mounting_hole":
         return []
     desc = f"{c.name} {c.package} {c.value}".upper()
-    value = c.value.strip().replace("Ω", "").replace("µ", "u").replace("μ", "u")
+    category = _component_kind(c)
+    value = _value(c).replace("Ω", "").replace("µ", "u").replace("μ", "u")
     intl = edition == "international"
     if any(k in desc for k in ("电位器", "POTENTIOMETER", "TRIMMER")):
         en = [f"{c.value} Potentiometer {c.package}".strip(), f"{c.value} Potentiometer".strip()]
         zh = [f"{c.value} 电位器 {c.package}", f"{c.value} 电位器"]
         return list(dict.fromkeys([*en, *zh] if intl else [*zh, *en]))
-    if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and value:
-        if c.designator.startswith("R") and value.isdecimal():
+    if category in PASSIVES.values():
+        if not value:
+            return []
+        if category == "resistor" and value.isdecimal():
             value += "R"
         if "SMD-CAN" in desc:
             en_v = (
@@ -227,7 +287,7 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
             if intl
             else [f"{value} {c.package} 基础", f"{value} {c.package}"]
         )
-    if c.role == "led":
+    if category == "led":
         color = _color(desc)
         size = _size(c.package) or c.package
         term_zh = " ".join(filter(None, (size, color + "光" if color else "", "LED")))
@@ -265,7 +325,9 @@ def _identity(text):
 
 def _quantity(text):
     """Parse a catalogue resistance or capacitance including its engineering prefix."""
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([pnuµμmkKM]?)(?:[rRΩfF]|ohms?)?", str(text).strip())
+    match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*([pnuµμmkKM]?)(?:[rRΩfFhH]|(?i:ohms?))?", str(text).strip()
+    )
     if match is None:
         return None
     scales = {
@@ -284,7 +346,7 @@ def _quantity(text):
 
 
 def _extract_value(attrs: dict, title: str, description: str):
-    for key in ("Value", "Resistance", "Capacitance", "阻值", "容值"):
+    for key in ("Resistance", "Capacitance", "Inductance", "阻值", "容值", "感值", "Value"):
         if (raw := attrs.get(key)) and (qty := _quantity(raw)) is not None:
             return qty
     for text in (description, attrs.get("LCSC Part Name", ""), title):
@@ -292,7 +354,7 @@ def _extract_value(attrs: dict, title: str, description: str):
             continue
         for match in re.finditer(
             r"(?:阻值|容值)[:：]?\s*(\d+(?:\.\d+)?\s*[pnuµμmkKM]?(?:[rRΩfF]))|"
-            r"\b(\d+(?:\.\d+)?\s*[pnuµμmkKM](?:[rRΩfF]|(?=\b))|\d+(?:\.\d+)?\s*[rRΩ])\b",
+            r"\b(\d+(?:\.\d+)?\s*[pnuµμmkKM](?:[rRΩfFhH]|(?=\b))|\d+(?:\.\d+)?\s*[rRΩ])\b",
             str(text),
         ):
             token = match.group(1) or match.group(2)
@@ -314,7 +376,19 @@ def _pin_role(name, number, usb):
         ):
             if re.fullmatch(pattern, name):
                 return role
-    return {"ANODE": "A", "+": "A", "CATHODE": "K", "-": "K", "PAD": "EP"}.get(name, name)
+    return {
+        "ANODE": "A",
+        "+": "A",
+        "CATHODE": "K",
+        "-": "K",
+        "PAD": "EP",
+        "BASE": "B",
+        "COLLECTOR": "C",
+        "EMITTER": "E",
+        "GATE": "G",
+        "DRAIN": "D",
+        "SOURCE": "S",
+    }.get(name, name)
 
 
 def _map_pins(c, numbers, usb, charger):
@@ -355,9 +429,81 @@ def _map_pins(c, numbers, usb, charger):
     return mapped, extras
 
 
+def _passive_matches(c, category, attrs, text, package, title, description):
+    """Require positive family evidence, even for exact IDs and local project devices."""
+    if (
+        _OPTICAL.search(text)
+        or _BJT.search(text)
+        or _MOS.search(text)
+        or re.search(r"diode|二极管|transistor|晶体管", text, re.IGNORECASE)
+    ):
+        return False
+    family = (package + " " + str(attrs.get("3D Model Title", ""))).upper()
+    families = {
+        kind
+        for kind, pattern in (
+            (
+                "resistor",
+                r"resistor|resistance|电阻|阻值|电位器|potentiometer|(?:^|\s)(?:R[01]\d{3}|RES-)",
+            ),
+            ("capacitor", r"capacitor|capacitance|电容|容值|mlcc|(?:^|\s)(?:C[01]\d{3}|CAP-)"),
+            ("inductor", r"inductor|inductance|电感|感值|(?:^|\s)(?:L[01]\d{3}|IND-)"),
+        )
+        if re.search(pattern, text + " " + " ".join(attrs), re.IGNORECASE)
+    }
+    if families != {category}:
+        return False
+    if category == "capacitor":
+        dielectric = re.search(r"\bX[57]R\b", c.name.upper())
+        actual_dielectric = str(attrs.get("Temperature Coefficient", "")).upper()
+        if dielectric and dielectric[0] != actual_dielectric:
+            return False
+        voltage = re.search(r"(\d+(?:\.\d+)?)\s*V\b", c.name, re.IGNORECASE)
+        required = c.rated_voltage or (float(voltage[1]) if voltage else 0)
+        rating = re.match(
+            r"(\d+(?:\.\d+)?)\s*V", str(attrs.get("Voltage Rating", "")), re.IGNORECASE
+        )
+        if required and (not rating or float(rating[1]) < required):
+            return False
+    if "SMD-CAN" in c.package.upper() and not re.search("CAP-SMD|SMD-CAN", family):
+        return False
+    requested = _quantity(_value(c))
+    actual = _extract_value(attrs, title, description)
+    return requested is not None and actual is not None and isclose(requested, actual)
+
+
+def _polarities(text, category):
+    if category == "bjt":
+        patterns = {
+            "NPN": r"NPN|(?:MMBT|2N)3904|S8050|BC847|BCV47",
+            "PNP": r"PNP|(?:MMBT|2N)3906|S8550",
+        }
+    else:
+        patterns = {"N": r"N[- ]?(?:MOS|CHANNEL|沟道)|2N7002", "P": r"P[- ]?(?:MOS|CHANNEL|沟道)"}
+    return {key for key, pattern in patterns.items() if re.search(pattern, text, re.IGNORECASE)}
+
+
+def _transistor_matches(c, category, text, numbers):
+    roles = {_pin_role(name, n, False) for n, name in numbers.items()}
+    requested = {_pin_role(p.name, p.number, False) for p in c.pins}
+    if roles != _TRANSISTOR_PINS[category] or requested != roles or len(numbers) != 3:
+        return False
+    opposite = _MOS if category == "bjt" else _BJT
+    request = f"{c.name} {c.value}"
+    if opposite.search(text) or opposite.search(request) or _OPTICAL.search(text):
+        return False
+    expected, actual = _polarities(request, category), _polarities(text, category)
+    return len(actual) <= 1 and (not expected or expected == actual)
+
+
 def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=False):
     ranked = []
     kind = _connector_kind(c)
+    category = _component_kind(c)
+    request = _identity(c.name + " " + c.package + " " + c.value)
+    model = ""
+    if category not in PASSIVES.values():
+        model = next((_identity(m) for m in _MODELS if _identity(m) in request), "")
     for device in devices:
         attrs = device.get("attributes") or {}
         code = attrs.get("Supplier Part") or device.get("supplierId")
@@ -384,7 +530,9 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         )
         package_match = _identity(c.package) in _identity(package)
         requested_size = _size(c.package)
-        if requested_size and requested_size != _size(package):
+        if requested_size and requested_size != (
+            _size(package) or _size(str(attrs.get("Supplier Footprint", "")))
+        ):
             continue
         requested_ic = re.fullmatch(
             r"(E?SOP|SOIC|TSSOP|QFN|LQFP|DIP|SOT)-?(\d+)(?:-EP)?", c.package.upper()
@@ -402,34 +550,38 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             )
             if not package_match:
                 continue
-        if re.fullmatch(r"[RC]\d+", c.designator):
-            requested = _quantity(c.value)
-            actual = _extract_value(attrs, title, description)
-            if requested is None or (
-                actual is None or not isclose(requested, actual, rel_tol=0.02)
-            ):
-                continue
-            family = str(fp.get("title") or attrs.get("3D Model Title") or package or "").upper()
-            identity = " ".join((title, description, str(attrs.get("LCSC Part Name", "")))).lower()
-            resistive = (
-                family.startswith(("R0", "R1", "RES"))
-                or any(k in attrs for k in ("Resistance", "阻值"))
-                or any(k in identity for k in ("resistor", "电阻", "电位器", "potentiometer"))
+        text = " ".join(
+            str(x)
+            for x in (
+                title,
+                device.get("title", ""),
+                description,
+                package,
+                fp.get("title", ""),
+                sym.get("name", ""),
+                *[
+                    attrs.get(key, "")
+                    for key in (
+                        "Manufacturer Part",
+                        "LCSC Part Name",
+                        "Type",
+                        "type",
+                        "Description",
+                        "3D Model Title",
+                        "Supplier Footprint",
+                        "Package",
+                        "Transistor Type",
+                        "Number",
+                        "Channel Type",
+                        "Designator",
+                    )
+                ],
             )
-            capacitive = (
-                family.startswith(("C0", "C1", "CAP"))
-                or any(k in attrs for k in ("Capacitance", "容值"))
-                or any(k in identity for k in ("capacitor", "电容", "mlcc"))
-            )
-            if (resistive, capacitive) != (
-                c.designator.startswith("R"),
-                c.designator.startswith("C"),
-            ):
-                continue
-            if "SMD-CAN" in c.package.upper() and not any(
-                word in family for word in ("CAP-SMD", "SMD-CAN")
-            ):
-                continue
+        )
+        if category in PASSIVES.values() and not _passive_matches(
+            c, category, attrs, text, package, title, description
+        ):
+            continue
         info = _identity(
             " ".join(
                 str(s)
@@ -441,21 +593,11 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 )
             )
         )
-        request = _identity(c.name + " " + c.package + " " + c.value)
-        model = next((_identity(m) for m in _MODELS if _identity(m) in request), "")
-        if (
-            term == "project-library"
-            and not exact
-            and not (
-                model
-                or re.fullmatch(r"[RC]\d+", c.designator)
-                or c.role in {"power", "ic", "mcu", "connector", "led", "button"}
-            )
-        ):
+        if term == "project-library" and not exact and not model and category == "other":
             continue
         if model and model not in info:
             continue
-        if c.role in {"power", "ic", "mcu"} and not model:
+        if category == "ic" and not model:
             tokens = re.findall(r"[a-zA-Z]+[a-zA-Z0-9-]*\d[a-zA-Z0-9-]*", c.name)
             if "module" in request or "模块" in request:
                 tokens.append(c.package)
@@ -476,11 +618,13 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 )
             ):
                 continue
-        if c.role == "button" and not any(
-            k in info for k in ("switch", "开关", "按键", "msk12", "按钮")
+        if category == "switch" and (
+            _MOS.search(text)
+            or _BJT.search(text)
+            or not any(k in info for k in ("switch", "开关", "按键", "msk12", "按钮"))
         ):
             continue
-        if c.role == "connector":
+        if category == "connector":
             if kind not in {"typec", "usb"} and any(
                 k in info + _identity(package) for k in ("usb", "typec")
             ):
@@ -508,11 +652,18 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 family = ("connector", "连接器", "端子", "header", "usb", "排针", "排母")
             if not any(k in info + _identity(package) for k in family):
                 continue
-        if c.role == "led" and not any(
+        if category == "diode" and (
+            _OPTICAL.search(text)
+            or not (
+                model or re.search(r"diode|二极管|schottky|rectifier|肖特基", text, re.IGNORECASE)
+            )
+        ):
+            continue
+        if category == "led" and not any(
             k in info + _identity(package) for k in ("led", "发光", "红光", "绿光", "蓝光")
         ):
             continue
-        if c.role == "led":
+        if category == "led":
             color = _color(f"{c.name} {c.value}")
             actual_color = str(
                 attrs.get("Illumination Color")
@@ -529,12 +680,15 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             continue
         usb = kind == "typec"
         charger = "tp4056" in request
-        polar = c.role == "led" or (
-            c.designator.startswith("D")
+        transistor = category in _TRANSISTOR_PINS
+        if transistor and not _transistor_matches(c, category, text, numbers):
+            continue
+        polar = category == "led" or (
+            category == "diode"
             and any(_pin_role(p.name, p.number, False) in {"A", "K"} for p in c.pins)
         )
         mapping = (None, {})
-        if usb or charger or polar:
+        if usb or charger or polar or transistor:
             mapping = _map_pins(c, numbers, usb, charger)
             if mapping is None:
                 continue
@@ -590,6 +744,7 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                     remap or {},
                     parallel,
                     numbers if remap else {},
+                    {k: attrs[k] for k in ("Name", "Value") if attrs.get(k)},
                 ),
             )
         )
@@ -763,6 +918,8 @@ def resolve_parts(
     edition = getattr(session, "edition", "mainland")
     terms = {}
     for c in parts:
+        if not c.value.strip():
+            c.value = _value(c)
         words = [word[:250].strip() for word in search_terms(c, edition=edition) if word.strip()]
         if words and edition != "international":
             basic = words[0].removesuffix(" 基础") + " 基础"
@@ -794,16 +951,24 @@ def resolve_parts(
     )
     if need_library and not library:
         raise ValueError("LCSC system library unavailable")
-    ids = list(
-        dict.fromkeys(
-            c.lcsc_part for c in parts if c.designator not in found and valid_lcsc(c.lcsc_part)
+    pending = [c for c in parts if c.designator not in found]
+    ids = list(dict.fromkeys(c.lcsc_part for c in pending if valid_lcsc(c.lcsc_part)))
+    if edition == "international":
+        # International keyword search also returns unrelated package-only matches.
+        ids = list(
+            dict.fromkeys([*ids, *(code for c in pending if (code := _suggested_lcsc_id(c)))])
         )
-    )
     if ids:
         rows = session.invoke(_EXACT, {"ids": ids, "library": library})
-        for c in parts:
+        for c in pending:
             if item := select_candidate(c, rows, library, "getByLcscIds", exact=True):
                 found[c.designator] = item
+            elif (code := _suggested_lcsc_id(c)) in ids:
+                proxy = c.model_copy(update={"lcsc_part": code})
+                if item := select_candidate(
+                    proxy, rows, library, "getByLcscIds", exact=True, fallback=True
+                ):
+                    found[c.designator] = item
     for wide in (False, True):
         pending = [c for c in parts if c.designator not in found]
         queries = {
@@ -827,8 +992,25 @@ def resolve_parts(
                     found[c.designator] = match
                     break
     still_missing = [c for c in parts if c.designator not in found]
+    # On new layouts only, allow a preferred (unpinned) 0603 MLCC to grow one
+    # size when the 16 V X7R rating cannot be satisfied. Never relax the category,
+    # capacitance, dielectric or voltage, and let placement use the real footprint.
+    alternatives = {}
+    for c in still_missing:
+        if (
+            _component_kind(c) == "capacitor"
+            and c.package == "0603"
+            and not c.lcsc_part
+            and "X7R" in c.name.upper()
+            and design.metadata.get("bom_recommendations", {}).get(c.designator, {}).get("package")
+            == "0603"
+            and isclose(_quantity(c.value) or 0, 1e-5)
+        ):
+            alternatives[c.designator] = c.model_copy(update={"package": "0805"})
     suggested = {
-        c.designator: code for c in still_missing if (code := _suggested_lcsc_id(c)) is not None
+        c.designator: code
+        for c in still_missing
+        if (code := _suggested_lcsc_id(alternatives.get(c.designator, c))) is not None
     }
     if suggested:
         rows = session.invoke(
@@ -838,11 +1020,17 @@ def resolve_parts(
             code = suggested.get(c.designator)
             if not code:
                 continue
-            proxy = c.model_copy(update={"lcsc_part": code})
+            proxy = alternatives.get(c.designator, c).model_copy(update={"lcsc_part": code})
             if item := select_candidate(
                 proxy, rows, library, "getByLcscIds", exact=True, fallback=True
             ):
                 found[c.designator] = item
+                if c.designator in alternatives:
+                    design.metadata.setdefault("package_changes", {})[c.designator] = {
+                        "requested": c.package,
+                        "selected": proxy.package,
+                        "reason": c.name,
+                    }
     for c in parts:
         verified = found.get(c.designator)
         c.lcsc_part = verified.lcsc_id if verified else None

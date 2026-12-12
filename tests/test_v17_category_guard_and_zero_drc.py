@@ -1,0 +1,312 @@
+"""Offline regressions for semantic references, catalogue identity and two-layer repairs."""
+
+import itertools
+
+import pytest
+
+from eda_persona_layout.agents.normalization import normalize_plan
+from eda_persona_layout.agents.schemas import ArchitecturePlan
+from eda_persona_layout.core.models import BoardOutline, CircuitDesign
+from eda_persona_layout.eda import lcsc_resolver as resolver
+from eda_persona_layout.eda.native_builder import (
+    _connection_targets,
+    _position_wire_names,
+    _write_routes,
+)
+from eda_persona_layout.placement import autorouter as router
+from eda_persona_layout.placement.autorouter import Pad, RoutingResult, TrackSegment
+
+
+def part(ref, name, pins="12", role="passive", package="0603"):
+    return {
+        "designator": ref,
+        "name": name,
+        "value": "",
+        "role": role,
+        "package": package,
+        "pins": [{"number": i, "name": label, "net": f"N{i}"} for i, label in enumerate(pins, 1)],
+    }
+
+
+def circuit(*parts):
+    return ArchitecturePlan.model_validate(
+        normalize_plan(
+            {
+                "project_name": "Fixture",
+                "board": {"width_mm": 24, "height_mm": 20},
+                "components": list(parts),
+            }
+        )
+    ).to_design()
+
+
+def candidate(title, package, pins, code="C1234", **attrs):
+    return {
+        "uuid": "dev",
+        "symbol": {"uuid": "sym"},
+        "footprint": {"uuid": "fp", "title": package},
+        "displayTitle": title,
+        "attributes": {"Supplier Part": code, **attrs},
+        "pins": [{"pinNumber": str(i), "pinName": p} for i, p in enumerate(pins, 1)],
+    }
+
+
+def test_normalization_preserves_existing_references_and_topology():
+    parts = [
+        part("R_CC1", "CC1 sink resistor 5.1k"),
+        part("R_LED_CHG", "LED current resistor 330R"),
+        part("C_BULK", "VLOAD bulk capacitor 10uF 16V X7R"),
+        part("C_TIMING", "Timing capacitor 100nF 50V X7R"),
+        part("D_CHG", "Charge LED", "AK", "led"),
+        part("LED_1", "LED", "AK", "led"),
+        part("L_OUT", "Power inductor 4.7 µH"),
+        part("R1", "Resistor 1k"),
+    ]
+    raw = {
+        "project_name": "test",
+        "board": {"width_mm": 20, "height_mm": 20},
+        "components": parts,
+        "nets": [{"net_name": "N1", "nodes": [("R_CC1", 1), ["C_BULK", "1"]]}],
+        "power_rails": [{"net_name": "N1", "nominal_v": 3, "source_designator": "LED_1"}],
+    }
+    data = normalize_plan(raw)
+    assert data == normalize_plan(data)
+    assert parts[0]["designator"] == "R_CC1" and parts[0]["value"] == ""
+    d = ArchitecturePlan.model_validate(data)
+    assert not d.validate_integrity()
+    assert [(c.designator, c.value) for c in d.components] == [
+        ("R2", "5.1k"),
+        ("R3", "330R"),
+        ("C1", "10uF"),
+        ("C2", "100nF"),
+        ("D1", ""),
+        ("D2", ""),
+        ("L1", "4.7µH"),
+        ("R1", "1k"),
+    ]
+    assert d.components[1].name == parts[1]["name"]
+    assert d.power_rails[0].source_designator == "D2"
+    assert d.nets[0].nodes[:2] == [("R2", "1"), ("C1", "1")]
+
+
+@pytest.mark.parametrize(
+    "ref,name,kind,value,code",
+    [
+        ("R_CC1", "CC1 sink resistor 5.1k", "resistor", "5.1k", "C23186"),
+        ("R_LED_CHG", "LED current resistor 330R", "resistor", "330R", "C23138"),
+        ("C_BULK", "VLOAD bulk capacitor 10uF", "capacitor", "10uF", "C70225"),
+        ("C_CTRL", "Control bypass capacitor 100nF 50V X7R", "capacitor", "100nF", "C14663"),
+    ],
+)
+def test_direct_catalogue_uses_name_and_ref_even_for_exact_ids(ref, name, kind, value, code):
+    c = circuit(part(ref, name)).components[0]
+    c.designator, c.value = ref, ""
+    assert resolver._component_kind(c) == kind
+    assert resolver._suggested_lcsc_id(c) == code
+    assert resolver.search_terms(c, edition="international") == [value + " 0603"]
+    package = ref[0] + "0603"
+    for text in (
+        "发光二极管",
+        "光敏三极管",
+        "LED",
+        "photodiode",
+        "opto",
+        "phototransistor",
+        "MOSFET",
+        "capacitor" if kind == "resistor" else "resistor",
+    ):
+        bad = candidate(text, package, "12", Value=value)
+        c.lcsc_part = "C1234"
+        assert resolver.select_candidate(c, [bad], "project", "project-library", exact=True) is None
+        assert resolver.select_candidate(c, [bad], "library", "0603", fallback=True) is None
+    good = candidate(
+        kind,
+        package,
+        "12",
+        code,
+        Value=value,
+        **{"Temperature Coefficient": "X7R", "Voltage Rating": "50V"},
+    )
+    assert resolver.select_candidate(c, [good], "library", "search").lcsc_id == code
+    assert not resolver.select_candidate(
+        c, [candidate(kind, package, "12", Value="47")], "lib", "search"
+    )
+
+
+@pytest.mark.parametrize(
+    "name,pins,actual,polarity,wrong",
+    [
+        ("NPN LED driver MMBT3904", "BEC", "EBC", "NPN", "PNP"),
+        ("S8050", "BCE", "BEC", "NPN", "PNP"),
+        ("BC847", "BCE", "EBC", "NPN", "PNP"),
+        ("S8550", "BCE", "CBE", "PNP", "NPN"),
+        ("2N3904", "BEC", "CBE", "NPN", "PNP"),
+        ("NMOS", "GDS", "SGD", "N-Channel", "P-Channel"),
+        ("PMOS", "GDS", "GSD", "P-Channel", "N-Channel"),
+    ],
+)
+def test_transistor_family_polarity_and_pin_permutation(name, pins, actual, polarity, wrong):
+    d = circuit(part("Q1", name, pins, "analog", "SOT-23"))
+    c = d.components[0]
+    bjt = "B" in pins
+    assert resolver._component_kind(c) == ("bjt" if bjt else "mosfet")
+    opposite = ["P-MOSFET AO3423", "2N7002 N-channel", "场效应管"] if bjt else ["NPN", "PNP", "BJT"]
+    for title in [wrong, *opposite]:
+        row = candidate(name + " " + title, "SOT-23", actual)
+        assert resolver.select_candidate(c, [row], "lib", "Q") is None
+    row = candidate(name + " " + polarity, "SOT-23", "GSD" if bjt else "BEC")
+    assert resolver.select_candidate(c, [row], "lib", "Q") is None
+    code = resolver._suggested_lcsc_id(c) or "C1234"
+    title = name.split()[-1] + " " + polarity
+    hit = resolver.select_candidate(c, [candidate(title, "SOT-23", actual, code)], "lib", "Q")
+    assert hit.pin_remap == {str(i): str(actual.index(p) + 1) for i, p in enumerate(pins, 1)}
+    resolver.apply_pin_remaps(d, {"Q1": hit})
+    assert not d.validate_integrity()
+    assert {p.name: p.net for p in c.pins} == {p: f"N{i}" for i, p in enumerate(pins, 1)}
+
+
+def board():
+    return CircuitDesign(
+        project_name="Routing",
+        board=BoardOutline(width_mm=24, height_mm=20),
+        components=[],
+        nets=[],
+    )
+
+
+def test_pass_two_rips_up_blocker_and_routes_esop(monkeypatch):
+    d = board()
+    pads = [
+        Pad(
+            "U1",
+            str(i),
+            net,
+            (9 + 1.27 * (i - 1 if i <= 4 else 8 - i), 7 if i <= 4 else 13),
+            0.6,
+            1.2,
+            (1,),
+        )
+        for i, net in enumerate(["GND", "PROG", "GND", "VBUS", None, None, None, "VBUS"], 1)
+    ]
+    pads.extend(
+        [
+            Pad("U1", "9", "GND", (10.9, 10), 3.3, 2.4, (1,)),
+            Pad("R1", "1", "PROG", (10, 2), 0.8, 0.8, (1,)),
+            Pad("J1", "1", "BLOCK", (4, 5.9), 0.8, 0.8, (1,)),
+            Pad("J2", "1", "BLOCK", (17, 5.9), 0.8, 0.8, (1,)),
+        ]
+    )
+    # A prior local route boxes in PROG. Rip it up and route its endpoints again.
+    ring = [(9.55, 5.9), (11, 5.9), (11, 8.1), (9.55, 8.1), (9.55, 5.9)]
+    old = RoutingResult(
+        tracks=[TrackSegment("BLOCK", 1, a, b, 0.2) for a, b in itertools.pairwise(ring)],
+        unrouted_pairs=[("PROG", "U1.2", "R1.1"), ("VBUS", "U1.8", "U1.4")],
+    )
+    search = router._search
+    costs = []
+
+    def record(*args):
+        costs.append(args[5])
+        return search(*args)
+
+    monkeypatch.setattr(router, "_search", record)
+    route = router._retry(d, pads, old, 0.25, True, ["PROG", "VBUS"])
+    assert not route.unrouted_pairs and {"PROG", "VBUS", "BLOCK"} <= set(route.routed_nets)
+    assert costs and max(costs) < 24 and not set(old.tracks).intersection(route.tracks)
+    assert router.route_board(d, pads).unrouted_pairs == []
+
+
+def test_ground_stitch_reaches_main_bottom_region():
+    d = board()
+    pads = [
+        Pad("U2", "1", "GND", (10, 10), 1, 1, (1,)),
+        Pad("J1", "1", "GND", (3, 3), 1, 1, (1, 2)),
+    ]
+    ring = [(6, 6), (14, 6), (14, 14), (6, 14), (6, 6)]
+    seed = RoutingResult(
+        tracks=[TrackSegment("BUS", 1, a, b, 0.25) for a, b in itertools.pairwise(ring)]
+    )
+    result = router._route(d, pads, 0.25, True, seed=seed, selected={"GND"})
+    assert result.unrouted_pairs == [] and len(result.vias) == 1
+    via = result.vias[0]
+    assert all(6.6 < x < 13.4 for x in via.center)
+    assert any(t.start == pads[0].center and t.net == "GND" for t in result.tracks)
+    # A later bottom trace isolates this via. A legal second via must land outside the island.
+    x, y = via.center
+    box = [(x - 1, y - 1), (x + 1, y - 1), (x + 1, y + 1), (x - 1, y + 1), (x - 1, y - 1)]
+    result.tracks.extend(TrackSegment("CTRL", 2, a, b, 0.2) for a, b in itertools.pairwise(box))
+    repaired = router._check_stitches(d, pads, result)
+    assert not repaired.unrouted_pairs and len(repaired.vias) == 2
+    assert max(abs(a - b) for a, b in zip(repaired.vias[-1].center, via.center)) > 1.5
+
+
+def test_official_report_targets_and_repair():
+    pads = [
+        Pad("U2", "1", "GND", (12, 10), 1, 1, (1,)),
+        Pad("U1", "3", "GND", (5, 6), 1, 1, (1,)),
+        Pad("R3", "1", "PROG", (6, 3), 0.8, 0.8, (1,)),
+        Pad("U1", "2", "PROG", (17, 3), 0.8, 0.8, (1,)),
+    ]
+    report = {
+        "pcb_drc": [
+            {
+                "name": "Connection Error",
+                "list": [
+                    {
+                        "name": "GND",
+                        "list": [
+                            {"net": "GND", "obj1": {"suffix": "(GND): U2_1"}},
+                            {"net": "PROG", "pos": {"x": 17 / 0.254, "y": 3 / 0.254}},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    route = RoutingResult()
+    targets = _connection_targets(report, pads, route)
+    assert targets == [pads[0], pads[3]]
+    repaired = router.repair_connections(board(), pads, route, targets)
+    assert not repaired.unrouted_pairs and repaired.routed_nets == ["PROG"]
+    assert repaired.vias and any(t.net == "GND" for t in repaired.tracks)
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def invoke(self, script, payload, timeout):
+            self.calls.append(payload)
+            if len(self.calls) == 3:
+                return {"pcb_warnings": [], "silkscreen": {}}
+            assert "rebuildAllCopperRegions" in script and "pcb_Drc.check" in script
+            first = len(self.calls) == 1
+            return {
+                "pcb_drc": report["pcb_drc"] if first else [],
+                "ratline_count": 2 if first else 0,
+                "pour_layers": [1, 2],
+                "pcb_warnings": [],
+            }
+
+    session = Session()
+    final, actual = _write_routes(session, {}, board(), pads, route, lambda _: None)
+    assert session.calls[1]["replace"] == {"layers": [1, 2]}
+    assert final.vias and session.calls[1]["vias"]
+    assert actual["pcb_drc"] == [] and actual["ratline_count"] == 0
+    assert actual["connection_repairs"][0]["ratline_count"] == 2
+
+
+def test_adjacent_signal_labels_stay_on_the_wire_and_alternate():
+    attrs = [{"key": "NET", "value": name, "parentId": name} for name in ("CTRL", "TIMING")]
+    lines = [
+        {"lineGroup": a["value"], "startX": 500, "endX": 520, "startY": y, "endY": y}
+        for a, y in zip(attrs, (510, 500))
+    ]
+
+    class Sheet:
+        def active(self, key):
+            return enumerate({"ATTR": attrs, "LINE": lines}.get(key, ()))
+
+    _position_wire_names(Sheet())
+    assert [a["align"] for a in attrs] == ["CENTER_BOTTOM", "CENTER_TOP"]
+    assert [a["y"] for a in attrs] == [510, 500]
+    assert all(500 <= a["x"] <= 520 for a in attrs)

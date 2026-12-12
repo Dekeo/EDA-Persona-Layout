@@ -174,17 +174,19 @@ def _pack_sheet(
     extents: dict[str, tuple[float, float]],
     *,
     native_stubs=False,
+    margin_mm=0,
 ) -> dict[str, BBox]:
     grid = profile.grid_mm
 
     def units(mm: float) -> int:
         return math.ceil(mm / grid - 1e-10)
 
-    width = math.floor(sch_unit_to_mm(A4_SCH_WIDTH_UNITS) / grid)
-    height = math.floor(sch_unit_to_mm(A4_SCH_HEIGHT_UNITS) / grid)
+    margin = units(margin_mm)
+    width = math.floor(sch_unit_to_mm(A4_SCH_WIDTH_UNITS) / grid) - margin * 2
+    height = math.floor(sch_unit_to_mm(A4_SCH_HEIGHT_UNITS) / grid) - margin * 2
     floor = (
         units(sch_unit_to_mm(A4_SCH_HEIGHT_UNITS - A4_TITLE_BLOCK_FORBIDDEN[1]))
-        if profile.avoid_a4_title_block
+        if profile.avoid_a4_title_block or margin
         else 0
     )
     groups: dict[str, list[ComponentSpec]] = defaultdict(list)
@@ -226,6 +228,8 @@ def _pack_sheet(
             left, top = (
                 (across + 1, height - along - 1) if vertical else (along + 1, height - across - 1)
             )
+            left += margin
+            top += margin
             boxes[module] = BBox(
                 min_x=left * grid, max_x=(left + w) * grid, min_y=(top - h) * grid, max_y=top * grid
             )
@@ -307,7 +311,8 @@ def _pack_sheet(
                     if (
                         floor
                         and height - y - h <= floor
-                        and (x + w) * grid >= sch_unit_to_mm(A4_TITLE_BLOCK_FORBIDDEN[0])
+                        and (x + w + 2 * margin) * grid
+                        >= sch_unit_to_mm(A4_TITLE_BLOCK_FORBIDDEN[0])
                     ):
                         continue
                     if any(
@@ -325,6 +330,8 @@ def _pack_sheet(
     if placed := pack(0, []):
         boxes = {}
         for module, x, y, w, h, points in placed:
+            x += margin
+            y -= margin
             boxes[module] = BBox(
                 min_x=x * grid,
                 max_x=(x + w) * grid,
@@ -387,11 +394,13 @@ def _effective_profile(profile, factor):
     )
 
 
-def _place(design, profile, geometry, extents, *, native_stubs=False):
+def _place(design, profile, geometry, extents, *, native_stubs=False, margin_mm=0):
     _group_general(design)
     for factor in (1.0, 0.8, 0.6, 0.4):
         effective = _effective_profile(profile, factor)
-        boxes = _pack_sheet(design, effective, geometry, extents, native_stubs=native_stubs)
+        boxes = _pack_sheet(
+            design, effective, geometry, extents, native_stubs=native_stubs, margin_mm=margin_mm
+        )
         if boxes is not None:
             design.metadata["schematic_spacing_factor"] = factor
             return boxes

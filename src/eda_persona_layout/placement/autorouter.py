@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from itertools import pairwise
 from math import ceil, dist, floor
-from random import Random
 
 from ..core.units import oriented_offset
 
@@ -57,14 +56,14 @@ class RoutingResult:
         return len(self.vias)
 
 
-def _search(start, goal, allowed, via_allowed, tree, via_cost=24, bottom_cost=1.3):
+def _search(start, goal, allowed, via_allowed, tree, via_cost=24, bottom_cost=1.3, limit=60000):
     def estimate(node):
         return abs(node[0] - goal[0]) + abs(node[1] - goal[1]) + via_cost * (node[2] != goal[2])
 
     queue = [(estimate(start), 0, start)]
     costs = {start: 0}
     parent = {}
-    while queue:
+    while queue and len(costs) <= limit:
         _, cost, node = heappop(queue)
         if costs[node] != cost:
             continue
@@ -96,33 +95,7 @@ def _search(start, goal, allowed, via_allowed, tree, via_cost=24, bottom_cost=1.
     return None
 
 
-def route_board(design, pads=None, grid=0.25, *, ground_plane=True):
-    route = _route(design, pads, grid, ground_plane, dense=False)
-    if ground_plane and (
-        route.unrouted_pairs
-        or route.via_count * 100 > design.board.width_mm * design.board.height_mm
-    ):
-        # Dense boards: try fanout order with a wider ground sharing radius.
-        alternate = _route(design, pads, grid, ground_plane, dense=True)
-
-        def score(candidate):
-            return (
-                len(candidate.unrouted_pairs),
-                candidate.via_count,
-                candidate.total_track_length_mm,
-            )
-
-        return min(route, alternate, key=score)
-    return route
-
-
-def _route(design, pads, grid, ground_plane, *, dense):
-    stitch_radius = 5.8 if dense else 4.8
-    if grid not in (0.25, 0.5):
-        raise ValueError("Unsupported routing grid")
-    board = design.board.bbox()
-    rules = design.dfm
-    result = RoutingResult()
+def _routing_pads(design, pads):
     if pads is None and "routing_pads" in design.metadata:
         pads = [Pad(**p) for p in design.metadata["routing_pads"]]
     if pads is None:
@@ -141,6 +114,215 @@ def _route(design, pads, grid, ground_plane, *, dense):
                         (1 if c.layer == "top" else 2,),
                     )
                 )
+    return list(pads)
+
+
+def _score(route):
+    return len(route.unrouted_pairs), route.via_count, route.total_track_length_mm
+
+
+def _main_plane(board, obstacles, ground, spacing, grid):
+    """Largest connected region on the bottom after signal routing (conservative raster)."""
+    xmin, xmax = ceil(board.min_x / grid) + 1, floor(board.max_x / grid)
+    ymin, ymax = ceil(board.min_y / grid) + 1, floor(board.max_y / grid)
+    available = {(x, y) for x in range(xmin, xmax) for y in range(ymin, ymax)}
+    for owner, layers, left, bottom, right, top in obstacles:
+        if owner == ground or 2 not in layers:
+            continue
+        for x in range(ceil((left - spacing) / grid), floor((right + spacing) / grid) + 1):
+            for y in range(ceil((bottom - spacing) / grid), floor((top + spacing) / grid) + 1):
+                available.discard((x, y))
+    largest = set()
+    while len(available) > len(largest):
+        todo = [available.pop()]
+        region = set(todo)
+        while todo:
+            x, y = todo.pop()
+            for point in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if point in available:
+                    available.remove(point)
+                    region.add(point)
+                    todo.append(point)
+        if len(region) > len(largest):
+            largest = region
+    return largest
+
+
+def _check_stitches(design, pads, route, targets=()):
+    grounds = {r.net_name for r in design.power_rails if r.is_ground} | {"GND"}
+    # Check actual vias after the signal pass. An isolated stitch can often reach the
+    # main pour with just a short top-side bridge, avoiding another full ground tree.
+    suspect = [
+        Pad("via", str(i), v.net, v.center, 0, 0, (1,))
+        for i, v in enumerate(route.vias)
+        if v.net in grounds
+    ]
+    if not suspect and not targets:
+        return route
+    patched = _route(
+        design,
+        pads,
+        0.25,
+        True,
+        seed=_without_nets(route, set()),
+        retry=True,
+        selected=grounds,
+        patches=(suspect, targets),
+    )
+    if len(patched.unrouted_pairs) == len(route.unrouted_pairs):
+        return patched
+    # If top copper cages the via, open the bottom plane instead. Rip up only the
+    # signal traces bordering the island, then re-evaluate the resulting pour.
+    failed = {ref for _, ref, _ in patched.unrouted_pairs if ref.startswith("via.")}
+    points = [p.center for p in suspect if f"via.{p.number}" in failed]
+    points.extend(p.center for p in targets)
+    if not points:
+        return patched
+    power = {r.net_name for r in design.power_rails}
+    blockers = {
+        t.net
+        for t in route.tracks
+        if t.layer == 2
+        and t.net not in grounds
+        and any(
+            all(min(a, b) - 1.5 <= q <= max(a, b) + 1.5 for a, b, q in zip(t.start, t.end, p))
+            for p in points
+        )
+    }
+    if not blockers:
+        return patched
+    order = sorted(blockers, key=lambda n: (n not in power, n))
+    for priority in (order, order[::-1]):
+        seed = _without_nets(route, blockers)
+        candidate = _route(
+            design, pads, 0.125, True, seed=seed, retry=True, selected=blockers, priority=priority
+        )
+        if candidate.unrouted_pairs:
+            continue
+        checked = _route(
+            design,
+            pads,
+            0.25,
+            True,
+            seed=candidate,
+            retry=True,
+            selected=grounds,
+            patches=(suspect, []),
+        )
+        if not checked.unrouted_pairs:
+            return checked
+    return patched
+
+
+def repair_connections(design, pads, route, targets, attempt=0):
+    """Rebuild disconnected signal trees and bridge reported ground islands to the plane."""
+    grounds = {r.net_name for r in design.power_rails if r.is_ground} | {"GND"}
+    priority = [p.net for p in targets if p.net not in grounds]
+    priority.extend(n for n, _, _ in route.unrouted_pairs)
+    if attempt:
+        # A persistent split needs a physical ground tree even if the pour cannot join it.
+        return _route(
+            design, pads, 0.125, False, retry=True, priority=[*priority, *sorted(grounds)]
+        )
+    if priority:
+        route = _retry(design, pads, route, 0.25, True, priority)
+    return _check_stitches(design, pads, route, [p for p in targets if p.net in grounds])
+
+
+def _without_nets(route, removed):
+    return RoutingResult(
+        [t for t in route.tracks if t.net not in removed],
+        [v for v in route.vias if v.net not in removed],
+        [n for n in route.routed_nets if n not in removed],
+        [p for p in route.unrouted_pairs if p[0] not in removed],
+    )
+
+
+def _retry(design, pads, route, grid, ground_plane, priority):
+    """Try the failed nets in place, then remove neighbouring blockers, finally reorder all."""
+    best = None
+    priority = list(dict.fromkeys(priority))
+    for attempt in range(6):
+        if attempt == 0:
+            removed = set(priority)
+        elif attempt == 1:
+            # Tracks immediately beside a terminal can seal the only escape corridor.
+            points = [pad.center for pad in pads if pad.net in priority]
+            removed = set(priority)
+            for t in route.tracks:
+                if any(
+                    all(min(a, b) - 2 <= q <= max(a, b) + 2 for a, b, q in zip(t.start, t.end, p))
+                    for p in points
+                ):
+                    removed.add(t.net)
+        else:
+            removed = {p.net for p in pads if p.net}
+        seed = _without_nets(route, removed)
+        candidate = _route(
+            design,
+            pads,
+            min(grid, 0.125),
+            ground_plane,
+            retry=True,
+            seed=seed,
+            selected=removed,
+            priority=priority,
+            dense=attempt % 2 == 1,
+            reserve=attempt >= 2,
+        )
+        if not candidate.unrouted_pairs:
+            return candidate
+        if best is None or _score(candidate) < _score(best):
+            best = candidate
+        priority = list(dict.fromkeys([p[0] for p in candidate.unrouted_pairs] + priority))
+    return best
+
+
+def route_board(design, pads=None, grid=0.25, *, ground_plane=True):
+    if grid not in (0.25, 0.5):
+        raise ValueError("Unsupported routing grid")
+    pads = _routing_pads(design, pads)
+    route = _route(design, pads, grid, ground_plane)
+    # Retain the low-via strategy on boards where just changing the net order suffices.
+    priority = []
+    trial = route
+    for _ in range(2):
+        if not trial.unrouted_pairs:
+            break
+        priority = list(dict.fromkeys([n for n, _, _ in trial.unrouted_pairs] + priority))
+        trial = _route(design, pads, grid, ground_plane, priority=priority)
+        route = min(route, trial, key=_score)
+    if route.unrouted_pairs:
+        retry = _retry(
+            design, pads, route, grid, ground_plane, [p[0] for p in route.unrouted_pairs]
+        )
+        route = min(route, retry, key=_score)
+    elif ground_plane and route.via_count * 100 > design.board.width_mm * design.board.height_mm:
+        # Keep the alternative low-via ordering for dense but fully routed boards.
+        route = min(route, _route(design, pads, grid, ground_plane, dense=True), key=_score)
+    if ground_plane:
+        route = _check_stitches(design, pads, route)
+    return route
+
+
+def _route(
+    design,
+    pads,
+    grid,
+    ground_plane,
+    *,
+    dense=False,
+    retry=False,
+    seed=None,
+    selected=None,
+    priority=(),
+    patches=None,
+    reserve=False,
+):
+    stitch_radius = 5.8 if dense else 4.8
+    board = design.board.bbox()
+    rules = design.dfm
+    result = seed or RoutingResult()
     nets = defaultdict(list)
     # Rectangular conservative copper envelopes include duplicate/NC and through-hole pads.
     obstacles = []
@@ -166,6 +348,10 @@ def _route(design, pads, grid, ground_plane, *, dense):
             radius = max(c.width_mm / 2, c.footprint_depth_mm / 2, c.keepout_radius_mm or 0)
             point = (c.pcb_pos.x, c.pcb_pos.y)
             obstacle(None, (1, 2), point, point, radius, radius)
+    for t in result.tracks:
+        obstacle(t.net, (t.layer,), t.start, t.end, t.width / 2, t.width / 2)
+    for v in result.vias:
+        obstacle(v.net, (1, 2), v.center, v.center, v.diameter / 2, v.diameter / 2)
     power = {r.net_name for r in design.power_rails}
     grounds = {r.net_name for r in design.power_rails if r.is_ground} | {"GND"}
     if not ground_plane:
@@ -173,11 +359,41 @@ def _route(design, pads, grid, ground_plane, *, dense):
     drill = max(0.3, rules.min_via_drill_mm)
     diameter = max(0.65, drill + 2 * rules.min_annular_ring_mm)
     spacing = max(0.18, rules.min_trace_spacing_mm)
+    # Reserve outward escape lanes at fine-pitch rows. Reservations are not copper:
+    # the owning net can leave on either layer without paying for an unused via.
+    reservations = []
+    if reserve:
+        by_ref = defaultdict(list)
+        for pad in pads:
+            by_ref[pad.ref].append(pad)
+        for group in by_ref.values():
+            if len(group) < 6 or any(len(p.layers) > 1 for p in group):
+                continue
+            for pad in group:
+                if not pad.net or len(pad.layers) != 1 or pad.net in grounds:
+                    continue
+                axis = int(pad.height > pad.width)
+                if min(pad.width, pad.height) > 0.9 or max(pad.width, pad.height) < 1:
+                    continue
+                center = sum(p.center[axis] for p in group) / len(group)
+                end = list(pad.center)
+                direction = 1 if end[axis] > center else -1
+                end[axis] += direction * (
+                    max(pad.width, pad.height) / 2 + diameter / 2 + spacing + grid
+                )
+                radius = max(0.125, rules.min_trace_width_mm / 2)
+                obstacle(pad.net, pad.layers, pad.center, end, radius, radius)
+                reservations.append(obstacles.pop())
 
     def route_net(net):
-        if len(nets[net]) < 2:
+        if len(nets[net]) < 2 and net not in grounds:
             return
         width = max(0.5 if net in power else 0.25, rules.min_trace_width_mm)
+
+        fixed = len(obstacles)
+        obstacles.extend(r for r in reservations if r[0] != net)
+        if retry and net in grounds:
+            width = max(0.25, rules.min_trace_width_mm)
 
         # Inflate by half a grid as well: adjacent clear cells imply a clear
         # connecting segment, including the off-grid endpoint fanout.
@@ -196,6 +412,7 @@ def _route(design, pads, grid, ground_plane, *, dense):
 
         blocked = blocked_cells(width / 2)
         via_blocked = blocked_cells(diameter / 2, True)
+        del obstacles[fixed:]
 
         def inside(x, y, radius):
             edge = rules.min_copper_to_edge_mm + radius
@@ -211,7 +428,7 @@ def _route(design, pads, grid, ground_plane, *, dense):
         def allowed(cell):
             return cell not in blocked and xmin <= cell[0] <= xmax and ymin <= cell[1] <= ymax
 
-        own_vias = []
+        own_vias = [v.center for v in result.vias if v.net == net]
 
         def via_allowed(x, y):
             point = (x * grid, y * grid)
@@ -317,6 +534,14 @@ def _route(design, pads, grid, ground_plane, *, dense):
         def pos(n):
             return n[0] * grid, n[1] * grid
 
+        def terminal(pad):
+            # The grid point is already a valid terminal inside the pad. Tiny angled
+            # tails to its exact centre can make the editor skew a long merged trace.
+            point = pos(cell(pad))
+            if dist(point, pad.center) < min(pad.width, pad.height) / 2:
+                return point
+            return pad.center
+
         escapes = {}
 
         def escape(pad):
@@ -329,8 +554,9 @@ def _route(design, pads, grid, ground_plane, *, dense):
             # routing grid. The neck and its connection to the grid must both clear.
             axis = 0 if pad.width > pad.height else 1
             neck = max(rules.min_trace_width_mm, min(width, pad.width, pad.height, 0.25))
+            axes = (axis, 1 - axis) if retry else (axis,)
             for steps in range(1, 1 + ceil((max(pad.width, pad.height) / 2 + 2) / grid)):
-                for sign in (1, -1):
+                for axis, sign in ((a, s) for a in axes for s in (1, -1)):
                     x, y, l = start
                     node = (x + sign * steps, y, l) if axis == 0 else (x, y + sign * steps, l)
                     point = pos(node)
@@ -356,9 +582,17 @@ def _route(design, pads, grid, ground_plane, *, dense):
 
         if net in grounds:
             stitches = {cell(pad) for pad in nets[net] if len(pad.layers) == 2}
+            plane = None
+            targets = nets[net]
+            if patches:
+                suspect, forced = patches
+                plane = _main_plane(board, obstacles, net, spacing + grid / 2, grid)
+                targets = [p for p in forced if p.net == net]
+                targets.extend(p for p in suspect if p.net == net and cell(p)[:2] not in plane)
+                stitches.clear()
             # Escape SMD ground pads to the opposite plane. PTH pads already stitch both faces.
-            for pad in nets[net]:
-                if len(pad.layers) == 2:
+            for pad in targets:
+                if len(pad.layers) == 2 and plane is None:
                     continue
                 start = escape(pad)
                 queue = deque([start] if allowed(start) else [])
@@ -371,15 +605,25 @@ def _route(design, pads, grid, ground_plane, *, dense):
                 fallback = None
                 while queue:
                     node = queue.popleft()
-                    if fallback is None and via_allowed(*node[:2]):
+                    if (
+                        fallback is None
+                        and via_allowed(*node[:2])
+                        and (plane is None or node[:2] in plane)
+                    ):
                         fallback = node
-                    if node in nearby or (not nearby and fallback):
+                    if node in nearby or (
+                        fallback
+                        and (not nearby or (retry and dist(node[:2], start[:2]) * grid >= 2.5))
+                    ):
+                        if node not in nearby:
+                            node = fallback
                         break
                     for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
                         nxt = (node[0] + dx, node[1] + dy, node[2])
                         if (
                             nxt not in parent
-                            and dist(nxt[:2], start[:2]) * grid <= stitch_radius
+                            and dist(nxt[:2], start[:2]) * grid
+                            <= (10 if patches else stitch_radius)
                             and allowed(nxt)
                         ):
                             queue.append(nxt)
@@ -397,7 +641,7 @@ def _route(design, pads, grid, ground_plane, *, dense):
                     chain.append(pos(node))
                     node = parent[node]
                 if id(pad) not in escapes:
-                    chain.append(pad.center)
+                    chain.append(terminal(pad))
                 emit_polyline(start[2], chain[::-1])
             return
         tree = set()
@@ -421,8 +665,9 @@ def _route(design, pads, grid, ground_plane, *, dense):
                     allowed,
                     via_allowed,
                     tree,
-                    26 if dense else 24,
-                    1.4 if dense else 1.3,
+                    7 if retry else (26 if dense else 44),
+                    1.05 if retry else (1.4 if dense else 1.5),
+                    350000 if retry else 95000,
                 )
                 if allowed(start)
                 and allowed(goal)
@@ -438,7 +683,9 @@ def _route(design, pads, grid, ground_plane, *, dense):
             path.reverse()
             # Split the routed path into same-layer polylines and chamfer 90-degree corners to 45°.
             layer_chain = (
-                [pos(path[0])] if id(a) in escapes or path[0] != start else [a.center, pos(path[0])]
+                [pos(path[0])]
+                if id(a) in escapes or path[0] != start
+                else [terminal(a), pos(path[0])]
             )
             layer_id = path[0][2]
             for cur, nxt in pairwise(path):
@@ -450,7 +697,7 @@ def _route(design, pads, grid, ground_plane, *, dense):
                 else:
                     layer_chain.append(pos(nxt))
             if id(b) not in escapes:
-                layer_chain.append(b.center)
+                layer_chain.append(terminal(b))
             emit_polyline(layer_id, layer_chain)
             # A chamfer removes its original grid corner. Only allow later branches
             # to terminate on copper actually emitted, including T junctions.
@@ -466,44 +713,16 @@ def _route(design, pads, grid, ground_plane, *, dense):
         if not failed:
             result.routed_nets.append(net)
 
-    # Rip up and retry in a different order when earlier branches have enclosed a pad.
-    fixed = len(obstacles)
     order = sorted(nets, key=lambda n: (n not in power, -len(nets[n]), n))
     if not ground_plane:
-        # Without a plane the ground tree itself spans most of the board.
-        # Leave that long tree until the short local connections are in place.
+
         def span(name):
             return max(dist(a.center, b.center) for a in nets[name] for b in nets[name])
 
         order = sorted(nets, key=lambda name: (span(name), name))
     elif dense:
         order = sorted(nets, key=lambda n: (-len(nets[n]), n))
-    best = None
-    failed_orders = {}
-    for attempt in range(12 if dense else 16):
-        failed = failed_orders.get(tuple(order))
-        if failed is None:
-            result = RoutingResult()
-            del obstacles[fixed:]
-            # Reserve a short plane escape for tight SMD pads before signal routing.
-            for net in sorted(grounds & nets.keys()):
-                route_net(net)
-            for net in order:
-                if net not in grounds:
-                    route_net(net)
-            if not result.unrouted_pairs and (
-                not dense or result.via_count * 100 <= board.width * board.height
-            ):
-                return result
-            if best is None or (len(result.unrouted_pairs), result.via_count) < (
-                len(best.unrouted_pairs),
-                best.via_count,
-            ):
-                best = result
-            failed = list(dict.fromkeys(pair[0] for pair in result.unrouted_pairs))
-            failed_orders[tuple(order)] = failed
-        if attempt % 3 == 2:
-            Random(attempt).shuffle(order)
-        else:
-            order = failed + [net for net in order if net not in failed]
-    return best
+    for net in dict.fromkeys([*sorted(grounds & nets.keys()), *priority, *order]):
+        if net in nets and (selected is None or net in selected):
+            route_net(net)
+    return result

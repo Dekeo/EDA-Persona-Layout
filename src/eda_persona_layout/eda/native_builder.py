@@ -22,7 +22,7 @@ from ..core.units import (
     sch_unit_to_mm,
 )
 from ..persona.schematic_restyler import _place
-from ..placement.autorouter import Pad, route_board
+from ..placement.autorouter import Pad, repair_connections, route_board
 from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .cli_bridge import LcedaCliBridge, discover_lceda_executable
@@ -129,11 +129,10 @@ def _schematic_input(design, profile, parts, session):
         extents[ref] = tuple(
             sch_unit_to_mm(max(abs(box["min" + axis]), abs(box["max" + axis]))) for axis in "XY"
         )
-    try:
-        boxes = _place(design, profile, geometry, extents)
-    except ValueError:
-        # Native power flags and short named wires use the configured pin stub.
-        boxes = _place(design, profile, geometry, extents, native_stubs=True)
+    # Reserve room outside the outermost stubs for power symbols and centred text.
+    boxes = _place(
+        design, profile, geometry, extents, native_stubs=True, margin_mm=sch_unit_to_mm(30)
+    )
     design.metadata["module_boxes"] = (
         {k: v.model_dump() for k, v in boxes.items()} if profile.use_module_boxes else {}
     )
@@ -157,6 +156,7 @@ def _schematic_input(design, profile, parts, session):
                 "lcsc": p.lcsc_id,
                 "device": {"uuid": p.device_uuid, "libraryUuid": p.library_uuid},
                 "catalogName": p.display_title,
+                "catalogProperties": p.catalog_properties,
                 "module": c.module,
                 "extent": [mm_to_sch_unit(v) for v in extents[ref]],
                 "x": mm_to_sch_unit(c.sch_pos.x),
@@ -340,6 +340,103 @@ def _seed_catalog(index, catalog):
     return devices, flags
 
 
+def _connection_targets(report, pads, route):
+    """Locate disconnected copper by the official object suffix or endpoint coordinates."""
+    by_net = defaultdict(list)
+    for pad in pads:
+        if pad.net:
+            by_net[pad.net].append(pad)
+    for i, via in enumerate(route.vias):
+        by_net[via.net].append(Pad("via", str(i), via.net, via.center, 0, 0, (1,)))
+    targets = {}
+
+    def locate(net, pos, suffix=""):
+        candidates = by_net.get(net, [])
+        if not candidates:
+            return
+        for pad in candidates:
+            if suffix.endswith(f": {pad.ref}_{pad.number}"):
+                break
+        else:
+            if pos:
+                # DRC positions in 4.1.128 use 10-mil coordinates. Ratline endpoints
+                # use mil. Snap only to geometry from the reported net.
+                points = [
+                    (scale(pos["x"]), scale(pos["y"])) for scale in (pcb_mil_to_mm, sch_unit_to_mm)
+                ]
+                pad = min(candidates, key=lambda p: min(math.dist(p.center, q) for q in points))
+            else:
+                pad = candidates[0]
+        targets[net, pad.ref, pad.number, tuple(pad.center)] = pad
+
+    def visit(rows, connection=False):
+        for row in rows:
+            data = row.get("explanation", {}).get("errData", {})
+            relevant = (
+                connection
+                or row.get("name") == "Connection Error"
+                or row.get("errorType") == "Connection Error"
+                or data.get("errorType") == "No Connection"
+            )
+            children = row.get("list") or row.get("children")
+            if children:
+                visit(children, relevant)
+            elif relevant:
+                locate(
+                    row.get("net") or data.get("net"),
+                    row.get("pos") or data.get("position"),
+                    row.get("obj1", {}).get("suffix") or data.get("obj1Suffix", ""),
+                )
+
+    visit(report.get("pcb_drc") or [])
+    for line in report.get("ratlines", []):
+        for end in ("start", "end"):
+            locate(line["net"], line[end])
+    return list(targets.values())
+
+
+def _write_routes(session, placement, design, pads, route, on_progress):
+    history = []
+    replace = None
+    for attempt in range(3):
+        placement.update(
+            tracks=[asdict(t) for t in route.tracks], vias=[asdict(v) for v in route.vias]
+        )
+        actual = session.invoke(
+            _script("place_pcb"), {**placement, "replace": replace}, timeout=300
+        )
+        targets = _connection_targets(actual, pads, route)
+        actual.pop("ratlines", None)
+        if not targets or attempt == 2:
+            break
+        history.append(
+            {
+                "targets": [asdict(p) for p in targets],
+                "pcb_drc": actual["pcb_drc"],
+                "ratline_count": actual.get("ratline_count"),
+                "warnings": actual["pcb_warnings"],
+            }
+        )
+        on_progress(
+            "根据官方连接检查修复网络并重铺铜：" + ", ".join(sorted({p.net for p in targets}))
+        )
+        candidate = repair_connections(design, pads, route, targets, attempt)
+        if candidate.unrouted_pairs and len(candidate.unrouted_pairs) > len(route.unrouted_pairs):
+            if attempt:
+                break
+            candidate = repair_connections(design, pads, route, targets, 1)
+            if candidate.unrouted_pairs:
+                break
+        route = candidate
+        replace = {"layers": actual["pour_layers"]}
+    actual["connection_repairs"] = history
+    placement["silk"] = plan_silkscreen(design, pads, route.vias)
+    finish = session.invoke(_script("finish_pcb"), placement, timeout=120)
+    actual["pcb_warnings"].extend(finish["pcb_warnings"])
+    actual["silkscreen"] = finish["silkscreen"]
+    return route, actual
+
+
 class NativeLcedaBuilder:
     def __init__(self, bridge: LcedaCliBridge):
         self.bridge = bridge
@@ -369,6 +466,9 @@ class NativeLcedaBuilder:
             on_progress("正在检索立创商城器件库…")
             parts = resolve_parts(design, session, project_devices=catalog_rows)
             details["lcsc_resolution"] = design.metadata["lcsc_resolution"]
+            if changes := design.metadata.get("package_changes"):
+                details["package_changes"] = changes
+                on_progress("已按电容耐压与介质要求调整封装：" + ", ".join(changes))
             expected = {c.designator for c in design.components if c.role != "mounting_hole"}
             on_progress(
                 f"已匹配 {len(parts)}/{len(expected)} 个真实器件，其中 {sum(p.is_basic for p in parts.values())} 个基础库器件"
@@ -485,15 +585,12 @@ class NativeLcedaBuilder:
             fit.design.metadata["routing_pads"] = [asdict(pad) for pad in pads]
             route = route_board(fit.design, pads)
             placement.update(
-                silk=plan_silkscreen(fit.design, pads, route.vias),
-                tracks=[asdict(t) for t in route.tracks],
-                vias=[asdict(v) for v in route.vias],
                 ground=next(
                     (r.net_name for r in design.power_rails if r.is_ground),
                     "GND" if any(n.net_name == "GND" for n in design.nets) else None,
                 ),
             )
-            actual = session.invoke(_script("place_pcb"), placement, timeout=300)
+            route, actual = _write_routes(session, placement, fit.design, pads, route, on_progress)
             details.update(actual)
             routed = asdict(route)
             routed["tracks"] = [
@@ -567,7 +664,7 @@ class NativeLcedaBuilder:
         return index.parent, fit
 
 
-def _position_wire_names(sheet):
+def _position_wire_names(sheet, *, a4=False):
     lines = defaultdict(list)
     for _, line in sheet.active("LINE"):
         lines[line["lineGroup"]].append(line)
@@ -577,6 +674,7 @@ def _position_wire_names(sheet):
         for _, a in sheet.active("ATTR")
         if a.get("key") == "Global Net Name" and a.get("value") and a.get("parentId") in positions
     }
+    occupied = [(x, y, 15, 14) for x, y in flags]
     visible = set()
     for _, attr in sheet.active("ATTR"):
         group = attr.get("parentId")
@@ -593,12 +691,27 @@ def _position_wire_names(sheet):
         horizontal = [line for line in segments if line["startY"] == line["endY"]]
         if horizontal:
             best = max(horizontal, key=lambda line: abs(line["startX"] - line["endX"]))
-            attr.update(
-                x=(best["startX"] + best["endX"]) / 2,
-                y=best["startY"],
-                rotation=0,
-                align="CENTER_BOTTOM",
-            )
+            y = best["startY"]
+            left, right = sorted((best["startX"], best["endX"]))
+            half = max(6, 3 * len(attr["value"]))
+            choices = []
+            # Keep the anchor on the actual wire, alternating sides at close pitch.
+            for ratio in (0.5, 0.25, 0.75):
+                x = left + ratio * (right - left)
+                for align, center in (("CENTER_BOTTOM", y + 6), ("CENTER_TOP", y - 6)):
+                    if a4 and not (10 + half <= x <= 1160 - half and 16 <= center <= 809):
+                        continue
+                    if a4 and x + half >= 465 and center <= 200:
+                        continue
+                    conflicts = sum(
+                        abs(x - px) < half + w + 2 and abs(center - py) < 7 + h
+                        for px, py, w, h in occupied
+                    )
+                    choices.append((conflicts, x, center, align))
+            if choices:
+                _, x, center, align = min(choices, key=lambda row: row[0])
+                occupied.append((x, center, half, 6))
+                attr.update(x=x, y=y, rotation=0, align=align)
 
 
 def _complete_client_streams(project):
@@ -618,7 +731,7 @@ def _complete_client_streams(project):
                         body[key] = default
                         changed = True
                 if domain == "SCH_PAGE":
-                    _position_wire_names(block)
+                    _position_wire_names(block, a4=True)
                     changed = True
                 if domain == "PCB":
                     for _, poly in block.active("POLY"):
