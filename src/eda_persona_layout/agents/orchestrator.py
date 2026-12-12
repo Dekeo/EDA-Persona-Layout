@@ -43,6 +43,8 @@ def _directory(path):
 
 def _style(brief):
     warnings = []
+    if brief.personal_style is not None:
+        return brief.personal_style.model_copy(deep=True), warnings
     if brief.reference_projects:
         extraction = StyleProfiler.extract_from_projects(
             [_directory(p) for p in brief.reference_projects]

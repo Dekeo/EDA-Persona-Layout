@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections import Counter, defaultdict
 from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -17,8 +21,11 @@ from ..core.units import (
     A4_TITLE_BLOCK_FORBIDDEN,
     sch_unit_to_mm,
 )
-from ..eda.eprj3 import schematic_library_geometry
+from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.eprj3 import Eprj3IO, schematic_library_geometry
 from ..eda.library_synth import abstract_pins
+from ..eda.svg_preview import render_schematic_svg
+from .audit import NetlistAuditReport, bind_automatic_names, verify_restyle_independent
 from .profile import StyleProfile
 from .profiler import GROUND, VOLTAGE, is_passive, stage
 
@@ -79,7 +86,9 @@ class RestyleResult(BaseModel):
     warnings: list[str]
 
 
-def _mapping(design: CircuitDesign, profile: StyleProfile) -> tuple[dict[str, str], set[str]]:
+def _mapping(
+    design: CircuitDesign, profile: StyleProfile, *, preserve=False, warnings=None
+) -> tuple[dict[str, str], set[str]]:
     rails = {r.net_name: r for r in design.power_rails}
     names = set(rails) | {n.net_name for n in design.nets}
     mapping = {}
@@ -113,6 +122,13 @@ def _mapping(design: CircuitDesign, profile: StyleProfile) -> tuple[dict[str, st
                 new = "".join(t.capitalize() for t in tokens)
             else:
                 new = name
+        if preserve:
+            if new in power:
+                power.add(name)
+            new = name
+        if warnings is not None and new != name and (new in names or new in mapping.values()):
+            warnings.append(f"Net rename collision: {name} → {new}，保留原网名")
+            new = name
         if new in mapping.values():
             raise ValueError(
                 f"Net rename collision at {new}: distinct electrical nets cannot merge"
@@ -241,6 +257,8 @@ def _pack_sheet(
             half_w = units(max([sx] + [abs(x) + abs(dx) * stub for x, _, dx, _ in pins]) + 1.27)
             half_h = units(max([sy] + [abs(y) + abs(dy) * stub for _, y, _, dy in pins]) + 1.27)
             cells.append((c, half_w, half_h))
+        if native_stubs:
+            cells.sort(key=lambda item: -item[2])
         variants = []
         for cols in range(1, min(len(cells), 10) + 1):
             points = []
@@ -377,6 +395,14 @@ def _place(design, profile, geometry, extents, *, native_stubs=False):
         if boxes is not None:
             design.metadata["schematic_spacing_factor"] = factor
             return boxes
+    if not native_stubs and getattr(getattr(design, "_eprj3_source", None), "sheet_path", None):
+        for factor in (0.6, 0.45, 0.3, 0.2):
+            dense = profile.model_copy(update={"grid_mm": min(profile.grid_mm, 1.27)})
+            effective = _effective_profile(dense, factor)
+            boxes = _pack_sheet(design, effective, geometry, extents, native_stubs=True)
+            if boxes:
+                design.metadata.update(schematic_spacing_factor=factor, compact_stubs=True)
+                return boxes
     raise ValueError("Layout does not fit A4 at the requested grid, pitch and clearances")
 
 
@@ -464,7 +490,11 @@ def _wire(
             c = refs[ref]
             x, y, dx, dy = geometry[ref][number]
             start = _point(c.sch_pos.x + x, c.sch_pos.y + y)
-            length = _stub_length(net.net_name, profile)
+            length = (
+                profile.min_pin_stub_mm
+                if design.metadata.get("compact_stubs")
+                else _stub_length(net.net_name, profile)
+            )
             end = _point(start[0] + dx * length, start[1] + dy * length)
             if dx > 0:
                 right_aligned.add(end)
@@ -563,7 +593,9 @@ def verify_pin_connections(design: CircuitDesign) -> list[str]:
 
 class SchematicRestyler:
     @staticmethod
-    def apply(design: CircuitDesign, profile: StyleProfile) -> RestyleResult:
+    def apply(
+        design: CircuitDesign, profile: StyleProfile, *, preserve_net_names: bool | None = None
+    ) -> RestyleResult:
         issues = design.validate_integrity()
         source = getattr(design, "_eprj3_source", None)
         if source:
@@ -571,7 +603,14 @@ class SchematicRestyler:
         if issues:
             raise ValueError("Invalid input: " + "; ".join(issues))
         copy = design.model_copy(deep=True)
-        mapping, power = _mapping(copy, profile)
+        external = bool(source and source.sheet_path)
+        warnings = []
+        mapping, power = _mapping(
+            copy,
+            profile,
+            preserve=external if preserve_net_names is None else preserve_net_names,
+            warnings=warnings if external else None,
+        )
         previous = getattr(design, "_eprj3_net_renames", {})
         if source and source.baseline:
             copy._eprj3_net_renames = {
@@ -658,5 +697,79 @@ class SchematicRestyler:
             equivalence=report,
             module_boxes=boxes if profile.use_module_boxes else {},
             title_block_intrusions=intrusions,
-            warnings=[],
+            warnings=warnings,
         )
+
+
+def restyle_project(
+    source_path, output_dir, profile, *, preserve_net_names=True, bridge=None, stages=None
+):
+    """Publish only a verified fresh copy. Preserve the source directory, even on failure."""
+    stages = {} if stages is None else stages
+    original = Eprj3IO.read_schematic(source_path)
+    stages["read"] = True
+    root = original._eprj3_source.root
+    out = Path(output_dir).resolve()
+    target = out / original.project_name
+    if out.is_relative_to(root) or root.is_relative_to(target.resolve()):
+        raise ValueError("Choose an output directory separate from the source project")
+    if target.exists():
+        target = out / uuid4().hex[:12] / original.project_name
+    if bridge is None:
+        if os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1":
+            bridge = LcedaCliBridge(dry_run=True)
+        elif exe := discover_lceda_executable():
+            bridge = LcedaCliBridge(exe, dry_run=False)
+    if not original.components:
+        raise ValueError("单页原理图无可重排器件，无法进行逐脚复核")
+    if original._eprj3_source.anonymous:
+        out.mkdir(parents=True, exist_ok=True)
+        bind_automatic_names(original, bridge, out)
+    result = SchematicRestyler.apply(original, profile, preserve_net_names=preserve_net_names)
+    stages["restyle"] = True
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out) as temp:
+        project = Eprj3IO.write(result.design, Path(temp))
+        stages["write"] = True
+        written = Eprj3IO.read_schematic(project)
+        errors = verify_netlist_equivalence(original, written, result.net_rename_map).diff_errors
+        errors.extend(verify_pin_connections(written))
+        if errors:
+            raise ValueError("; ".join(errors))
+        stages["readback"] = True
+        validation = None
+        if bridge and not bridge.dry_run:
+            path = next(project.rglob("*.esch2"))
+            validation = bridge.validate_file_official(path)
+            details = (validation.parsed_json or {}).get("value", {})
+            stages["format_errors"] = details.get("summary", {}).get("error")
+            if not validation.ok:
+                stages["format_problems"] = [
+                    item for item in details.get("problems", []) if item["severity"] == "error"
+                ]
+        audit: NetlistAuditReport = verify_restyle_independent(
+            root, project, bridge, net_rename_map=result.net_rename_map
+        )
+        stages["audit"] = audit.model_dump()
+        if not audit.passed:
+            raise ValueError(f"Independent audit failed: {audit.model_dump_json()}")
+        if validation is not None and not validation.ok:
+            problems = stages["format_problems"] or validation.stderr or validation.stdout
+            raise ValueError(f"format validate: {str(problems)[:1200]}")
+        for name, d in (("before", original), ("after", result.design)):
+            render_schematic_svg(d, Path(temp) / f"sch_{name}.svg")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        project.rename(target)
+        for name in ("sch_before.svg", "sch_after.svg"):
+            (Path(temp) / name).replace(out / name)
+    return {
+        "project_path": str(next(target.glob("*.eprj3"))),
+        "before_svg": str(out / "sch_before.svg"),
+        "after_svg": str(out / "sch_after.svg"),
+        "audit": audit.model_dump(),
+        "pcb_hash_unchanged": audit.pcb_hash_unchanged,
+        "warnings": result.warnings,
+        "title_block_intrusions": result.title_block_intrusions,
+        "net_rename_map": result.net_rename_map,
+        "profile": profile.model_dump(),
+    }

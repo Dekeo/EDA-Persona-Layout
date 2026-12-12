@@ -197,27 +197,46 @@ _MODELS = (
 )
 
 
-def search_terms(c: ComponentSpec) -> list[str]:
+def _color_en(zh: str) -> str:
+    return next((en.capitalize() for en, cn in _COLORS if cn == zh), "")
+
+
+def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
     if c.role == "mounting_hole":
         return []
     desc = f"{c.name} {c.package} {c.value}".upper()
     value = c.value.strip().replace("Ω", "").replace("µ", "u").replace("μ", "u")
+    intl = edition == "international"
     if any(k in desc for k in ("电位器", "POTENTIOMETER", "TRIMMER")):
-        return [f"{c.value} 电位器 {c.package}", f"{c.value} 电位器"]
+        en = [f"{c.value} Potentiometer {c.package}".strip(), f"{c.value} Potentiometer".strip()]
+        zh = [f"{c.value} 电位器 {c.package}", f"{c.value} 电位器"]
+        return list(dict.fromkeys([*en, *zh] if intl else [*zh, *en]))
     if re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE) and value:
         if c.designator.startswith("R") and value.isdecimal():
             value += "R"
         if "SMD-CAN" in desc:
-            return [
-                f"{value} {c.rated_voltage:g}V 铝电解" if c.rated_voltage else f"{value} 铝电解"
-            ]
-        return [f"{value} {c.package} 基础", f"{value} {c.package}"]
+            en_v = (
+                f"{value} {c.rated_voltage:g}V electrolytic"
+                if c.rated_voltage
+                else f"{value} electrolytic"
+            )
+            zh_v = f"{value} {c.rated_voltage:g}V 铝电解" if c.rated_voltage else f"{value} 铝电解"
+            return [en_v, zh_v] if intl else [zh_v, en_v]
+        return (
+            [f"{value} {c.package}"]
+            if intl
+            else [f"{value} {c.package} 基础", f"{value} {c.package}"]
+        )
     if c.role == "led":
         color = _color(desc)
-        term = " ".join(
-            filter(None, (_size(c.package) or c.package, color + "光" if color else "", "LED"))
+        size = _size(c.package) or c.package
+        term_zh = " ".join(filter(None, (size, color + "光" if color else "", "LED")))
+        term_en = " ".join(filter(None, (size, _color_en(color), "LED")))
+        return (
+            list(dict.fromkeys([term_en, term_zh]))
+            if intl
+            else list(dict.fromkeys([term_zh + " 基础", term_zh, term_en]))
         )
-        return [term + " 基础", term]
     kind = _connector_kind(c)
     if kind == "typec":
         pins = re.search(r"(\d+)\s*P\b", desc)
@@ -227,7 +246,9 @@ def search_terms(c: ComponentSpec) -> list[str]:
     if kind == "xh":
         return [f"XH2.54 {len(c.pins)}P", f"XH-{len(c.pins)}A"]
     if kind == "header":
-        return [f"2.54mm 1x{len(c.pins)}P 排针", f"HDR-TH_{len(c.pins)}P-P2.54"]
+        en = [f"2.54mm 1x{len(c.pins)}P Pin Header", f"HDR-TH_{len(c.pins)}P-P2.54"]
+        zh = [f"2.54mm 1x{len(c.pins)}P 排针", f"HDR-TH_{len(c.pins)}P-P2.54"]
+        return list(dict.fromkeys([*en, *zh] if intl else [*zh, *en]))
     if any(k in desc for k in ("拨动", "SLIDE", "SPST", "POWER SWITCH")):
         return ["MSK-12C02", "SS-12D00"]
     for model in _MODELS:
@@ -739,10 +760,11 @@ def resolve_parts(
     design: CircuitDesign, session: LcedaCliBridge, *, project_devices=()
 ) -> dict[str, ResolvedPart]:
     parts = [c for c in design.components if c.role != "mounting_hole"]
+    edition = getattr(session, "edition", "mainland")
     terms = {}
     for c in parts:
-        words = [word[:250].strip() for word in search_terms(c) if word.strip()]
-        if words:
+        words = [word[:250].strip() for word in search_terms(c, edition=edition) if word.strip()]
+        if words and edition != "international":
             basic = words[0].removesuffix(" 基础") + " 基础"
             words = list(dict.fromkeys([basic, *words]))
         terms[c.designator] = words

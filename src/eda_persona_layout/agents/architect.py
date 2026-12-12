@@ -219,6 +219,20 @@ class ArchitectAgent:
                 plan = controller(brief.project_name, esp="esp32" in wish)
             else:
                 plan = controller(brief.project_name, buck=True)
+            if current_design is None and brief.personal_style is not None:
+                # Apply defaults only to generic chip passives on a new draft.
+                dimensions = {"0402": (1, 0.5), "0603": (1.6, 0.8), "0805": (2, 1.25)}
+                package = style.preferred_passive_package
+                for part in plan.components:
+                    if (
+                        package in dimensions
+                        and part.package in dimensions
+                        and part.designator.startswith(("R", "C"))
+                        and part.role in {"passive", "decoupling"}
+                        and not part.lcsc_part
+                    ):
+                        part.package = package
+                        part.width_mm, part.footprint_depth_mm = dimensions[package]
             design = plan.to_design()
             emit(
                 {

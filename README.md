@@ -110,6 +110,8 @@ eda-persona install-skill --target custom --dest <宿主的skills目录>
 
 ### 常用 CLI 命令速查
 
+[单页重排、增量学习和个人风格 API](docs/v0.15_personal_style.md) 介绍如何确认偏好、撤销学习和核对副本。
+
 ```powershell
 # 1. 一句话许愿生成（默认离线 mock；配好供应商后传 --provider active）
 eda-persona wish "做一块锂电池供电的 555 呼吸灯板，要能 Type-C 充电" --out outputs/case01
@@ -117,6 +119,7 @@ eda-persona wish "做一块锂电池供电的 555 呼吸灯板，要能 Type-C �
 # 2. 已有工程：提取个人风格 / 原理图重构 / 物理板壳布局 / 电气+布局审计
 eda-persona profile-extract <历史工程目录> --out outputs/my_style.json
 eda-persona restyle <工程目录> --profile modular_netlabel --out outputs/restyled
+eda-persona diff-learn <生成工程目录> <手改工程目录>
 eda-persona place <工程目录> --out outputs/placed --compare-baseline --export-enclosure
 eda-persona audit <工程目录> --json-out outputs/audit.json
 

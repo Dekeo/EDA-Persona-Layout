@@ -48,11 +48,7 @@ from .persona.profile import (
     save_profile,
 )
 from .persona.profiler import StyleProfiler
-from .persona.schematic_restyler import (
-    SchematicRestyler,
-    verify_netlist_equivalence,
-    verify_pin_connections,
-)
+from .persona.schematic_restyler import restyle_project
 from .placement.constraints import EnclosureProfile
 from .placement.enclosure_handoff import (
     build_enclosure_spec,
@@ -900,6 +896,9 @@ def profile_list() -> None:
 def profile_extract(project_dirs: list[Path], out: Annotated[Path, typer.Option()]) -> None:
     """Infer a style from one or more folder projects."""
     report = StyleProfiler.extract_from_projects(project_dirs)
+    if not report.source_projects:
+        console.print("；".join(report.warnings), markup=False, style="red")
+        raise typer.Exit(1)
     save_profile(report.profile, out)
     console.print(report.stats)
     for warning in report.warnings:
@@ -909,34 +908,36 @@ def profile_extract(project_dirs: list[Path], out: Annotated[Path, typer.Option(
 
 @app.command()
 def restyle(
-    project_dir: Path, profile: Annotated[str, typer.Option()], out: Annotated[Path, typer.Option()]
+    project_dir: Path,
+    profile: Annotated[str, typer.Option()],
+    out: Annotated[Path, typer.Option()],
+    preserve_net_names: bool = True,
 ) -> None:
     """Write a styled copy and before/after schematic previews."""
     try:
-        original = Eprj3IO.read(project_dir)
-        if (out / original.project_name).resolve().is_relative_to(project_dir.resolve()):
-            raise ValueError("Choose an output directory separate from the source project")
         if Path(profile).is_file():
             style, warnings = load_profile_safe(Path(profile))
             for warning in warnings:
                 console.print(warning, markup=False, style="yellow")
         else:
             style = get_builtin_profile(profile)
-        result = SchematicRestyler.apply(original, style)
-        project = Eprj3IO.write(result.design, out)
-        written = Eprj3IO.read(project)
-        report = verify_netlist_equivalence(original, written, result.net_rename_map)
-        if not report.is_equivalent:
-            raise ValueError("; ".join(report.diff_errors))
-        if errors := verify_pin_connections(written):
-            raise ValueError("; ".join(errors))
-        render_schematic_svg(original, out / "sch_before.svg")
-        render_schematic_svg(written, out / "sch_after.svg")
+        delivery = restyle_project(project_dir, out, style, preserve_net_names=preserve_net_names)
+        for warning in delivery["warnings"]:
+            console.print(warning, markup=False, style="yellow")
+        audit = delivery["audit"]
         console.print(
-            f"Netlist 100% equivalent · {len(written.nets)} nets · "
-            f"title block intrusions: {len(result.title_block_intrusions)}"
+            f"Netlist 100% equivalent · {audit['net_count']} nets · {audit['pin_count']} pins · "
+            f"{audit['verification_source']} · title block intrusions: {len(delivery['title_block_intrusions'])}"
         )
-        console.print(str(project), markup=False)
+        console.print(delivery["project_path"], markup=False)
     except (ValueError, OSError) as exc:
         console.print(str(exc), markup=False, style="red")
         raise typer.Exit(1) from exc
+
+
+@app.command()
+def diff_learn(generated_dir: Path, edited_dir: Path):
+    """Preview candidate preferences without saving any changes."""
+    from .persona.learner import learn_from_edit
+
+    console.print_json(data=learn_from_edit(generated_dir, edited_dir))

@@ -15,6 +15,7 @@ class DesignBrief(Model):
     wish_text: str = Field(min_length=1)
     project_name: str | None = None
     style_preset: str = "modular_netlabel"
+    personal_style: StyleProfile | None = None
     reference_projects: list[Path] = Field(default_factory=list)
     enclosure: EnclosureProfile | None = None
     allow_dual_side_fallback: bool = False

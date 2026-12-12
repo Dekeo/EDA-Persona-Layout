@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +23,7 @@ from ..core.units import (
 )
 from ..persona.schematic_restyler import _place
 from ..placement.autorouter import Pad, route_board
+from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .cli_bridge import LcedaCliBridge, discover_lceda_executable
 from .eprj3 import EXT, Eprj3IO, publish_files
@@ -33,24 +35,56 @@ def _script(name):
     return (Path(__file__).with_name("native") / f"{name}.js").read_text(encoding="utf-8")
 
 
-def _activate(session, index, category):
+def _activate(session, index, category, *, need_project_id=False):
     profile = json.loads(index.read_bytes())["profile"]
     (uid,) = profile[category]
     return session.invoke(
         """
-        for (let attempt=0; attempt<80; attempt++) {
-            const project=await eda.dmt_Project.getCurrentProjectInfo();
-            if (project && await eda.dmt_Project.waitForReady(project.uuid)) {
+        // A fresh headless renderer can accept invoke before the project bus is ready.
+        // Requesting the full project tree in that window can hang indefinitely.
+        for (let attempt=0; attempt<120; attempt++) {
+            if (await eda.dmt_Project.getReadyState() === "ready" &&
+                await eda.dmt_Project.waitForReady(undefined,3000)) {
                 const tab=await eda.dmt_EditorControl.openDocument(input.uid);
                 if (tab && await eda.dmt_EditorControl.activateDocument(tab) &&
-                    await eda.dmt_EditorControl.waitForDocumentReady(tab)) return project.uuid;
+                    await eda.dmt_EditorControl.waitForDocumentReady(tab)) {
+                    if (!input.needProjectId) return true;
+                    const project=await eda.dmt_Project.getCurrentProjectInfo();
+                    if (project?.uuid) return project.uuid;
+                }
             }
             await new Promise(resolve => setTimeout(resolve,250));
         }
         throw Error('Could not activate document ' + input.uid);
     """,
-        {"uid": uid},
+        {"uid": uid, "needProjectId": need_project_id},
     )
+
+
+def export_schematic_pins(index: Path, bridge: LcedaCliBridge):
+    """Read the editor's derived netlist after both readiness barriers."""
+    with bridge.headless(index) as session:
+        _activate(session, index, "sheets")
+        data = json.loads(
+            session.invoke(
+                """
+            const state=await eda.sch_Document.waitForAllDocsConsistent();
+            if (!state.ok) throw Error("Schematic not consistent: "+JSON.stringify(state));
+        """
+                + session.generate_netlist_export_js()
+            )
+        )
+    result = {}
+    for component in data["components"].values():
+        ref = component["props"]["Designator"]
+        for number, pin in component["pinInfoMap"].items():
+            key = (ref, str(number))
+            if key in result:
+                raise ValueError(f"Duplicate netlist pin {ref}.{number}")
+            result[key] = pin["net"] or ""
+    if not result:
+        raise ValueError("Client returned no schematic pins")
+    return result
 
 
 def _schematic_input(design, profile, parts, session):
@@ -222,9 +256,6 @@ def _placement_input(design, imported, project_id):
         "holes": holes,
         "projectId": project_id,
         "outline": ["R", x, y, w, h, 0, min(mm_to_pcb_mil(1), w / 4, h / 4)],
-        "title": design.project_name,
-        "titleX": x + 40,
-        "titleY": y - 70,
     }
 
 
@@ -334,7 +365,7 @@ class NativeLcedaBuilder:
         )
         catalog_rows, flag_devices = _seed_catalog(index, catalog) if catalog else ([], {})
         with self.bridge.headless(index) as session:
-            project_id = _activate(session, index, "sheets")
+            project_id = _activate(session, index, "sheets", need_project_id=True)
             on_progress("正在检索立创商城器件库…")
             parts = resolve_parts(design, session, project_devices=catalog_rows)
             details["lcsc_resolution"] = design.metadata["lcsc_resolution"]
@@ -367,7 +398,6 @@ class NativeLcedaBuilder:
                         net_name=wire["net"], pos=end, is_global=wire["net"] in payload["rails"]
                     )
                 )
-            details["official_svg"] = _preview(session, parent)
             on_progress("正在同步真实封装并按回读尺寸重新求解物理布局…")
             _activate(session, index, "pcbs")
             imported = session.invoke(
@@ -455,6 +485,7 @@ class NativeLcedaBuilder:
             fit.design.metadata["routing_pads"] = [asdict(pad) for pad in pads]
             route = route_board(fit.design, pads)
             placement.update(
+                silk=plan_silkscreen(fit.design, pads, route.vias),
                 tracks=[asdict(t) for t in route.tracks],
                 vias=[asdict(v) for v in route.vias],
                 ground=next(
@@ -489,6 +520,14 @@ class NativeLcedaBuilder:
 
         _complete_client_streams(index.parent)
         with self.bridge.headless(index) as review:
+            _activate(review, index, "sheets")
+            details["erc"] = review.invoke("""
+                if (!(await eda.sch_Document.waitForAllDocsConsistent()).ok) throw Error("Sheet not ready");
+                const erc=await eda.sch_Drc.check(true,false,true);
+                if (!Array.isArray(erc)) throw Error("Missing persisted ERC");
+                return erc;
+            """)
+            details["official_svg"] = _preview(review, parent)
             _activate(review, index, "pcbs")
             verification = review.invoke(
                 """
@@ -528,6 +567,40 @@ class NativeLcedaBuilder:
         return index.parent, fit
 
 
+def _position_wire_names(sheet):
+    lines = defaultdict(list)
+    for _, line in sheet.active("LINE"):
+        lines[line["lineGroup"]].append(line)
+    positions = {uid: (b["x"], b["y"]) for uid, b in sheet.active("COMPONENT")}
+    flags = {
+        positions[a["parentId"]]
+        for _, a in sheet.active("ATTR")
+        if a.get("key") == "Global Net Name" and a.get("value") and a.get("parentId") in positions
+    }
+    visible = set()
+    for _, attr in sheet.active("ATTR"):
+        group = attr.get("parentId")
+        if attr.get("key") != "NET" or group not in lines:
+            continue
+        segments = lines[group]
+        flagged = any(
+            (line[p + "X"], line[p + "Y"]) in flags for line in segments for p in ("start", "end")
+        )
+        attr["valueVisible"] = bool(attr.get("value")) and group not in visible and not flagged
+        if not attr["valueVisible"]:
+            continue
+        visible.add(group)
+        horizontal = [line for line in segments if line["startY"] == line["endY"]]
+        if horizontal:
+            best = max(horizontal, key=lambda line: abs(line["startX"] - line["endX"]))
+            attr.update(
+                x=(best["startX"] + best["endX"]) / 2,
+                y=best["startY"],
+                rotation=0,
+                align="CENTER_BOTTOM",
+            )
+
+
 def _complete_client_streams(project):
     """4.1.128 omits required visibility/text defaults from its own saved documents."""
     for pattern, domain, kind, key, default in (
@@ -544,6 +617,9 @@ def _complete_client_streams(project):
                     if key not in body:
                         body[key] = default
                         changed = True
+                if domain == "SCH_PAGE":
+                    _position_wire_names(block)
+                    changed = True
                 if domain == "PCB":
                     for _, poly in block.active("POLY"):
                         if (

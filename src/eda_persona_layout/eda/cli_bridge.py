@@ -13,20 +13,50 @@ from typing import Any
 from ..core.models import CircuitDesign
 from ..core.units import api_angle_to_file_angle, mm_to_pcb_mil
 
+_EDITIONS = ("lceda-pro", "easyeda-pro")
+
 
 def discover_lceda_executable() -> str | None:
-    override = os.environ.get("LCEDA_PRO_PATH")
-    if override and Path(override).is_file():
-        return str(Path(override).resolve())
-    found = shutil.which("lceda-pro")
-    if found or os.name != "nt":
-        return found
+    """Find the mainland (lceda-pro) or international (easyeda-pro) client.
+
+    Both editions share the same CLI, API and .eprj3 format.
+    """
+    for var in ("LCEDA_PRO_PATH", "EASYEDA_PRO_PATH"):
+        override = os.environ.get(var)
+        if override and Path(override).is_file():
+            return str(Path(override).resolve())
+    for name in _EDITIONS:
+        if found := shutil.which(name):
+            return found
+    if os.name != "nt":
+        for path in (
+            Path("/Applications/EasyEDA-Pro.app/Contents/MacOS/easyeda-pro"),
+            Path("/Applications/LCEDA-Pro.app/Contents/MacOS/lceda-pro"),
+            Path("/opt/easyeda-pro/easyeda-pro"),
+            Path("/opt/lceda-pro/lceda-pro"),
+        ):
+            if path.is_file():
+                return str(path)
+        return None
     for drive in ("C:/", "D:/", "E:/"):
-        for folder in ("lceda-pro", "lichuang/lceda-pro", "Program Files/LCEDA-Pro"):
-            path = Path(drive, folder, "lceda-pro.exe")
+        for folder, exe in (
+            ("lceda-pro", "lceda-pro.exe"),
+            ("lichuang/lceda-pro", "lceda-pro.exe"),
+            ("Program Files/LCEDA-Pro", "lceda-pro.exe"),
+            ("easyeda-pro", "easyeda-pro.exe"),
+            ("Program Files/EasyEDA-Pro", "easyeda-pro.exe"),
+        ):
+            path = Path(drive, folder, exe)
             if path.is_file():
                 return str(path)
     return None
+
+
+def client_edition(executable: str | None) -> str:
+    """Return 'international' for easyeda-pro, otherwise 'mainland'."""
+    return (
+        "international" if executable and "easyeda" in Path(executable).name.lower() else "mainland"
+    )
 
 
 @dataclass
@@ -45,6 +75,7 @@ class LcedaCliBridge:
         self, executable: str | None = None, dry_run: bool = True, session_id: str | None = None
     ) -> None:
         self.executable = executable or (not dry_run and discover_lceda_executable()) or "lceda-pro"
+        self.edition = client_edition(self.executable)
         self.dry_run = dry_run
         self.session_id = session_id
         self.command_log: list[list[str]] = []
@@ -70,9 +101,7 @@ class LcedaCliBridge:
                 [self.executable, "session", "close", "--session", session, "--destroy", "true"]
             )
             if not closed.ok:
-                self._value(
-                    self.run_command([self.executable, "session", "abort", "--session", session])
-                )
+                self._value(closed)
 
     def run_mode(self) -> str:
         return self._value(self.run_command([self.executable, "mode", "query"]))["mode"]

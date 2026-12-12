@@ -43,6 +43,7 @@ from .eprj3_stream import (
 )
 from .library_synth import embed_libraries, global_port
 from .record_defaults import complete_record, mark_schematic_coordinates
+from .sch_connectivity import global_name, resolve_part, trace_sheet
 
 Body = dict[str, Any]
 EXT = "edaPersonaLayout"
@@ -128,6 +129,10 @@ class _Project:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     baseline: CircuitDesign | None = None
+    sheet_path: Path | None = None
+    root: Path | None = None
+    ports: set[str] = field(default_factory=set)
+    anonymous: set[str] = field(default_factory=set)
 
     def main(self, kind: str) -> DocumentBlock:
         return self.docs[kind][-1]
@@ -510,6 +515,8 @@ def _write_wires(
                     break
         if key not in groups:
             groups[key] = editor.add("WIRE", {"zIndex": 6})
+        if groups[key] in visible:
+            continue
         visible.add(groups[key])
         editor.add(
             "ATTR",
@@ -631,6 +638,12 @@ def _update_components(
                         "FootprintName": "null",
                     },
                 )
+                for key, value in (("Value", c.value), ("Supplier Part", c.lcsc_part)):
+                    if value:
+                        editor.add(
+                            "ATTR",
+                            {"key": key, "value": value, "parentId": uid, "valueVisible": False},
+                        )
                 editor.add(
                     "ATTR",
                     {
@@ -661,9 +674,9 @@ def schematic_library_geometry(
     symbols = {b.uuid: b for b in source.docs["SCH_PAGE"] if b.doc_type == "SYMBOL"}
     result = {}
     extents = {}
-    for _, body, attrs in _parts(source.main("SCH_PAGE")):
+    for instance, body, attrs in _parts(source.main("SCH_PAGE")):
         ref = attrs.get("Designator")
-        if not ref:
+        if not ref or instance in source.ports:
             continue
         symbol_id = attrs.get("Symbol")
         symbol = symbols.get(symbol_id)
@@ -671,8 +684,9 @@ def schematic_library_geometry(
             raise Eprj3FormatError(f"{ref}: missing symbol {symbol_id}")
         if symbol is None:
             continue
+        selected = resolve_part(symbol, body.get("partId", ""), ref)
         for part_id, part in symbol.active("PART"):
-            if part_id == body["partId"] and len(part.get("BBOX", [])) == 4:
+            if part_id == selected and len(part.get("BBOX", [])) == 4:
                 left, bottom, right, top = part["BBOX"]
                 extents[ref] = (
                     sch_unit_to_mm(max(abs(left), abs(right))),
@@ -681,12 +695,12 @@ def schematic_library_geometry(
         pins = {}
         attributes = _attributes(symbol)
         for uid, pin in symbol.active("PIN"):
-            if pin.get("partId", body["partId"]) != body["partId"]:
+            if (pin.get("partId") or selected) != selected:
                 continue
             number = attributes[uid].get("Pin Number")
             if number is None:
                 continue
-            angle = pin.get("rotation", 0) % 360
+            angle = (pin.get("rotation") or 0) % 360
             directions = {0: (-1, 0), 90: (0, -1), 180: (1, 0), 270: (0, 1)}
             if angle not in directions:
                 raise Eprj3FormatError(f"{ref}.{number}: non-orthogonal symbol pin")
@@ -698,6 +712,8 @@ def schematic_library_geometry(
                 mirror * dx,
                 dy,
             )
+        if not pins and any(symbol.active("PIN")):
+            raise Eprj3FormatError(f"{ref}: no numbered pins in partId {selected}")
         result[ref] = pins
     return result, extents
 
@@ -1029,7 +1045,134 @@ def publish_files(root: Path, files: dict[Path, bytes]) -> None:
             raise
 
 
+def _sheet_design(root: Path) -> CircuitDesign:
+    (index_path,) = root.glob("*.eprj3")
+    index = json.loads(index_path.read_bytes())
+    sheets = index["profile"]["sheets"]
+    paths = list(root.glob("sch/*/*.esch2"))
+    if len(sheets) != 1 or len(paths) != 1:
+        raise Eprj3FormatError("当前仅支持单页原理图重排 (single SCH_PAGE)")
+    path = paths[0]
+    blocks = parse_document_blocks(path.read_bytes().decode("utf-8"))
+    sheet = blocks[-1]
+    if (
+        sum(b.doc_type == "SCH_PAGE" for b in blocks) != 1
+        or sheet.doc_type != "SCH_PAGE"
+        or sheet.uuid not in sheets
+    ):
+        raise Eprj3FormatError("要求单页原理图且 SCH_PAGE UUID 与工程索引一致")
+    source = _Project(index, {"SCH_PAGE": blocks}, sheet_path=path.relative_to(root), root=root)
+    for file in root.rglob("*"):
+        if file.is_file() and file.suffix.lower() in {
+            ".eprj3",
+            ".ecfg",
+            ".epcb2",
+            ".epan2",
+            ".evar",
+        }:
+            if not file.resolve().is_relative_to(root):
+                raise Eprj3FormatError("Project file outside source directory")
+            source.extras[file.relative_to(root)] = file.read_bytes()
+    library = {b.uuid: next((m for _, m in b.active("META")), {}) for b in blocks}
+    ports = []
+    mirrored = set()
+    parts = []
+    for uid, b, a in _parts(sheet):
+        ref = a.get("Designator")
+        symbol = library.get(a.get("Symbol"), {})
+        if name := global_name(a, symbol.get("title")):
+            source.ports.add(uid)
+            ports.append((b, name))
+            continue
+        if not ref:
+            continue
+        if b.get("isMirror"):
+            mirrored.add(ref)
+        device = library.get(a.get("Device"), {})
+        vendor = device.get("attributes", {})
+        fp = a.get("Footprint") or vendor.get("Footprint") or ""
+        package = library.get(fp, {}).get("title", fp)
+        parts.append(
+            ComponentSpec(
+                designator=ref,
+                name=device.get("title") or a.get("Name") or ref,
+                package=package or "",
+                value=a.get("Value") or vendor.get("Value") or "",
+                lcsc_part=a.get("Supplier Part") or a.get("LCSC") or vendor.get("Supplier Part"),
+                sch_pos=_point(b, sch_unit_to_mm),
+                sch_rotation=api_angle_to_file_angle(b.get("rotation") or 0),
+                pcb_pos=Point2D(x=0, y=0),
+                width_mm=1,
+                footprint_depth_mm=1,
+            )
+        )
+    # CircuitDesign requires a positive board; this placeholder never enters PCB I/O.
+    settings = index.get("metadata", {}).get(EXT, {})
+    design = CircuitDesign(
+        project_name=root.name,
+        schematic_title=path.parent.name,
+        sheet_title=path.stem,
+        board=BoardOutline(width_mm=1, height_mm=1),
+        components=parts,
+        nets=[],
+        metadata=settings.get("metadata", {}),
+        power_rails=settings.get("power_rails", []),
+    )
+    design._eprj3_source = source
+    geometry, _ = schematic_library_geometry(design)
+    for c in parts:
+        if c.designator not in geometry:
+            raise Eprj3FormatError(f"{c.designator}: missing symbol")
+    design.nets, design.wires, design.net_labels = trace_sheet(
+        sheet, design.components, geometry, ports, source.anonymous, mirrored=mirrored
+    )
+    design.metadata["sheet_module_boxes"] = sum(
+        b.get("personaModule") or "DASH" in str(b.get("strokeStyle"))
+        for _, b in sheet.active("RECT")
+    )
+    design.metadata["sheet_notes"] = sum(
+        1 for _, b in sheet.active("TEXT") if b.get("personaModule")
+    )
+    del design._eprj3_source
+    source.baseline = design.model_copy(deep=True)
+    design._eprj3_source = source
+    return design
+
+
+def _encode_sheet(design, project):
+    editor = _Editor(project.main("SCH_PAGE"))
+    groups = set(dict(editor.block.active("WIRE")))
+    obsolete = groups | project.ports
+    editor.remove(
+        lambda k, uid, b: (
+            uid in obsolete
+            or k == "JUNCTION"
+            or (k == "LINE" and b.get("lineGroup") in groups)
+            or (
+                k == "ATTR"
+                and (b.get("parentId") in obsolete or b.get("key") in {"_NETLABEL_", "NET"})
+            )
+        )
+    )
+    _update_components(editor, design, project.baseline, False)
+    _write_wires(editor, design, False, project.docs["SCH_PAGE"])
+    _style_sheet(design, editor)
+    files = dict(project.extras)
+    files[project.sheet_path] = serialize_document_blocks(project.docs["SCH_PAGE"]).encode()
+    return files
+
+
 class Eprj3IO:
+    @staticmethod
+    def read_schematic(project_dir: Path) -> CircuitDesign:
+        root = Path(project_dir).resolve()
+        if root.is_file() and root.suffix.lower() == ".eprj3":
+            root = root.parent
+        try:
+            return _sheet_design(root)
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError) as exc:
+            raise Eprj3FormatError(f"{root.name}: {exc}") from exc
+
     @staticmethod
     def create_empty(design: CircuitDesign, parent: Path) -> Path:
         """Seed a linked folder project for CLI open (which requires an existing index)."""
@@ -1061,7 +1204,16 @@ class Eprj3IO:
         root = Path(output_parent_dir) / _name(design.project_name)
         source = getattr(design, "_eprj3_source", None)
         project = deepcopy(source) if source else _fresh(design)
-        publish_files(root, _encode(design, project))
+        if project.sheet_path:
+            if root.resolve().is_relative_to(project.root) or project.root.is_relative_to(
+                root.resolve()
+            ):
+                raise ValueError("Choose a separate destination for the copy")
+            if root.exists():
+                raise ValueError(f"Destination already exists: {root}")
+            publish_files(root, _encode_sheet(design, project))
+        else:
+            publish_files(root, _encode(design, project))
         return root
 
     @staticmethod

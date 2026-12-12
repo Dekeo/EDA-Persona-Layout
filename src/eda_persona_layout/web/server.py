@@ -25,7 +25,18 @@ from ..eval.model_matrix import ModelMatrixEvaluator
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
-from ..persona.profile import get_builtin_profile, list_builtin_profiles
+from ..persona.learner import apply_learning, learn_from_edit, undo_learning
+from ..persona.profile import (
+    STYLE_LOCK,
+    PersonalStyle,
+    edit_personal,
+    get_builtin_profile,
+    list_builtin_profiles,
+    load_personal,
+    save_personal,
+)
+from ..persona.profiler import extract_personal
+from ..persona.schematic_restyler import restyle_project
 from .progress import live_summary, track_progress
 from .workspace import (
     SessionEdit,
@@ -130,6 +141,51 @@ def ask_design(client, design, revision, history, question, on_event):
         "role_models": roles,
         "metrics": context["metrics"],
     }
+
+
+def _personal(body):
+    use = body.get("use_personal_style", False)
+    if not isinstance(use, bool):
+        raise TypeError("use_personal_style 必须是布尔值")
+    if not use:
+        return None
+    refs = body.get("reference_projects")
+    style = extract_personal(refs) if refs else load_personal()
+    return style.effective(body.get("once"))
+
+
+def _style_request(method, path, body, *, default_restyle_dir=None):
+    if method == "PUT" and path == "/api/style/personal":
+        return edit_personal(body["preferences"]).payload()
+    if method != "POST":
+        raise ValueError("无效操作")
+    if path == "/api/style/reset":
+        return save_personal(PersonalStyle()).payload()
+    if path == "/api/style/extract":
+        style = extract_personal(body["project_paths"])
+        if body.get("save") is True:
+            with STYLE_LOCK:
+                style.history = load_personal().history
+                save_personal(style)
+        return style.payload()
+    if path == "/api/restyle":
+        profile = _personal(body) or get_builtin_profile(
+            body.get("style_preset", "modular_netlabel")
+        )
+        preserve = body.get("preserve_net_names", True)
+        out_dir = (body.get("output_dir") or "").strip() or (
+            str(default_restyle_dir) if default_restyle_dir else ""
+        )
+        if not isinstance(preserve, bool) or not out_dir or not body.get("source_path"):
+            raise ValueError("请检查输入、输出路径及保留网名开关")
+        return restyle_project(body["source_path"], out_dir, profile, preserve_net_names=preserve)
+    if path == "/api/style/learn-from-edit":
+        return learn_from_edit(body["generated_dir"], body["edited_dir"])
+    if path == "/api/style/learn-apply":
+        return apply_learning(body["candidates"])
+    if path == "/api/style/learn-undo":
+        return undo_learning()
+    raise ValueError("未知风格接口")
 
 
 def create_server(
@@ -272,6 +328,7 @@ def create_server(
                 "exit_code",
                 "traces",
                 "critic_report",
+                "style_profile",
                 "artifacts",
                 "output_dir",
                 "delivery",
@@ -348,7 +405,7 @@ def create_server(
                 if self.command == "GET":
                     return self.get(url.path, parse_qs(url.query))
                 body = {}
-                if self.command in {"POST", "PATCH"}:
+                if self.command in {"POST", "PATCH", "PUT"}:
                     size = int(self.headers.get("Content-Length", 0))
                     if not 0 <= size <= 256 * 1024:
                         return self.send_data({"error": "请求过大"}, status=413)
@@ -363,9 +420,11 @@ def create_server(
             except OSError:
                 return self.send_data({"error": "本机文件读写失败"}, status=500)
 
-        do_GET = do_POST = do_PATCH = do_DELETE = dispatch
+        do_GET = do_POST = do_PATCH = do_DELETE = do_PUT = dispatch
 
         def get(self, path, query):
+            if path == "/api/style/personal":
+                return self.send_data(load_personal().payload())
             if path == "/favicon.ico":
                 return self.send_data(b"", "image/x-icon", status=204)
             if path in ASSETS:
@@ -492,6 +551,40 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body, query):
+            if path.startswith("/api/style/") or path == "/api/restyle":
+                try:
+                    token = uuid4().hex[:12]
+                    default_dir = (
+                        output_directory(
+                            settings_manager.load().output_root, root, require_writable=True
+                        )
+                        / "restyle"
+                        / token
+                        if path == "/api/restyle"
+                        else None
+                    )
+                    payload = _style_request(
+                        self.command, path, body, default_restyle_dir=default_dir
+                    )
+                    if path == "/api/restyle":
+                        project = Path(payload["project_path"]).parent
+                        payload["project_dir"] = str(project)
+                        with lock:
+                            projects[("restyle-" + token, 1)] = project_download(
+                                project, project.parent
+                            )
+                            for field, url_field in (
+                                ("before_svg", "before_svg_url"),
+                                ("after_svg", "after_svg_url"),
+                            ):
+                                svg = Path(payload[field])
+                                if published_file(svg):
+                                    key = f"restyle/{token}/{svg.name}"
+                                    previews[key] = svg
+                                    payload[url_field] = "/api/artifact?path=" + quote(key)
+                    return self.send_data(payload)
+                except ValueError as exc:
+                    return self.send_data({"error": str(exc)}, status=400)
             if path.startswith("/api/runs/"):
                 return self.session_action(path, body, query)
             if self.command == "POST" and path == "/api/export-mfg":
@@ -772,6 +865,7 @@ def create_server(
             workflow = workflow_for(body, source, settings)
             cfg = workflow.primary_client.config
             style = body.get("style_preset", prior.get("style_preset") or "modular_netlabel")
+            personal = _personal(body)
             if style not in list_builtin_profiles():
                 raise ValueError("Unknown style")
             message = body.get("message" if entry else "wish_text")
@@ -821,6 +915,7 @@ def create_server(
                     brief = DesignBrief(
                         wish_text=message,
                         style_preset=style,
+                        personal_style=personal,
                         max_repair_rounds=settings.max_repair_rounds,
                     )
                     if current is not None:
@@ -859,6 +954,7 @@ def create_server(
                     )
                     details.update(
                         style_preset=style,
+                        use_personal_style=personal is not None,
                         model=result.provider_info["model"],
                         vendor=result.provider_info["vendor"],
                         provider=source,
