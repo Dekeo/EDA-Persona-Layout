@@ -75,7 +75,9 @@ for (const pin of rails) {
 for (const {net,tip,dx,dy,stub} of branches) {
     const sign = flags.get(net)==='Ground' ? -1 : 1;
     const half=Math.max(12,net.length*4);
-    const offsets=dx ? [0,dx*35,dx*25,dx*15,dx*10] : [0,15,-15,30,-30];
+    // Never fold a vertical stub 180° back onto itself when pin direction opposes flag direction.
+    const offsets=dx ? [0,dx*35,dx*25,dx*15,dx*10] :
+        (dy===sign ? [0,15,-15,30,-30] : [15,-15,25,-25,35,-35]);
     let choice;
     for (const offset of offsets) {
         const bend=[tip[0]+offset,tip[1]];

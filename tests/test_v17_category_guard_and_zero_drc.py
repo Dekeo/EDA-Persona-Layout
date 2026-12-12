@@ -468,3 +468,17 @@ def test_tp4056_named_decoupling_cap_and_2n7002_mosfet_resolve():
     assert resolver._suggested_lcsc_id(mos) == "C8545"
     mos_hit = resolver.select_candidate(mos, [mos_row], "lib", "2N7002")
     assert mos_hit is not None and mos_hit.lcsc_id == "C8545"
+
+
+def test_schematic_js_never_folds_vertical_power_flag_back_over_stub():
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "eda_persona_layout"
+        / "eda"
+        / "native"
+        / "schematic.js"
+    ).read_text(encoding="utf-8")
+    assert "dy===sign ? [0,15,-15,30,-30] : [15,-15,25,-25,35,-35]" in script
