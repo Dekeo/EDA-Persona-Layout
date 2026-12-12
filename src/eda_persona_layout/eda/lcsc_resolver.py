@@ -230,6 +230,8 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
         ("S8550", "C2914406"),
         ("BC847", "C3027113"),
         ("BCV47", "C182127"),
+        ("2N7002", "C8545"),
+        ("AO3400", "C20917"),
         ("MSK12C02", "C431540"),
         ("JSTPH2", "C265438"),
     ):
@@ -253,6 +255,8 @@ _MODELS = (
     "2N3904",
     "BC847",
     "BCV47",
+    "2N7002",
+    "AO3400",
     "MSK-12C02",
 )
 
@@ -319,7 +323,20 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
             return [f"{model} {c.package}", model]
     if ("MODULE" in desc or "模块" in desc) and len(c.pins) == 3:
         return [c.package, c.name]
-    return list(dict.fromkeys(filter(None, [f"{c.name} {c.package}".strip(), c.package, c.name])))
+    return list(
+        dict.fromkeys(
+            filter(
+                None,
+                [
+                    f"{c.value} {c.package}".strip() if c.value else "",
+                    c.value.strip(),
+                    f"{c.name} {c.package}".strip(),
+                    c.package,
+                    c.name,
+                ],
+            )
+        )
+    )
 
 
 def _identity(text):
@@ -683,7 +700,7 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         if kind in {"header", "ph", "xh"} and len(numbers) != len(c.pins):
             continue
         usb = kind == "typec"
-        charger = "tp4056" in request
+        charger = category == "ic" and "tp4056" in request
         transistor = category in _TRANSISTOR_PINS
         if transistor and not _transistor_matches(c, category, text, numbers):
             continue

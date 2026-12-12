@@ -415,3 +415,56 @@ def test_polarity_synonyms_normalize_cleanly():
         "pin1_anode",
         "pin1_cathode",
     ]
+
+
+def test_tp4056_named_decoupling_cap_and_2n7002_mosfet_resolve():
+    from eda_persona_layout.core.models import ComponentSpec, PinDef, origin
+
+    cap = ComponentSpec(
+        designator="C2",
+        name="TP4056 VCC decoupling",
+        value="100nF",
+        role="decoupling",
+        package="0603",
+        width_mm=1.6,
+        footprint_depth_mm=0.8,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[
+            PinDef(number="1", name="VBUS", net="VBUS"),
+            PinDef(number="2", name="GND", net="GND"),
+        ],
+    )
+    cap_row = candidate(
+        "CC0603KRX7R9BB104", "C0603", ["1", "2"], code="C14663", Capacitance="100nF"
+    )
+    hit = resolver.select_candidate(cap, [cap_row], "lib", "cap")
+    assert hit is not None and hit.lcsc_id == "C14663"
+
+    mos = ComponentSpec(
+        designator="Q1",
+        name="LED driver MOSFET",
+        value="2N7002",
+        role="other",
+        package="SOT-23",
+        width_mm=2.9,
+        footprint_depth_mm=1.3,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[
+            PinDef(number="1", name="GATE", net="LED_GATE"),
+            PinDef(number="2", name="SOURCE", net="GND"),
+            PinDef(number="3", name="DRAIN", net="LED_DRIVE"),
+        ],
+    )
+    mos_row = {
+        **candidate("2N7002_C8545", "SOT-23-3P", [], code="C8545"),
+        "pins": [
+            {"pinNumber": "1", "pinName": "G"},
+            {"pinNumber": "2", "pinName": "S"},
+            {"pinNumber": "3", "pinName": "D"},
+        ],
+    }
+    assert resolver._suggested_lcsc_id(mos) == "C8545"
+    mos_hit = resolver.select_candidate(mos, [mos_row], "lib", "2N7002")
+    assert mos_hit is not None and mos_hit.lcsc_id == "C8545"
