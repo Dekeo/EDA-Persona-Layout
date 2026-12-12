@@ -482,11 +482,12 @@ class ArchitectAgent:
                     raise ArchitectureContractError(
                         f"ArchitecturePlan invalid after 3 attempts: {error}"
                     ) from None
-                if "reasoning" in error.lower():
+                escalate = "reasoning" in error.lower() or "valid json object" in error.lower()
+                if escalate:
                     current_max_tokens = min(max(current_max_tokens * 2, 16384), 16384)
                     retry_prompt = (
-                        "Your previous reply spent all output tokens on reasoning and returned no JSON. "
-                        "Keep your reasoning under 200 words and output ONLY the compact JSON object immediately."
+                        "Your previous reply did not finish a valid JSON object (likely truncated by token budget). "
+                        "Keep your reasoning under 200 words and output ONLY ONE compact, complete valid JSON object immediately."
                     )
                 else:
                     if response:
@@ -500,9 +501,9 @@ class ArchitectAgent:
                         "next_max_tokens": current_max_tokens,
                         "reason": error[:220],
                         "message": (
-                            f"第 {attempt + 1} 次输出需修正，自动提升至 {current_max_tokens} tokens "
+                            f"第 {attempt + 1} 次输出未完整闭合 JSON，自动提升至 {current_max_tokens} tokens "
                             f"重试（第 {attempt + 2}/3 次）…"
-                            if "reasoning" in error.lower()
+                            if escalate
                             else f"第 {attempt + 1} 次校验未通过，正在自动修正重试（第 {attempt + 2}/3 次）…"
                         ),
                     }
