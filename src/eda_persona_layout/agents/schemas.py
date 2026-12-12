@@ -18,6 +18,7 @@ class DesignBrief(Model):
     personal_style: StyleProfile | None = None
     reference_projects: list[Path] = Field(default_factory=list)
     enclosure: EnclosureProfile | None = None
+    include_enclosure: bool = True
     allow_dual_side_fallback: bool = False
     max_repair_rounds: int = Field(default=3, ge=0)
 

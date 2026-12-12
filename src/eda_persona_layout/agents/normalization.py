@@ -63,6 +63,8 @@ def _normalize_part(part):
         part["designator"] = _ref(part["designator"])
     role = str(part.get("role", "other")).strip().lower()
     role = part["role"] = _ROLES.get(role, role)
+    if role == "mounting_hole":
+        part.update(name="M3 mounting hole", package="NPTH-3.2", pins=[])
     package = re.sub("[^A-Z0-9]", "", str(part.get("package", "")).upper())
     size = next(
         (v for k, v in _PACKAGES.items() if k in package), _ENVELOPES.get(role, (5, 5, 1.5))

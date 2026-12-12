@@ -147,8 +147,25 @@ class LcedaCliBridge:
             if not closed.ok:
                 self._value(closed)
 
-    def run_mode(self) -> str:
-        return self._value(self.run_command([self.executable, "mode", "query"]))["mode"]
+    def run_mode(self, *, timeout: int = 30) -> str:
+        value = self._value(self.run_command([self.executable, "mode", "query"], timeout=timeout))
+        if not isinstance(value, dict) or value.get("mode") not in (
+            "OFFLINE",
+            "HALF_OFFLINE",
+            "ONLINE",
+        ):
+            raise ValueError("客户端返回了未知运行模式")
+        return value["mode"]
+
+    def switch_run_mode(self, target: str) -> str:
+        if target not in ("half_offline", "offline"):
+            raise ValueError("仅支持切换至 half_offline 或 offline")
+        value = self._value(
+            self.run_command([self.executable, "mode", "switch", "--target", target], timeout=10)
+        )
+        if not isinstance(value, dict) or value.get("mode") != target.upper():
+            raise ValueError(f"客户端没有切换到 {target}")
+        return value["mode"]
 
     def invoke(self, code: str, args: dict | None = None, timeout: int = 90):
         # Put the payload in the source too, so large designs use the stdin transport.

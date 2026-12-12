@@ -27,14 +27,22 @@ def _capacitor(c: ComponentSpec) -> bool:
 class ConstraintExtractor:
     @staticmethod
     def extract(
-        design: CircuitDesign, enclosure: EnclosureProfile | None = None
+        design: CircuitDesign,
+        enclosure: EnclosureProfile | None = None,
+        *,
+        include_enclosure: bool | None = None,
     ) -> PlacementConstraintSet:
-        profile = (
-            enclosure.model_copy(deep=True)
-            if enclosure
-            else EnclosureProfile.model_validate(design.metadata.get("enclosure_profile", {}))
-        )
+        # Native placement extracts again after the real footprint dimensions arrive.
+        if include_enclosure is None:
+            include_enclosure = design.metadata.get("include_enclosure", True)
+        if not include_enclosure:
+            profile = EnclosureProfile(enclosure_name="bare_board", rail_keepout_mm=0)
+        elif enclosure:
+            profile = enclosure.model_copy(deep=True)
+        else:
+            profile = EnclosureProfile.model_validate(design.metadata.get("enclosure_profile", {}))
         result = PlacementConstraintSet(
+            include_enclosure=include_enclosure,
             enclosure=profile,
             **(
                 {"min_component_clearance_mm": design.dfm.min_component_clearance_mm}
@@ -44,6 +52,11 @@ class ConstraintExtractor:
             min_edge_margin_mm=design.dfm.min_component_to_edge_mm,
         )
         parts = sorted(design.components, key=lambda c: c.designator)
+        corners = (
+            ("bl", "tr")
+            if sum(c.role == "mounting_hole" for c in parts) == 2
+            else ("bl", "br", "tl", "tr")
+        )
         nets = defaultdict(set)
         for net in design.nets:
             for ref, _ in net.nodes:
@@ -128,15 +141,15 @@ class ConstraintExtractor:
                         if design.metadata.get("lcsc_resolution")
                         else 0,
                         expected_rotation=rotation,
-                        plug_clearance_mm=c.plug_clearance_mm,
+                        plug_clearance_mm=c.plug_clearance_mm if include_enclosure else 0,
                     )
                 )
-            if c.role == "mounting_hole":
+            if include_enclosure and c.role == "mounting_hole":
                 index = len(result.mounting_keepouts)
                 result.mounting_keepouts.append(
                     MountingKeepoutConstraint(
                         designator=ref,
-                        corner_hint=("bl", "br", "tl", "tr")[index] if index < 4 else "auto",
+                        corner_hint=corners[index] if index < len(corners) else "auto",
                         keepout_radius_mm=c.keepout_radius_mm
                         or profile.mounting_hole_keepout_radius_mm,
                     )
@@ -212,7 +225,7 @@ class ConstraintExtractor:
                     and grounds & nets[a.designator]
                 )
                 cluster(c, members, "power_loop", 11)
-        if ui:
+        if include_enclosure and ui:
             result.user_facing_groups.append(UserFacingGroupConstraint(designators=ui))
         power = [c.designator for c in parts if c.role == "power" or c.module.casefold() == "power"]
         analog = [

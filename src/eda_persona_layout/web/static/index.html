@@ -101,6 +101,7 @@
               <span id="side-model" class="ellipsis">加载中…</span>
             </button>
             <button type="button" class="side-eda" id="side-eda-btn" title="切换 EDA 客户端版本"><span id="side-eda-dot" class="dot"></span><span id="side-eda" class="ellipsis">检测本机嘉立创EDA…</span></button>
+            <button type="button" id="switch-half-offline" hidden title="切换所选客户端的所有窗口，重启后仍生效">切半离线</button>
           </div>
         </div>
       </aside>
@@ -139,7 +140,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.15 个人风格版</span>
+                <span class="ver-badge">v0.16.0</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -183,9 +184,14 @@
                           <option value="mode:mock">🧪 Mock · 离线生成</option>
                         </optgroup>
                       </select>
-                      <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
-                        <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
-                      </button>
+                      <div class="composer-switches">
+                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                          <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
+                        </button>
+                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
+                          <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">考虑外壳装配</span>
+                        </button>
+                      </div>
                       <span class="persona-state" data-persona-state></span>
                     </div>
                     <div class="composer-right">
@@ -197,7 +203,7 @@
                     </div>
                   </div>
                 </div>
-                <p class="composer-tip">Enter 发送 · Shift + Enter 换行 · 生成原理图、PCB 布局与板壳预览，并打包为嘉立创EDA专业版工程</p>
+                <p class="composer-tip">Enter 发送 · Shift + Enter 换行 · 默认生成裸板 Demo，开启「考虑外壳装配」可同时生成板壳预览</p>
               </form>
 
               <div id="eda-float" class="eda-float"><span id="eda-float-dot" class="dot"></span><span id="eda-float-text">检测中…</span></div>
@@ -568,13 +574,18 @@
             <div class="composer-bar">
               <div class="composer-left">
                 <div class="segmented sm" id="chat-mode" role="radiogroup" aria-label="对话模式">
-                  <button type="button" role="radio" data-chat-mode="revise" class="on" aria-checked="true">🔧 改板迭代</button>
-                  <button type="button" role="radio" data-chat-mode="ask" aria-checked="false">💬 仅问答</button>
+                  <button type="button" role="radio" data-chat-mode="revise" class="on" aria-checked="true"><span>🔧 </span>改板<span id="chat-next-rev">迭代</span></button>
+                  <button type="button" role="radio" data-chat-mode="ask" aria-checked="false"><span>💬 仅</span>问答</button>
                 </div>
                 <select id="chat-model-choice" class="mini-select" aria-label="模型与调度方式"></select>
-                <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
-                  <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
-                </button>
+                <div class="composer-switches">
+                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                    <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
+                  </button>
+                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
+                    <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">考虑外壳装配</span>
+                  </button>
+                </div>
                 <span class="persona-state" data-persona-state></span>
               </div>
               <div class="composer-right">
@@ -600,6 +611,7 @@
               <svg class="ic"><use href="#i-x" /></svg>
             </button>
           </div>
+          <p id="pane-warning" class="delivery-warning" role="status" hidden></p>
           <div class="pane-actions">
             <button type="button" class="btn primary sm" id="pane-open"><svg class="ic"><use href="#i-open" /></svg>在嘉立创EDA中打开</button>
             <a id="pane-download" class="btn sm" download=""><svg class="ic"><use href="#i-download" /></svg>下载 .eprj3</a>

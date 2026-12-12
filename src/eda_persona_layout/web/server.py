@@ -491,9 +491,16 @@ def create_server(
                     else:
                         roles[name] = "跟随激活供应商" if name == "architect" else "确定性算法"
                 resolved_eda = resolve_lceda(settings)
+                run_mode = None
+                if resolved_eda and os.getenv("EDA_PERSONA_OFFLINE_ONLY") != "1":
+                    try:
+                        run_mode = LcedaCliBridge(resolved_eda, dry_run=False).run_mode(timeout=2)
+                    except (OSError, ValueError):
+                        pass  # A disconnected client must not block the rest of the workbench.
                 return self.send_data(
                     {
                         "version": __version__,
+                        "lceda_run_mode": run_mode,
                         "lceda_available": resolved_eda is not None,
                         "lceda_edition": settings.lceda_edition,
                         "active_lceda_edition": client_edition(resolved_eda)
@@ -574,6 +581,20 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def mutate(self, path, body, query):
+            if self.command == "POST" and path == "/api/eda/switch-mode":
+                target = body.get("target")
+                if target not in ("half_offline", "offline"):
+                    return self.send_data({"error": "请选择 half_offline 或 offline"}, status=400)
+                if os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1":
+                    return self.send_data({"error": "仅离线运行时无法切换客户端模式"}, status=503)
+                exe = resolve_lceda(settings_manager.load())
+                if not exe:
+                    return self.send_data({"error": "未检测到所选 EDA 客户端"}, status=503)
+                try:
+                    mode = LcedaCliBridge(exe, dry_run=False).switch_run_mode(target)
+                except (OSError, ValueError) as exc:
+                    return self.send_data({"error": f"客户端模式切换失败：{exc}"}, status=502)
+                return self.send_data({"ok": True, "mode": mode})
             if path.startswith("/api/style/") or path == "/api/restyle":
                 try:
                     token = uuid4().hex[:12]
@@ -865,6 +886,9 @@ def create_server(
             return self.send_data({"error": "未找到"}, status=404)
 
         def wish(self, body, entry=None):
+            include_enclosure = body.get("include_enclosure", True)
+            if not isinstance(include_enclosure, bool):
+                raise TypeError("include_enclosure must be boolean")
             settings = settings_manager.load()
             prior = entry["payload"] if entry else {}
             mode = body.get("chat_mode", "revise") if entry else "wish"
@@ -947,6 +971,7 @@ def create_server(
                         run_dir.mkdir()
                     brief = DesignBrief(
                         wish_text=message,
+                        include_enclosure=include_enclosure,
                         style_preset=style,
                         personal_style=personal,
                         max_repair_rounds=settings.max_repair_rounds,

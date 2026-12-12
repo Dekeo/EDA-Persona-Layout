@@ -229,6 +229,7 @@ class HardwareWorkflowOrchestrator:
             exit_code=3,
             mode="upgrade" if source else "revise" if current_design is not None else "wish",
             output_dir=out,
+            delivery={"include_enclosure": brief.include_enclosure},
             style_profile=get_builtin_profile("modular_netlabel"),
             critic_report=CriticReport(exit_code=3, passed=False),
             provider_info={
@@ -306,8 +307,13 @@ class HardwareWorkflowOrchestrator:
             )
             start = now
 
+        def constraints(design):
+            return ConstraintExtractor.extract(
+                design, brief.enclosure, include_enclosure=brief.include_enclosure
+            )
+
         def place(design):
-            rules = ConstraintExtractor.extract(design, brief.enclosure)
+            rules = constraints(design)
             fit = PhysicsEnclosurePlacer.solve(
                 design, rules, allow_dual_side_fallback=brief.allow_dual_side_fallback
             )
@@ -320,7 +326,8 @@ class HardwareWorkflowOrchestrator:
                         2, f"{reason}. Recommended board size {width:g} x {height:g} mm"
                     )
                 )
-            fit.design.metadata["enclosure_profile"] = fit.constraints.enclosure.model_dump()
+            if brief.include_enclosure:
+                fit.design.metadata["enclosure_profile"] = fit.constraints.enclosure.model_dump()
             return fit.design
 
         # Failure diagnostics must never be written into the source project.
@@ -388,12 +395,8 @@ class HardwareWorkflowOrchestrator:
                         history,
                         on_event=callback,
                     )
+                    Eprj3IO.prepare_generated_revision(design)
                 warnings = []
-                if brief.enclosure and brief.enclosure.fixed_cavity:
-                    if brief.enclosure.board_width_mm:
-                        design.board.width_mm = brief.enclosure.board_width_mm
-                    if brief.enclosure.board_height_mm:
-                        design.board.height_mm = brief.enclosure.board_height_mm
             result.design = design
             trace(
                 "warning" if warnings else "ok",
@@ -441,9 +444,7 @@ class HardwareWorkflowOrchestrator:
             input_actions = []
             if source or design.validate_integrity():
                 agent = "Critic"
-                original = DesignCritic.audit(
-                    design, ConstraintExtractor.extract(design, brief.enclosure)
-                )
+                original = DesignCritic.audit(design, constraints(design))
                 trace(
                     "ok" if original.passed else "warning",
                     "Input project audit",
@@ -483,7 +484,9 @@ class HardwareWorkflowOrchestrator:
                 "phase_start",
                 stage_index=4,
                 total_stages=5,
-                message="正在执行物理约束与板壳协同布局…",
+                message="正在执行物理约束与板壳协同布局…"
+                if brief.include_enclosure
+                else "正在执行裸板物理布局…",
             )
             advise(
                 f"{design.project_name}, board: {design.board.width_mm} × {design.board.height_mm} mm, {len(design.components)} parts. {brief.wish_text}"
@@ -494,7 +497,9 @@ class HardwareWorkflowOrchestrator:
             ]
             trace(
                 "repaired" if placed else "ok",
-                "Solved enclosure placement",
+                "Solved enclosure placement"
+                if brief.include_enclosure
+                else "Solved bare board placement",
                 actions=placed,
                 score=result.placement_result.metrics.overall_score,
             )
@@ -558,7 +563,9 @@ class HardwareWorkflowOrchestrator:
                 "phase_start",
                 stage_index=5,
                 total_stages=5,
-                message="正在生成立创EDA工程与3D外壳文件…",
+                message="正在生成立创EDA工程与3D外壳文件…"
+                if brief.include_enclosure
+                else "正在生成立创EDA裸板工程…",
             )
             collect_notes()
             self._deliver(result, brief=brief, on_event=on_event)
@@ -587,11 +594,10 @@ class HardwareWorkflowOrchestrator:
 
     def _native_delivery(self, result, stage, brief, on_event):
         result.delivery["mode"] = "upgrade" if result.mode == "upgrade" else "offline"
-        if (
-            result.mode == "upgrade"
-            or not self.native_lcsc_build
-            or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
-        ):
+        if result.mode == "upgrade":
+            return None
+        if not self.native_lcsc_build or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1":
+            result.delivery["fallback_reason"] = "已禁用原生建图，仅生成离线工程"
             return None
 
         def progress(message):
@@ -608,9 +614,18 @@ class HardwareWorkflowOrchestrator:
         bridge = LcedaCliBridge(executable, dry_run=False)
         try:
             if bridge.run_mode() == "OFFLINE":
-                raise ValueError("客户端处于全离线模式")
+                progress(
+                    "检测到客户端为全离线模式，正在自动切换至半离线模式以加载立创器件库与铺铜…"
+                )
+                try:
+                    bridge.switch_run_mode("half_offline")
+                    if bridge.run_mode() == "OFFLINE":
+                        raise ValueError("切换后客户端仍处于全离线模式")
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"全离线自动切换至半离线模式失败：{exc}") from exc
             with TemporaryDirectory(dir=stage.parent) as native_tmp:
                 native_stage = Path(native_tmp)
+                evidence = {}
                 project, fit = NativeLcedaBuilder(bridge).build(
                     result.design,
                     native_stage,
@@ -618,12 +633,20 @@ class HardwareWorkflowOrchestrator:
                     result.placement_result.constraints.enclosure,
                     brief.allow_dual_side_fallback if brief else False,
                     on_progress=progress,
-                    evidence=result.delivery,
+                    evidence=evidence,
                 )
+                # On Windows a closed editor can briefly retain a directory handle.
+                # Publish the verified files together without renaming that directory.
+                files = {
+                    p.relative_to(native_stage): p.read_bytes()
+                    for p in project.rglob("*")
+                    if p.is_file()
+                }
                 svg = native_stage / "sch_preview.svg"
                 if svg.exists():
-                    svg.replace(stage / svg.name)
-                project = project.rename(stage / project.name)
+                    files[Path(svg.name)] = svg.read_bytes()
+                project = stage / project.name
+            publish_files(stage, files)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result.delivery["fallback_reason"] = str(exc)
             result.warnings.append(f"已降级为离线工程：{exc}")
@@ -631,6 +654,7 @@ class HardwareWorkflowOrchestrator:
             return None
         result.placement_result = fit
         result.design = fit.design
+        result.delivery.update(evidence)
         result.delivery["mode"] = "native"
         if result.delivery["erc"]:
             result.warnings.append("原理图 ERC 有检查项，详见 workflow_trace.json")
@@ -652,7 +676,6 @@ class HardwareWorkflowOrchestrator:
             if result.ok:
                 project = self._native_delivery(result, stage, brief, on_event)
                 design = result.design
-                spec = build_enclosure_spec(design, result.placement_result.constraints)
                 if project is None:
                     if result.delivery["mode"] == "offline":
                         routed = route_board(
@@ -674,7 +697,6 @@ class HardwareWorkflowOrchestrator:
                     errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
                     if errors:
                         raise ValueError("Export verification: " + "; ".join(errors))
-                result.enclosure_spec = spec
                 (stage / "design_snapshot.json").write_text(
                     design.model_dump_json(), encoding="utf-8"
                 )
@@ -682,14 +704,19 @@ class HardwareWorkflowOrchestrator:
                 if result.delivery["mode"] != "native" or not (stage / "sch_preview.svg").exists():
                     render_schematic_svg(design, stage / "sch_preview.svg")
                 render_pcb_svg(design, stage / "pcb_preview.svg")
-                render_enclosure_overlay_svg(
-                    design,
-                    result.placement_result.constraints,
-                    spec,
-                    stage / "enclosure_preview.svg",
-                )
-                write_enclosure_spec(spec, stage / "enclosure_spec.json")
-                export_openscad_shell(spec, stage / "enclosure_shell.scad")
+                if result.delivery["include_enclosure"]:
+                    constraints = result.placement_result.constraints
+                    spec = build_enclosure_spec(design, constraints)
+                    result.enclosure_spec = spec
+                    render_enclosure_overlay_svg(
+                        design, constraints, spec, stage / "enclosure_preview.svg"
+                    )
+                    write_enclosure_spec(spec, stage / "enclosure_spec.json")
+                    export_openscad_shell(spec, stage / "enclosure_shell.scad")
+                else:
+                    (stage / "enclosure_spec.json").write_text(
+                        '{"mode":"bare_board"}', encoding="utf-8"
+                    )
                 artifacts["eprj3"] = str(out / project.name / f"{project.name}.eprj3")
             (stage / "critic_report.json").write_text(
                 result.critic_report.model_dump_json(indent=2), encoding="utf-8"

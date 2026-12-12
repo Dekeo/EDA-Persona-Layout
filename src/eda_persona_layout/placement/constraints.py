@@ -87,6 +87,7 @@ SOLDER_CLEARANCE_MM = 1.8
 
 
 class PlacementConstraintSet(Model):
+    include_enclosure: bool = True
     enclosure: EnclosureProfile = Field(default_factory=EnclosureProfile)
     edge_constraints: list[BoardEdgeConstraint] = Field(default_factory=list)
     micro_clusters: list[MicroClusterConstraint] = Field(default_factory=list)

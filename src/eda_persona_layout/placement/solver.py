@@ -131,7 +131,7 @@ def _preflight(design, rules):
         if w + 2 * m > width + EPS or h + 2 * m > height + EPS:
             reasons.append(f"{r}: footprint {w:g} x {h:g} mm plus margin exceeds board")
         needed_w, needed_h = max(needed_w, w + 2 * m), max(needed_h, h + 2 * m)
-        if c.height_mm > rules.enclosure.max_internal_height_mm:
+        if rules.include_enclosure and c.height_mm > rules.enclosure.max_internal_height_mm:
             reasons.append(
                 f"{r}: height {c.height_mm:g} mm exceeds cavity limit {rules.enclosure.max_internal_height_mm:g} mm; increase lid clearance"
             )

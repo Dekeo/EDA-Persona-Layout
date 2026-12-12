@@ -232,6 +232,14 @@ def _schematic(
                     rotation=api_angle_to_file_angle(attr.get("rotation") or 0),
                 )
             )
+    # Native power flags can name a whole WIRE even when its NET attribute is empty.
+    # Infer only from coincident endpoints, never from PCB assignments or nearby text.
+    flags = defaultdict(set)
+    for label in labels:
+        if label.is_global:
+            flags[label.pos.x, label.pos.y].add(label.net_name)
+    implicit = defaultdict(set)
+    unnamed = defaultdict(list)
     wires = []
     for _, body in block.active("LINE"):
         group = body.get("lineGroup")
@@ -239,13 +247,22 @@ def _schematic(
             continue
         if group not in groups:
             source.errors.append(f"LINE references missing WIRE {group}")
-        wires.append(
-            WireSegment(
-                net_name=names.get(group, ""),
-                start=_point(body, sch_unit_to_mm, "startX", "startY"),
-                end=_point(body, sch_unit_to_mm, "endX", "endY"),
-            )
+        wire = WireSegment(
+            net_name=names.get(group, ""),
+            start=_point(body, sch_unit_to_mm, "startX", "startY"),
+            end=_point(body, sch_unit_to_mm, "endX", "endY"),
         )
+        wires.append(wire)
+        if flags and not wire.net_name:
+            unnamed[group].append(wire)
+            for point in (wire.start, wire.end):
+                implicit[group].update(flags.get((point.x, point.y), ()))
+    for group, candidates in implicit.items():
+        if len(candidates) == 1:
+            for wire in unnamed[group]:
+                wire.net_name = next(iter(candidates))
+        elif candidates:
+            source.errors.append(f"Conflicting global net names on WIRE {group}")
     return components, wires, labels
 
 
@@ -1163,6 +1180,27 @@ def _encode_sheet(design, project):
 
 
 class Eprj3IO:
+    @staticmethod
+    def prepare_generated_revision(design: CircuitDesign) -> None:
+        """Keep embedded libraries when switching a generated board's assembly mode."""
+        source = getattr(design, "_eprj3_source", None)
+        if not source or source.sheet_path or not source.baseline:
+            return
+        meta = source.index.get("metadata", {})
+        changed = source.baseline.metadata.get("include_enclosure", True) != design.metadata.get(
+            "include_enclosure", True
+        )
+        if EXT not in meta or not (changed or meta.get("nativeParts")):
+            return
+        # Standalone NPTH pads, hole annotations, pours and wire attributes belong
+        # to the old layout. A fallback needs new offline symbols and matching pins.
+        revision = _fresh(design)
+        for kind, blocks in source.docs.items():
+            revision.docs[kind][:0] = blocks[:-1]
+        design._eprj3_source = revision
+        for key in ("lcsc_resolution", "routing_pads", "routing"):
+            design.metadata.pop(key, None)
+
     @staticmethod
     def read_schematic(project_dir: Path) -> CircuitDesign:
         root = Path(project_dir).resolve()

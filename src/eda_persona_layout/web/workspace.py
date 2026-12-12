@@ -104,6 +104,11 @@ def sort_key(summary):
 def revision_view(data, rev):
     return {
         "rev": rev,
+        "delivery": {
+            key: value
+            for key, value in data.get("delivery", {}).items()
+            if key in {"mode", "fallback_reason", "include_enclosure"}
+        },
         **{
             key: data.get(key)
             for key in (

@@ -14,6 +14,7 @@ from ..llm.provider import (
     UnifiedLLMClient,
 )
 from ..persona.profile import StyleProfile
+from ..placement.constraints import EnclosureProfile
 from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
 from .topologies import breathing_light, controller
@@ -23,7 +24,7 @@ class ArchitectureContractError(LLMResponseFormatError):
     """The architect exhausted its two schema corrections."""
 
 
-def design_context(design: CircuitDesign) -> dict:
+def design_context(design: CircuitDesign, *, include_enclosure: bool = True) -> dict:
     context = design.model_dump(include={"project_name", "board", "power_rails"})
     context["components"] = [
         c.model_dump(
@@ -43,8 +44,78 @@ def design_context(design: CircuitDesign) -> dict:
             exclude={"pins": {"__all__": {"offset"}}},
         )
         for c in design.components
+        if include_enclosure or c.role != "mounting_hole"
     ]
     return context
+
+
+def _normalize_mounting_holes(
+    plan: ArchitecturePlan, brief: DesignBrief, *, restore_mounts: bool = False
+) -> None:
+    """Apply mechanical policy before the integrity gate, including on revisions."""
+    plan.metadata["include_enclosure"] = brief.include_enclosure
+    if not brief.include_enclosure:
+        plan.metadata.pop("enclosure_profile", None)
+    profile = brief.enclosure or EnclosureProfile.model_validate(
+        plan.metadata.get("enclosure_profile", {})
+    )
+    if brief.include_enclosure and profile.fixed_cavity:
+        plan.board.width_mm = profile.board_width_mm or plan.board.width_mm
+        plan.board.height_mm = profile.board_height_mm or plan.board.height_mm
+
+    holes = [c for c in plan.components if c.role == "mounting_hole"]
+    if not holes and not restore_mounts:
+        return
+    refs = {c.designator for c in holes}
+    parts = [c for c in plan.components if c.role != "mounting_hole"]
+    occupied = {c.designator for c in parts}
+    if refs & occupied:
+        raise ValueError("Mounting hole shares an electrical designator")
+    plan.components = parts
+    if brief.include_enclosure:
+        radius = max(
+            profile.mounting_hole_keepout_radius_mm,
+            max((c.keepout_radius_mm for c in holes), default=0),
+        )
+        if len(holes) in (0, 1, 3):
+            margin = max(profile.rail_keepout_mm, plan.dfm.min_component_to_edge_mm)
+            inset = max(radius, 1.6 + margin)
+            gap = max(2 * radius, 3.2 + plan.dfm.min_component_clearance_mm)
+            count = 4 if min(plan.board.width_mm, plan.board.height_mm) >= 2 * inset + gap else 2
+            names = [f"H{i + 1}" for i in range(count)]
+        else:
+            names = [c.designator for c in holes]
+        if occupied.intersection(names):
+            raise ValueError("Reserve H1–H4 for mounting holes")
+        refs.update(names)
+        for ref in names:
+            plan.components.append(
+                ComponentSpec(
+                    designator=ref,
+                    name="M3 mounting hole",
+                    role="mounting_hole",
+                    package="NPTH-3.2",
+                    pins=[],
+                    module="机械安装孔",
+                    width_mm=3.2,
+                    footprint_depth_mm=3.2,
+                    height_mm=0,
+                    keepout_radius_mm=radius,
+                    sch_pos=origin(),
+                    pcb_pos=origin(),
+                )
+            )
+    kept = []
+    for net in plan.nets:
+        if net.nodes:
+            net.nodes = [node for node in net.nodes if node[0] not in refs]
+            if not net.nodes:
+                continue
+        kept.append(net)
+    plan.nets = kept
+    for rail in plan.power_rails:
+        if rail.source_designator in refs:
+            rail.source_designator = None
 
 
 def _revision_fields(raw, current):
@@ -233,6 +304,15 @@ class ArchitectAgent:
                     ):
                         part.package = package
                         part.width_mm, part.footprint_depth_mm = dimensions[package]
+            # The deterministic editor reuses the last snapshot verbatim. Re-enable
+            # mounting positions when switching a bare board back to a shell.
+            _normalize_mounting_holes(
+                plan,
+                brief,
+                restore_mounts=brief.include_enclosure
+                and current_design is not None
+                and current_design.metadata.get("include_enclosure") is False,
+            )
             design = plan.to_design()
             emit(
                 {
@@ -274,6 +354,19 @@ class ArchitectAgent:
                 {"net_name": "GND", "nominal_v": 0, "is_ground": True},
             ],
         }
+        mechanical = (
+            " 考虑外壳装配，按 enclosure 预留导轨禁区、接口插拔净空及顶面开孔。"
+            "标明器件高度 height_mm 与朝向，遵守腔体高度限制和局部限高区。"
+            "如需安装孔，必须输出 4 颗无电气引脚的 NPTH-3.2 机械孔（pins: []），"
+            "严禁将安装孔连到 GND 或只放 1 颗孔。使用 role=mounting_hole、位号 H1–H4，四角对称。"
+            if brief.include_enclosure
+            else " 本次为裸板 Demo，不要生成机械安装孔（H*）。"
+        )
+        preferences = {"preferred_passive_package": style.preferred_passive_package}
+        if brief.include_enclosure:
+            preferences["enclosure"] = (
+                brief.enclosure.model_dump(exclude_defaults=True) if brief.enclosure else None
+            )
         messages = [
             LLMMessage(
                 role="system",
@@ -287,9 +380,10 @@ class ArchitectAgent:
                     "TYPE-C-16P, 0603, SOIC-8, SOT-23). Prefer basic-library parts. Leave "
                     "lcsc_part empty unless the user explicitly specified a C number (do not guess C numbers). "
                     "Group parts into 3-6 clear functional modules (e.g. USB_Input, Charging, Battery_Switch, Timer_555, LED_Driver) instead of one general block. Roles: mcu, ic, power, passive, decoupling, crystal, "
-                    "connector, protection, led, button, sensor, analog, mounting_hole, other. "
+                    "connector, protection, led, button, sensor, analog, other. "
                     "Specify voltage/source for rails, capacitor polarity and voltage ratings, "
                     "user-facing LEDs, connector edge preferences and unusual dimensions in mm."
+                    + mechanical
                 ),
             ),
             LLMMessage(
@@ -298,10 +392,7 @@ class ArchitectAgent:
                     {
                         "wish": brief.wish_text,
                         "project_name": brief.project_name,
-                        "preferred_passive_package": style.preferred_passive_package,
-                        "enclosure": brief.enclosure.model_dump(exclude_defaults=True)
-                        if brief.enclosure
-                        else None,
+                        **preferences,
                     },
                     ensure_ascii=False,
                 ),
@@ -315,13 +406,15 @@ class ArchitectAgent:
             )
             messages[1].content = json.dumps(
                 {
-                    "current_design": design_context(current_design),
+                    "current_design": design_context(
+                        current_design, include_enclosure=brief.include_enclosure
+                    ),
                     "recent_history": [
                         {"role": item["role"], "content": item["content"][:600]}
                         for item in (history or [])[-6:]
                     ],
                     "instruction": instruction,
-                    "preferred_passive_package": style.preferred_passive_package,
+                    **preferences,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -359,6 +452,7 @@ class ArchitectAgent:
                 if brief.project_name:
                     data["project_name"] = brief.project_name
                 plan = ArchitecturePlan.model_validate(data)
+                _normalize_mounting_holes(plan, brief)
                 design = plan.to_design()
                 if errors := design.validate_integrity():
                     raise ValueError("; ".join(errors))

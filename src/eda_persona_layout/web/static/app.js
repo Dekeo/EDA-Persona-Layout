@@ -1,7 +1,7 @@
 "use strict";
-/* EDA Persona Studio v0.15 — local console.
+/* EDA Persona Studio v0.16 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
- * textContent or text nodes; no innerHTML, no inline handlers in markup. */
+ * textContent or text nodes. */
 
 const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -241,20 +241,34 @@ async function loadStatus() {
         ? status.active_profile + " · " + (status.active_model || "default")
         : "未激活供应商 · Mock 离线";
   const intl = status?.active_lceda_edition === "international";
-  $("side-eda").textContent = !ready
-    ? "离线模式 · 未检测到客户端"
-    : intl
-      ? "EasyEDA Pro 国际版已就绪"
-      : "嘉立创EDA 大陆版已就绪";
-  $("side-eda-btn").title = "当前客户端版本选择：" + editionChoiceLabel(status?.lceda_edition) + "\n点击切换";
-  $("side-eda-dot").className = "dot " + (ready ? "ok" : "idle");
-  $("eda-float-dot").className = "dot " + (ready ? "ok" : "idle");
-  $("eda-float-text").textContent =
-    (ready ? (intl ? "EasyEDA Pro 国际版就绪" : "嘉立创EDA 大陆版就绪") : "离线生成模式") +
-    (status?.version ? " · v" + status.version : "");
+  const mode = status?.lceda_run_mode;
+  const offline = mode === "OFFLINE";
+  const label = { HALF_OFFLINE: "半离线", ONLINE: "在线", OFFLINE: "全离线" }[mode];
+  const client = intl ? "EasyEDA Pro 国际版" : "嘉立创EDA 大陆版";
+  const text = ready ? client + " · " + (label || "模式未知") : "离线模式 · 未检测到客户端";
+  $("side-eda").textContent = text;
+  $("side-eda-btn").title = text + "\n当前客户端版本选择：" + editionChoiceLabel(status?.lceda_edition) + "\n点击切换版本";
+  $("side-eda-btn").classList.toggle("offline", offline);
+  $("switch-half-offline").hidden = !offline;
+  $("side-eda-dot").className = $("eda-float-dot").className = "dot " + (offline ? "warn" : label ? "ok" : "idle");
+  $("eda-float-text").textContent = text + (status?.version ? " · v" + status.version : "");
   syncSaveRoot();
   rebuildModelChoice();
 }
+
+$("switch-half-offline").onclick = async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await api("/api/eda/switch-mode", "POST", { target: "half_offline" });
+    toast("客户端已切换至半离线模式", "ok");
+  } catch (error) {
+    toast(error.message, "warn");
+  } finally {
+    await loadStatus();
+    button.disabled = false;
+  }
+};
 
 /* Composer model selector: orchestration modes + every saved model, grouped by provider. */
 function defaultChoice() {
@@ -967,6 +981,12 @@ $("pane-copy").onclick = () => {
   if (rev?.project_dir) copyText(rev.project_dir, "工程路径");
 };
 
+function deliveryWarning(rev) {
+  const delivery = rev?.delivery;
+  if (delivery?.mode !== "offline") return "";
+  return "当前为离线降级工程（无立创原生符号与铺铜）：" + (delivery.fallback_reason || "未记录降级原因");
+}
+
 function renderPane() {
   const revs = session?.revisions || [];
   if (!revs.some((r) => r.rev === paneRev)) paneRev = revs.at(-1)?.rev ?? null;
@@ -986,6 +1006,13 @@ function renderPane() {
   sel.value = String(paneRev);
   sel.disabled = revs.length < 2;
   const rev = revisionOf(paneRev);
+  const warning = deliveryWarning(rev);
+  $("pane-warning").textContent = warning;
+  $("pane-warning").hidden = !warning;
+  const bare = rev?.delivery?.include_enclosure === false;
+  const structure = document.querySelector('[data-pane="enclosure"]');
+  structure.classList.toggle("bare", bare);
+  structure.title = bare ? "当前为裸板 Demo 模式（未启用外壳装配约束）" : "查看板壳装配约束";
   $("pane-open").disabled = $("pane-copy").disabled = !rev?.project_dir;
   const dl = $("pane-download");
   if (rev?.project_dir) {
@@ -1017,6 +1044,8 @@ const PANE_IMAGES = {
 };
 function paneContent(rev) {
   if (!rev) return [el("p", "该会话暂无可预览的工程版本。", "pane-empty")];
+  if (paneTab === "enclosure" && rev.delivery?.include_enclosure === false)
+    return [el("p", "当前为裸板 Demo 模式（未启用外壳装配约束）", "pane-note")];
   if (paneTab in PANE_IMAGES) {
     const [key, title] = PANE_IMAGES[paneTab];
     const nodes = [];
@@ -1127,7 +1156,8 @@ function filesContent(rev) {
     .sort(([a], [b]) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99);
   for (const [name, url] of entries) {
     const a = el("a", undefined, "file-link");
-    a.append(icon("file"), document.createTextNode(name === "enclosure_spec" ? "enclosure_spec.json · 结构接口坐标" : name + ".json"));
+    const label = rev.delivery?.include_enclosure === false ? "裸板 Demo" : "结构接口坐标";
+    a.append(icon("file"), document.createTextNode(name === "enclosure_spec" ? "enclosure_spec.json · " + label : name + ".json"));
     a.href = url;
     a.target = "_blank";
     a.rel = "noopener";
@@ -1292,6 +1322,8 @@ function assistantMessage(m) {
   body.append(el("p", stripCollab(m.content, m.role_models), "msg-text"));
   if (!ask) {
     const rev = revisionOf(m.revision);
+    const warning = deliveryWarning(rev);
+    if (warning) body.prepend(el("p", warning, "delivery-warning"));
     const sev = rev?.critic_report?.summary_by_severity;
     if (sev) {
       const row = el("div", undefined, "sev-row");
@@ -1422,6 +1454,7 @@ async function submitWish() {
   notice();
   const data = {
     wish_text: text,
+    include_enclosure: enclosureUse,
     style_preset: wishFields.style_preset.value || "modular_netlabel",
     progress_id: crypto.randomUUID(),
   };
@@ -1447,6 +1480,7 @@ async function submitWish() {
   setSending(true);
   try {
     const r = await runTracked(card.mon, data.progress_id, () => api("/api/wish", "POST", data));
+    if (status?.lceda_run_mode === "OFFLINE") void loadStatus();
     if (usedOnce) consumePersonaOnce();
     const shown = inChat() && sessionId === null && $("wish-result").contains(card.node);
     pending = null;
@@ -1484,8 +1518,7 @@ function syncChatComposer() {
   chatText.style.height = "auto";
   chatText.style.height = Math.min(chatText.scrollHeight, 180) + "px";
   $("chat-send").classList.toggle("ready", !!chatText.value.trim() && !pending);
-  const next = session ? "🔧 改板 v" + ((session.revision || 1) + 1) : "🔧 改板迭代";
-  $("chat-mode").querySelector('[data-chat-mode="revise"]').textContent = next;
+  $("chat-next-rev").textContent = session ? " v" + ((session.revision || 1) + 1) : "迭代";
   chatText.placeholder =
     chatMode === "ask"
       ? "直接提问当前板子的问题（不会生成新版本），例如：VBAT 电源轨经过哪些器件？"
@@ -1532,7 +1565,7 @@ async function submitChat() {
   }
   const sid = sessionId;
   const mode = chatMode;
-  const body = { message: text, chat_mode: mode, progress_id: crypto.randomUUID() };
+  const body = { message: text, chat_mode: mode, include_enclosure: enclosureUse, progress_id: crypto.randomUUID() };
   const choice = choicePayload(body);
   const usedOnce = personaPayload(body);
   const nextRev = (session.revision || 1) + 1;
@@ -1558,6 +1591,7 @@ async function submitChat() {
     const r = await runTracked(card.mon, body.progress_id, () =>
       api("/api/runs/" + encodeURIComponent(sid) + "/chat", "POST", body),
     );
+    if (mode !== "ask" && status?.lceda_run_mode === "OFFLINE") void loadStatus();
     if (usedOnce) consumePersonaOnce();
     pending = null;
     if (sessionId === sid && inChat()) {
@@ -2080,6 +2114,7 @@ const MANUAL_SOURCE = "手动设置";
 let persona = null; // saved payload from /api/style/personal
 let personaPreview = null; // unsaved /api/style/extract result
 let personaUse = false; // 「参考个人工程」 — always off on load
+let enclosureUse = false;
 let personaOnce = null; // one-shot overrides from diff-learn 「仅本次」
 let histPaths = [];
 let learnCands = [];
@@ -2133,6 +2168,17 @@ async function loadPersona(quiet = false) {
 }
 
 /* ---- composer pill toggle (welcome + chat, kept in sync) */
+const enclosureToggles = document.querySelectorAll("[data-enclosure-toggle]");
+enclosureToggles.forEach((button) => {
+  button.onclick = () => {
+    enclosureUse = !enclosureUse;
+    enclosureToggles.forEach((toggle) => {
+      toggle.setAttribute("aria-checked", String(enclosureUse));
+      toggle.classList.toggle("on", enclosureUse);
+    });
+  };
+});
+
 function syncPersonaToggles() {
   document.querySelectorAll("[data-persona-toggle]").forEach((b) => {
     b.setAttribute("aria-checked", String(personaUse));

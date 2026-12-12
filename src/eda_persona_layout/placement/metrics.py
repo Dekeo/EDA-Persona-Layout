@@ -8,11 +8,13 @@ from math import hypot
 from typing import Literal
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
-from ..core.units import oriented_offset
+from ..core.units import oriented_offset, pcb_mil_to_mm
 from .constraints import PlacementConstraintSet
 from .extractor import ConstraintExtractor
 
 EPS = 1e-7
+# Native files round the board edge and each centre independently to 0.0001 mil.
+POSITION_TOLERANCE_MM = pcb_mil_to_mm(0.0001) + EPS
 
 
 class LayoutViolation(Model):
@@ -188,7 +190,7 @@ def evaluate_layout(
             ("width", board.width, profile.board_width_mm),
             ("height", board.height, profile.board_height_mm),
         ):
-            if maximum and actual > maximum + EPS:
+            if maximum and actual > maximum + POSITION_TOLERANCE_MM:
                 flag(
                     "fixed_board_size",
                     "P1",
@@ -205,7 +207,7 @@ def evaluate_layout(
         if boxes[a].intersects(boxes[b], -EPS):
             overlaps.append((a, b))
             flag("overlap", "P0", [a, b], "Same-layer footprints overlap")
-        elif boxes[a].intersects(boxes[b], clearance - EPS):
+        elif boxes[a].intersects(boxes[b], clearance - POSITION_TOLERANCE_MM):
             flag(
                 "component_clearance",
                 "P1",
@@ -220,7 +222,8 @@ def evaluate_layout(
             outside.append(r)
             flag("out_of_board", "P0", [r], "Footprint extends beyond board")
         elif r not in edges and not board.contains_box(
-            box, max(constraints.min_edge_margin_mm, profile.rail_keepout_mm) - EPS
+            box,
+            max(constraints.min_edge_margin_mm, profile.rail_keepout_mm) - POSITION_TOLERANCE_MM,
         ):
             flag("edge_margin", "P1", [r], "Footprint enters the edge margin or enclosure rail")
         if c.layer == "bottom" and not profile.allow_bottom_placement:
@@ -230,7 +233,8 @@ def evaluate_layout(
             for z in profile.height_keepout_zones
             if z.bbox.intersects(box, -EPS)
         ]
-        limits.append(("cavity", profile.max_internal_height_mm))
+        if constraints.include_enclosure:
+            limits.append(("cavity", profile.max_internal_height_mm))
         if c.layer == "bottom" and profile.fixed_cavity:
             limits.append(
                 ("under-board space", profile.standoff_height_mm - profile.cutout_tolerance_mm / 2)
@@ -253,7 +257,11 @@ def evaluate_layout(
                         max(constraints.min_edge_margin_mm, profile.rail_keepout_mm),
                         h.corner_hint,
                     )
-                if target and hypot(hole_pos.x - target.x, hole_pos.y - target.y) > EPS:
+                if (
+                    target
+                    and max(abs(hole_pos.x - target.x), abs(hole_pos.y - target.y))
+                    > POSITION_TOLERANCE_MM
+                ):
                     flag("mounting_position", "P0", [r], "Mounting hole moved from fixed centre")
                 rim = min(
                     hole_pos.x - board.min_x,
@@ -261,7 +269,7 @@ def evaluate_layout(
                     hole_pos.y - board.min_y,
                     board.max_y - hole_pos.y,
                 )
-                if rim < h.keepout_radius_mm - EPS:
+                if rim < h.keepout_radius_mm - POSITION_TOLERANCE_MM:
                     boss_hits.add(r)
                     flag(
                         "mounting_keepout",
@@ -279,7 +287,7 @@ def evaluate_layout(
                     hypot(c.pcb_pos.x - hole_pos.x, c.pcb_pos.y - hole_pos.y)
                     - holes[r].keepout_radius_mm,
                 )
-            if gap < h.keepout_radius_mm - EPS:
+            if gap < h.keepout_radius_mm - POSITION_TOLERANCE_MM:
                 boss_hits.add(r)
                 flag(
                     "mounting_keepout",
@@ -295,11 +303,15 @@ def evaluate_layout(
         if r not in parts:
             continue
         gaps = edge_gaps(boxes[r], board)
-        touching = [edge for edge, gap in gaps.items() if abs(gap - rule.setback_mm) <= EPS]
+        touching = [
+            edge
+            for edge, gap in gaps.items()
+            if abs(gap - rule.setback_mm) <= POSITION_TOLERANCE_MM
+        ]
         if touching:
             used.add(rule.edge if rule.edge in touching else touching[0])
         positioned = (
-            abs(gaps[rule.edge] - rule.setback_mm) <= EPS
+            abs(gaps[rule.edge] - rule.setback_mm) <= POSITION_TOLERANCE_MM
             if rule.align_flush
             else gaps[rule.edge] <= min(gaps.values()) + EPS
         )

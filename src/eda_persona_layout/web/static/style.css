@@ -1,4 +1,4 @@
-/* EDA Persona Studio v0.9 — minimal AI-agent desktop workbench */
+/* EDA Persona Studio — minimal AI-agent desktop workbench */
 :root {
   color-scheme: light;
   --bg-shell: #f7f8fa;
@@ -363,6 +363,9 @@ aside {
 }
 .dot.ok {
   background: var(--ok);
+}
+.dot.warn {
+  background: var(--warn);
 }
 .dot.bad {
   background: var(--bad);
@@ -3050,6 +3053,9 @@ main {
   border-top: 1px solid #f0f1f4;
   background: #fff;
 }
+.with-pane .chat-composer {
+  padding-inline: 12px;
+}
 .chat-box {
   max-width: 820px;
   margin: 0 auto;
@@ -3175,6 +3181,24 @@ a.btn.disabled {
 }
 .pane-tabs button:hover {
   background: var(--surface-hover);
+}
+.pane-tabs button.bare:not(.on) {
+  color: #727988;
+}
+.delivery-warning {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid #f4c456;
+  border-left: 4px solid var(--warn);
+  border-radius: 8px;
+  background: #fff5c7;
+  color: #824105;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow-y: auto;
 }
 .pane-tabs button.on {
   background: var(--accent-soft);
@@ -3780,6 +3804,55 @@ a.btn.disabled {
   flex-wrap: wrap;
   row-gap: 6px;
 }
+.composer {
+  container: composer / inline-size;
+}
+.composer-switches {
+  display: flex;
+  gap: 6px;
+}
+.composer-right {
+  flex-shrink: 0;
+}
+@container composer (max-width: 750px) {
+  .composer-right .model-hint {
+    display: none;
+  }
+  #model-choice,
+  #chat-model-choice {
+    max-width: 146px;
+  }
+}
+@container composer (max-width: 680px) {
+  .composer-switches .pill-toggle {
+    font-size: 12px;
+    padding-right: 8px;
+    gap: 5px;
+  }
+  #chat-mode button {
+    padding: 0 6px;
+    white-space: nowrap;
+  }
+  #chat-model-choice {
+    max-width: 100px;
+  }
+}
+@container composer (max-width: 590px) {
+  #chat-mode button span {
+    display: none;
+  }
+  .composer-left {
+    column-gap: 5px;
+  }
+}
+@container composer (max-width: 360px) {
+  .composer-bar {
+    flex-wrap: wrap;
+  }
+  .composer-right {
+    margin-left: auto;
+  }
+}
 
 /* sidebar */
 .side-nav .nav-feature {
@@ -3811,6 +3884,22 @@ button.side-eda {
 button.side-eda:hover {
   background: var(--surface-hover);
   color: var(--text-secondary);
+}
+button.side-eda.offline,
+#switch-half-offline {
+  background: var(--warn-soft);
+  color: #92400e;
+  font-weight: 600;
+}
+#switch-half-offline {
+  margin: 5px 0 0 30px;
+  padding: 3px 10px;
+  border: 1px solid #f6bf5f;
+  border-radius: 999px;
+  font-size: 12px;
+}
+#switch-half-offline:hover {
+  background: #ffedb3;
 }
 
 /* page shell */

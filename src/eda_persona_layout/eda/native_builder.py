@@ -671,6 +671,7 @@ def _verify_saved(index, design, placement, parts):
         b = pads.get(h["ref"], {})
         if (
             b.get("plated") is not False
+            or b.get("netName")
             or abs(b.get("centerX", math.inf) - h["x"]) > 0.01
             or abs(b.get("centerY", math.inf) - h["y"]) > 0.01
             or abs((b.get("hole") or {}).get("width", 0) - h["diameter"]) > 0.01
