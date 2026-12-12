@@ -34,6 +34,9 @@
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13" /></symbol>
       <symbol id="i-pane" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="M14.5 4.5v15" /></symbol>
       <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z" /></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5 13.9 9.6 20 12l-6.1 2.4L12 20.5l-1.9-6.1L4 12l6.1-2.4z" /><path d="M18.5 3.5v3M17 5h3" /></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5" /><path d="M4.5 9.5h10a5 5 0 0 1 0 10H11" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" /></symbol>
     </svg>
 
     <div class="app" id="app">
@@ -54,6 +57,9 @@
           </button>
 
           <nav class="side-nav" aria-label="功能导航">
+            <button type="button" data-view="persona" class="nav-feature">
+              <svg class="ic"><use href="#i-spark" /></svg>个人风格与重排<span class="nav-new">NEW</span>
+            </button>
             <button type="button" data-view="providers">
               <svg class="ic"><use href="#i-plug" /></svg>供应商管理
             </button>
@@ -94,7 +100,7 @@
               <span class="avatar" aria-hidden="true">◉</span>
               <span id="side-model" class="ellipsis">加载中…</span>
             </button>
-            <p class="side-eda"><span id="side-eda-dot" class="dot"></span><span id="side-eda">检测本机嘉立创EDA…</span></p>
+            <button type="button" class="side-eda" id="side-eda-btn" title="切换 EDA 客户端版本"><span id="side-eda-dot" class="dot"></span><span id="side-eda" class="ellipsis">检测本机嘉立创EDA…</span></button>
           </div>
         </div>
       </aside>
@@ -133,7 +139,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.11 多轮对话版</span>
+                <span class="ver-badge">v0.15 个人风格版</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -177,6 +183,10 @@
                           <option value="mode:mock">🧪 Mock · 离线生成</option>
                         </optgroup>
                       </select>
+                      <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                        <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
+                      </button>
+                      <span class="persona-state" data-persona-state></span>
                     </div>
                     <div class="composer-right">
                       <span id="model-hint" class="model-hint ellipsis">Mock 离线</span>
@@ -194,6 +204,150 @@
             </div>
 
             <div id="wish-result" class="wish-result" hidden></div>
+          </section>
+
+          <!-- 个人风格与旧图重排 -->
+          <section id="persona" class="view page persona-page" hidden>
+            <div class="page-head">
+              <div>
+                <h2>个人风格与旧图重排</h2>
+                <p>从工程师旧图学习画图习惯，在陌生新图上零断网复现，并从手动改图中持续学习。</p>
+              </div>
+              <button type="button" class="btn" id="ps-reset"><svg class="ic"><use href="#i-undo" /></svg>重置为默认配置</button>
+            </div>
+
+            <div class="ps-tabs" role="tablist" aria-label="个人风格分页">
+              <button type="button" role="tab" id="ps-tab-habits" data-ps-tab="habits" aria-controls="ps-habits" aria-selected="true"><span class="ps-num">1</span>个人习惯配置</button>
+              <button type="button" role="tab" id="ps-tab-restyle" data-ps-tab="restyle" aria-controls="ps-restyle" aria-selected="false" tabindex="-1"><span class="ps-num">2</span>重排陌生工程</button>
+              <button type="button" role="tab" id="ps-tab-learn" data-ps-tab="learn" aria-controls="ps-learn" aria-selected="false" tabindex="-1"><span class="ps-num">3</span>从手改中学习</button>
+            </div>
+
+            <!-- Tab 1 -->
+            <div class="ps-panel" id="ps-habits" role="tabpanel" aria-labelledby="ps-tab-habits">
+              <article class="set-card">
+                <header class="set-card-head">
+                  <h3>导入历史工程</h3>
+                  <p>添加 1 个或多个本地嘉立创EDA专业版工程目录（含 .eprj3），系统逐项统计你的画图习惯与证据，原工程只读。</p>
+                </header>
+                <div class="ps-body">
+                  <div class="path-row">
+                    <input id="ps-hist-input" class="set-input mono" type="text" spellcheck="false" placeholder="粘贴或选择工程目录，例如 D:\boards\old_board" aria-label="历史工程目录" />
+                    <button type="button" class="btn" id="ps-hist-pick"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                    <button type="button" class="btn" id="ps-hist-add"><svg class="ic"><use href="#i-plus" /></svg>添加到列表</button>
+                  </div>
+                  <div id="ps-hist-list" class="ps-chips" aria-live="polite"></div>
+                  <div class="ps-actions">
+                    <button type="button" class="btn" id="ps-extract-preview">预览提取结果</button>
+                    <button type="button" class="btn primary" id="ps-extract-save"><svg class="ic"><use href="#i-check" /></svg>提取并保存为个人配置</button>
+                  </div>
+                </div>
+              </article>
+
+              <article class="set-card">
+                <header class="set-card-head ps-card-head">
+                  <div>
+                    <h3>逐项习惯清单</h3>
+                    <p>每一项都可单独关闭或微调；修改即时保存到本机个人配置，重启后自动生效。</p>
+                  </div>
+                  <span id="ps-pref-summary" class="badge"></span>
+                </header>
+                <div id="ps-preview-banner" class="ps-banner" hidden></div>
+                <div id="ps-pref-list" class="ps-prefs"></div>
+              </article>
+
+              <div class="ps-foot">
+                <span class="muted">个人配置保存在本机 ~/.eda-persona/personal_style.json</span>
+                <button type="button" class="btn danger" id="ps-reset-bottom">恢复默认配置</button>
+              </div>
+            </div>
+
+            <!-- Tab 2 -->
+            <div class="ps-panel" id="ps-restyle" role="tabpanel" aria-labelledby="ps-tab-restyle" hidden>
+              <article class="set-card">
+                <header class="set-card-head">
+                  <h3>重排陌生工程</h3>
+                  <p>只读原图，在独立副本中按所选风格重排单页原理图，并用独立逐脚网表复核连接关系；PCB 文件保持不变。</p>
+                </header>
+                <div class="ps-body">
+                  <label class="ps-field" for="ps-src">目标单页工程目录</label>
+                  <div class="path-row">
+                    <input id="ps-src" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\target" />
+                    <button type="button" class="btn" data-pick-into="ps-src"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                  </div>
+                  <label class="ps-field" for="ps-out">副本输出目录<small>（留空自动生成独立副本，绝不覆盖原图）</small></label>
+                  <div class="path-row">
+                    <input id="ps-out" class="set-input mono" type="text" spellcheck="false" placeholder="留空 = 默认工作区下自动新建副本目录" />
+                    <button type="button" class="btn" data-pick-into="ps-out"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                  </div>
+                  <div class="ps-options">
+                    <button type="button" class="pill-toggle" role="switch" aria-checked="true" id="ps-use-personal">
+                      <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">使用已确认个人风格</span>
+                    </button>
+                    <label class="chip ps-preset" id="ps-preset-wrap" hidden title="内置对照组风格">
+                      <svg class="ic"><use href="#i-folder" /></svg>
+                      <select id="ps-preset" aria-label="内置对照组风格"></select>
+                    </label>
+                    <label class="check"><input type="checkbox" id="ps-preserve" checked /><span>默认保留原网络名</span></label>
+                  </div>
+                  <div class="ps-actions">
+                    <span id="ps-restyle-progress" class="ps-progress" hidden><span class="mon-dot"></span><span id="ps-restyle-msg">正在重排…</span><span class="mono" id="ps-restyle-timer">0.0 s</span></span>
+                    <button type="button" class="btn primary" id="ps-restyle-run"><svg class="ic"><use href="#i-spark" /></svg>开始风格重排并逐脚复核</button>
+                  </div>
+                </div>
+              </article>
+              <div id="ps-restyle-result" class="ps-result" aria-live="polite"></div>
+            </div>
+
+            <!-- Tab 3 -->
+            <div class="ps-panel" id="ps-learn" role="tabpanel" aria-labelledby="ps-tab-learn" hidden>
+              <article class="set-card">
+                <header class="set-card-head">
+                  <h3>从手动修改中学习</h3>
+                  <p>对比工具生成的工程与你手改后的工程，提取可复用的习惯差异，逐条由你决定是否采纳。</p>
+                </header>
+                <div class="ps-body">
+                  <label class="ps-field" for="ps-gen">工具生成的原工程目录</label>
+                  <div class="path-row">
+                    <input id="ps-gen" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\draft" />
+                    <button type="button" class="btn" data-pick-into="ps-gen"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                  </div>
+                  <label class="ps-field" for="ps-edit">工程师手改后的工程目录</label>
+                  <div class="path-row">
+                    <input id="ps-edit" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\revised" />
+                    <button type="button" class="btn" data-pick-into="ps-edit"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                  </div>
+                  <div class="ps-actions">
+                    <button type="button" class="btn primary" id="ps-learn-run"><svg class="ic"><use href="#i-search" /></svg>分析手改差异</button>
+                  </div>
+                </div>
+              </article>
+
+              <article class="set-card" id="ps-cand-card" hidden>
+                <header class="set-card-head ps-card-head">
+                  <div>
+                    <h3>候选偏好审核</h3>
+                    <p>「仅本次」只作用于下一次开启「参考个人工程」的出图或重排；「保存」写入个人配置，可随时撤销。</p>
+                  </div>
+                  <span id="ps-cand-count" class="badge"></span>
+                </header>
+                <div id="ps-cand-warn" class="ps-warns"></div>
+                <div id="ps-cand-list" class="ps-cands"></div>
+                <div class="ps-card-foot">
+                  <button type="button" class="btn primary" id="ps-learn-apply"><svg class="ic"><use href="#i-check" /></svg>确认应用所选决策</button>
+                </div>
+              </article>
+
+              <article class="set-card">
+                <header class="set-card-head ps-card-head">
+                  <div>
+                    <h3>最近学习记录</h3>
+                    <p>每次「保存到个人配置」都会生成一条记录，撤销时按批次恢复到学习前的值。</p>
+                  </div>
+                  <button type="button" class="btn sm" id="ps-learn-undo"><svg class="ic"><use href="#i-undo" /></svg>撤销上次保存的学习项</button>
+                </header>
+                <div id="ps-history" class="ps-history"></div>
+              </article>
+            </div>
           </section>
 
           <!-- 供应商管理 -->
@@ -358,8 +512,19 @@
                       <h3>桌面与嘉立创EDA 客户端</h3>
                       <p>配置本机嘉立创EDA专业版客户端与自愈策略。</p>
                     </header>
-                    <div class="set-row stack" data-keywords="lceda_path 客户端路径 lceda-pro.exe 嘉立创EDA">
-                      <div class="set-label"><strong>客户端路径（可选）</strong><small>lceda_path · 需为 lceda-pro.exe 的绝对路径</small></div>
+                    <div class="set-row stack" data-keywords="lceda_edition EDA 客户端版本 大陆版 国际版 嘉立创EDA EasyEDA Pro 自动检测">
+                      <div class="set-label"><strong>EDA 客户端版本</strong><small>lceda_edition · 决定建图、重排复核、制造导出与「在立创EDA中打开」调用哪个客户端</small></div>
+                      <div class="set-control grow wrap edition-control">
+                        <div class="segmented pill-seg" id="lceda-edition" role="radiogroup" aria-label="EDA 客户端版本">
+                          <button type="button" role="radio" data-edition="auto" aria-checked="false">自动检测</button>
+                          <button type="button" role="radio" data-edition="mainland" aria-checked="false">大陆版 (嘉立创EDA)</button>
+                          <button type="button" role="radio" data-edition="international" aria-checked="false">国际版 (EasyEDA Pro)</button>
+                        </div>
+                        <div class="edition-detect" id="edition-detect" aria-live="polite"></div>
+                      </div>
+                    </div>
+                    <div class="set-row stack" data-keywords="lceda_path 客户端路径 lceda-pro.exe easyeda-pro.exe 嘉立创EDA">
+                      <div class="set-label"><strong>客户端路径（可选）</strong><small>lceda_path · 需为 lceda-pro.exe / easyeda-pro.exe 的绝对路径，填写后优先于版本选择</small></div>
                       <div class="set-control grow">
                         <input id="set-lceda-path" class="set-input mono" type="text" spellcheck="false" placeholder="留空自动探测本机 lceda-pro.exe" aria-label="客户端路径" />
                       </div>
@@ -407,6 +572,10 @@
                   <button type="button" role="radio" data-chat-mode="ask" aria-checked="false">💬 仅问答</button>
                 </div>
                 <select id="chat-model-choice" class="mini-select" aria-label="模型与调度方式"></select>
+                <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                  <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
+                </button>
+                <span class="persona-state" data-persona-state></span>
               </div>
               <div class="composer-right">
                 <span id="chat-model-hint" class="model-hint ellipsis"></span>
@@ -606,6 +775,17 @@
         <div class="dialog-actions">
           <button type="button" class="btn" data-close>取消</button>
           <button type="submit" class="btn danger-solid">删除</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="confirm-dialog" class="small-dialog" aria-labelledby="confirm-title">
+      <form id="confirm-form" method="dialog" novalidate>
+        <div class="dialog-head"><h2 id="confirm-title">请确认</h2></div>
+        <div class="dialog-body"><p id="confirm-text"></p></div>
+        <div class="dialog-actions">
+          <button type="submit" class="btn" value="cancel">取消</button>
+          <button type="submit" class="btn danger-solid" value="ok" id="confirm-ok">确认</button>
         </div>
       </form>
     </dialog>

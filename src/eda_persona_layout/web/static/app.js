@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.11 — local console.
+/* EDA Persona Studio v0.15 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes; no innerHTML, no inline handlers in markup. */
 
@@ -65,7 +65,7 @@ function notice(message = "", kind = "") {
 }
 async function api(path, method = "GET", data) {
   const opts = { method };
-  if (method === "POST" || method === "PATCH") {
+  if (method === "POST" || method === "PATCH" || method === "PUT") {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(data ?? {});
   }
@@ -154,7 +154,7 @@ let view = "wish";
 let wishMode = "welcome"; // welcome | chat
 function showView(name) {
   view = name;
-  for (const id of ["wish", "providers", "eval", "settings"]) $(id).hidden = id !== name;
+  for (const id of ["wish", "persona", "providers", "eval", "settings"]) $(id).hidden = id !== name;
   document.querySelectorAll(".side-nav [data-view]").forEach((b) => {
     if (b.dataset.view === name) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -168,6 +168,7 @@ function showView(name) {
     if (!settingsData) loadSettings();
     else renderSettings();
   }
+  if (name === "persona") loadPersona();
   if (name !== "wish") renderRuns();
   if (narrow()) setCollapsed(true);
 }
@@ -239,11 +240,18 @@ async function loadStatus() {
       : status?.active_profile
         ? status.active_profile + " · " + (status.active_model || "default")
         : "未激活供应商 · Mock 离线";
-  $("side-eda").textContent = ready ? "嘉立创EDA 已就绪" : "离线生成模式";
+  const intl = status?.active_lceda_edition === "international";
+  $("side-eda").textContent = !ready
+    ? "离线模式 · 未检测到客户端"
+    : intl
+      ? "EasyEDA Pro 国际版已就绪"
+      : "嘉立创EDA 大陆版已就绪";
+  $("side-eda-btn").title = "当前客户端版本选择：" + editionChoiceLabel(status?.lceda_edition) + "\n点击切换";
   $("side-eda-dot").className = "dot " + (ready ? "ok" : "idle");
   $("eda-float-dot").className = "dot " + (ready ? "ok" : "idle");
   $("eda-float-text").textContent =
-    (ready ? "嘉立创EDA就绪" : "离线生成模式") + (status?.version ? " · v" + status.version : "");
+    (ready ? (intl ? "EasyEDA Pro 国际版就绪" : "嘉立创EDA 大陆版就绪") : "离线生成模式") +
+    (status?.version ? " · v" + status.version : "");
   syncSaveRoot();
   rebuildModelChoice();
 }
@@ -852,7 +860,9 @@ function inChat() {
 function syncChrome() {
   const chat = inChat();
   const title =
-    view === "providers"
+    view === "persona"
+      ? "个人风格与旧图重排"
+      : view === "providers"
       ? "供应商管理"
       : view === "eval"
         ? "兼容性评测"
@@ -1416,6 +1426,7 @@ async function submitWish() {
     progress_id: crypto.randomUUID(),
   };
   const choice = choicePayload(data);
+  const usedOnce = personaPayload(data);
   if (sessionOutputRoot) data.output_root = sessionOutputRoot;
   const title = text.length > 24 ? text.slice(0, 24) + "…" : text;
   const card = pendingCard(false);
@@ -1426,7 +1437,7 @@ async function submitWish() {
     title,
     userNode: userBubble(text, [
       ["首次需求", "accent"],
-      [styleLabel(data.style_preset), ""],
+      [data.use_personal_style ? "参考个人工程" : styleLabel(data.style_preset), data.use_personal_style ? "accent" : ""],
       [choiceModelLabel(choice), ""],
     ]),
     cardNode: card.node,
@@ -1436,6 +1447,7 @@ async function submitWish() {
   setSending(true);
   try {
     const r = await runTracked(card.mon, data.progress_id, () => api("/api/wish", "POST", data));
+    if (usedOnce) consumePersonaOnce();
     const shown = inChat() && sessionId === null && $("wish-result").contains(card.node);
     pending = null;
     wishFields.wish_text.value = "";
@@ -1522,6 +1534,7 @@ async function submitChat() {
   const mode = chatMode;
   const body = { message: text, chat_mode: mode, progress_id: crypto.randomUUID() };
   const choice = choicePayload(body);
+  const usedOnce = personaPayload(body);
   const nextRev = (session.revision || 1) + 1;
   const card = pendingCard(mode === "ask");
   if (choice.mode === "role_routing" && status?.role_models) card.mon.roleModels = status.role_models;
@@ -1531,6 +1544,7 @@ async function submitChat() {
     title: session.title,
     userNode: userBubble(text, [
       [mode === "ask" ? "问答" : "改板 → v" + nextRev, "accent"],
+      ...(body.use_personal_style && mode !== "ask" ? [["参考个人工程", ""]] : []),
       [choiceModelLabel(choice), ""],
     ]),
     cardNode: card.node,
@@ -1544,6 +1558,7 @@ async function submitChat() {
     const r = await runTracked(card.mon, body.progress_id, () =>
       api("/api/runs/" + encodeURIComponent(sid) + "/chat", "POST", body),
     );
+    if (usedOnce) consumePersonaOnce();
     pending = null;
     if (sessionId === sid && inChat()) {
       session = r;
@@ -2007,6 +2022,926 @@ function abortCard(reason, wishText) {
   return card;
 }
 
+/* ------------------------------------------------------------------ personal style workbench */
+const PREF_META = {
+  wiring_style: {
+    label: "连线风格",
+    kind: "enum",
+    options: { net_label_modular: "网络标签模块化", direct_signal_flow: "信号流直连", hybrid: "标签 + 直连混合" },
+  },
+  signal_flow: { label: "信号流向", kind: "enum", options: { left_to_right: "左进右出", top_to_bottom: "上进下出" } },
+  use_module_boxes: { label: "模块虚线框", kind: "bool" },
+  power_rail_style: {
+    label: "电源命名风格",
+    kind: "enum",
+    options: { plus_prefix: "+5V 加号前缀", bare_voltage: "5V 裸电压", vcc_prefix: "VCC_5V 前缀" },
+  },
+  net_naming_case: {
+    label: "网络大小写",
+    kind: "enum",
+    options: { UPPER_SNAKE: "大写下划线 UPPER_SNAKE", PascalCase: "帕斯卡 PascalCase", preserve: "保留原样" },
+  },
+  preferred_passive_package: { label: "默认阻容封装", kind: "package" },
+  component_pitch_x_mm: { label: "器件横向间距", kind: "num" },
+  component_pitch_y_mm: { label: "器件纵向间距", kind: "num" },
+  min_pin_stub_mm: { label: "引脚短线长度", kind: "num" },
+  add_module_notes: { label: "模块注释", kind: "bool" },
+  module_gap_mm: { label: "模块间距", kind: "num", more: true },
+  grid_mm: { label: "栅格", kind: "num", more: true },
+  gnd_name: { label: "地网络名称", kind: "text", more: true },
+  show_designator: { label: "显示位号", kind: "bool", more: true },
+  show_value: { label: "显示参数值", kind: "bool", more: true },
+  avoid_a4_title_block: { label: "避让 A4 标题栏", kind: "bool", more: true },
+  preferred_lcsc_parts: { label: "偏好立创料号", kind: "dict", more: true },
+};
+/* Mirrors StyleProfile defaults: the value an item falls back to when it is switched off. */
+const PREF_DEFAULTS = {
+  wiring_style: "net_label_modular",
+  signal_flow: "left_to_right",
+  use_module_boxes: true,
+  grid_mm: 2.54,
+  min_pin_stub_mm: 5.08,
+  module_gap_mm: 15.24,
+  component_pitch_x_mm: 25.4,
+  component_pitch_y_mm: 20.32,
+  power_rail_style: "plus_prefix",
+  gnd_name: "GND",
+  net_naming_case: "UPPER_SNAKE",
+  preferred_passive_package: "0603",
+  preferred_lcsc_parts: {},
+  avoid_a4_title_block: true,
+  show_designator: true,
+  show_value: true,
+  add_module_notes: true,
+};
+const PACKAGES = ["0201", "0402", "0603", "0805", "1206"];
+const MANUAL_SOURCE = "手动设置";
+
+let persona = null; // saved payload from /api/style/personal
+let personaPreview = null; // unsaved /api/style/extract result
+let personaUse = false; // 「参考个人工程」 — always off on load
+let personaOnce = null; // one-shot overrides from diff-learn 「仅本次」
+let histPaths = [];
+let learnCands = [];
+let learnWarnings = [];
+let personaRequest = null;
+
+function prefLabel(key) {
+  return PREF_META[key]?.label || key;
+}
+function fmtPref(key, value) {
+  const meta = PREF_META[key] || {};
+  if (value === undefined || value === null) return "—";
+  if (meta.kind === "enum") return meta.options[value] || String(value);
+  if (meta.kind === "bool" || typeof value === "boolean") return value ? "开启" : "关闭";
+  if (meta.kind === "num") return Number(value).toFixed(2).replace(/\.?0+$/, "") + " mm";
+  if (meta.kind === "dict" || typeof value === "object") return Object.keys(value).length + " 条映射";
+  return String(value);
+}
+function personaProjects(data = persona) {
+  const set = new Set();
+  for (const p of Object.values(data?.preferences || {}))
+    for (const s of p.sources || []) if (s !== MANUAL_SOURCE) set.add(s);
+  return set;
+}
+function personaCustomized(data = persona) {
+  return Object.values(data?.preferences || {}).some((p) => (p.sources || []).length);
+}
+function storePersona(payload) {
+  persona = {
+    preferences: payload.preferences || {},
+    history: payload.history || [],
+    profile: payload.profile || {},
+    builtin_profiles: payload.builtin_profiles || [],
+  };
+}
+
+async function loadPersona(quiet = false) {
+  if (personaRequest) return personaRequest;
+  personaRequest = (async () => {
+    try {
+      storePersona(await api("/api/style/personal"));
+    } catch (e) {
+      if (!quiet) toast("读取个人风格失败：" + e.message, "bad");
+    } finally {
+      personaRequest = null;
+    }
+    renderPersona();
+    syncPersonaToggles();
+  })();
+  return personaRequest;
+}
+
+/* ---- composer pill toggle (welcome + chat, kept in sync) */
+function syncPersonaToggles() {
+  document.querySelectorAll("[data-persona-toggle]").forEach((b) => {
+    b.setAttribute("aria-checked", String(personaUse));
+    b.classList.toggle("on", personaUse);
+  });
+  const projects = personaProjects().size;
+  const onceCount = Object.keys(personaOnce || {}).length;
+  document.querySelectorAll("[data-persona-state]").forEach((box) => {
+    box.replaceChildren();
+    if (!personaUse || !persona) return;
+    if (projects || personaCustomized()) {
+      const badge = el(
+        "span",
+        projects ? "已启用 · " + projects + " 个历史工程" : "个人配置已就绪",
+        "persona-badge",
+      );
+      badge.prepend(icon("check"));
+      if (onceCount) badge.append(el("span", " · 含 " + onceCount + " 项仅本次", "persona-once"));
+      badge.title = "点击查看与调整个人习惯";
+      badge.tabIndex = 0;
+      badge.setAttribute("role", "link");
+      const go = () => openPersona("habits");
+      badge.onclick = go;
+      badge.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          go();
+        }
+      };
+      box.append(badge);
+    } else {
+      const go = btn("导入旧图提取习惯 →", "persona-go");
+      go.title = "还没有导入过历史工程：去「个人风格」页导入旧图";
+      go.onclick = () => openPersona("habits", true);
+      box.append(go);
+    }
+  });
+}
+document.querySelectorAll("[data-persona-toggle]").forEach((b) => {
+  b.onclick = () => {
+    personaUse = !personaUse;
+    syncPersonaToggles();
+    if (personaUse && !persona) loadPersona();
+    toast(
+      personaUse ? "已开启「参考个人工程」：按已保存的个人风格出图" : "已关闭「参考个人工程」：按所选内置工程规范出图",
+      "",
+    );
+  };
+});
+/* Adds use_personal_style (+ one-shot overrides) to a wish/chat body; returns true if `once` was sent. */
+function personaPayload(target) {
+  target.use_personal_style = personaUse;
+  if (personaUse && personaOnce && Object.keys(personaOnce).length) {
+    target.once = { ...personaOnce };
+    return true;
+  }
+  return false;
+}
+function consumePersonaOnce() {
+  personaOnce = null;
+  syncPersonaToggles();
+  renderHistory();
+}
+function openPersona(tab, focusImport = false) {
+  showView("persona");
+  setPsTab(tab);
+  if (focusImport) $("ps-hist-input").focus({ preventScroll: true });
+}
+
+/* ---- tabs */
+function setPsTab(name) {
+  document.querySelectorAll("[data-ps-tab]").forEach((t) => {
+    const on = t.dataset.psTab === name;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    $(t.getAttribute("aria-controls")).hidden = !on;
+  });
+}
+document.querySelectorAll("[data-ps-tab]").forEach((t, i, all) => {
+  t.onclick = () => setPsTab(t.dataset.psTab);
+  t.onkeydown = (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const next = all[(i + step + all.length) % all.length];
+    setPsTab(next.dataset.psTab);
+    next.focus();
+  };
+});
+
+/* ---- confirm dialog */
+function confirmDialog(title, text, okLabel = "确认") {
+  const dlg = $("confirm-dialog");
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = okLabel;
+  dlg.returnValue = "";
+  dlg.showModal();
+  return new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
+  });
+}
+
+/* ---- folder inputs */
+function cleanPath(text) {
+  return String(text || "")
+    .trim()
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+async function pickInto(input, button) {
+  button.disabled = true;
+  try {
+    const path = await pickDirectory(cleanPath(input.value));
+    if (path) input.value = path;
+    return path;
+  } catch (e) {
+    if (e.noGui) {
+      input.focus();
+      toast("当前环境无法打开文件夹选择窗口，请直接粘贴本地工程目录路径。", "warn");
+    } else toast(e.message, "bad");
+    return null;
+  } finally {
+    button.disabled = false;
+  }
+}
+document.querySelectorAll("[data-pick-into]").forEach((b) => {
+  b.onclick = () => pickInto($(b.dataset.pickInto), b);
+});
+
+/* ---- Tab 1: history projects + preference list */
+function addHistPath(path) {
+  path = cleanPath(path);
+  if (!path) return false;
+  if (!histPaths.includes(path)) histPaths.push(path);
+  renderHistList();
+  return true;
+}
+function renderHistList() {
+  const list = $("ps-hist-list");
+  list.replaceChildren();
+  histPaths.forEach((path, i) => {
+    const chip = el("span", undefined, "ref-chip ps-path-chip");
+    chip.title = path;
+    chip.append(icon("folder"), el("span", baseName(path), "ellipsis"));
+    const x = btn("", "ref-chip-x");
+    x.setAttribute("aria-label", "移除 " + path);
+    x.append(icon("x"));
+    x.onclick = () => {
+      histPaths.splice(i, 1);
+      renderHistList();
+    };
+    chip.append(x);
+    list.append(chip);
+  });
+  if (!histPaths.length)
+    list.append(el("span", "尚未添加历史工程 · 可添加多个，样本越多习惯判断越稳定", "muted ps-empty-line"));
+}
+$("ps-hist-add").onclick = () => {
+  const input = $("ps-hist-input");
+  if (addHistPath(input.value)) input.value = "";
+  else {
+    input.focus();
+    toast("请先输入或选择一个工程目录", "warn");
+  }
+};
+$("ps-hist-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    $("ps-hist-add").onclick();
+  }
+});
+$("ps-hist-pick").onclick = async () => {
+  const input = $("ps-hist-input");
+  const path = await pickInto(input, $("ps-hist-pick"));
+  if (path) {
+    addHistPath(path);
+    input.value = "";
+  }
+};
+async function runExtract(save, button) {
+  const pendingText = cleanPath($("ps-hist-input").value);
+  if (pendingText) {
+    addHistPath(pendingText);
+    $("ps-hist-input").value = "";
+  }
+  if (!histPaths.length) {
+    $("ps-hist-input").focus();
+    toast("请先添加至少一个历史工程目录", "warn");
+    return;
+  }
+  const label = button.lastChild.textContent;
+  button.disabled = true;
+  button.classList.add("loading");
+  button.lastChild.textContent = save ? "正在提取并保存…" : "正在提取…";
+  try {
+    const r = await api("/api/style/extract", "POST", { project_paths: [...histPaths], save });
+    if (save) {
+      storePersona(r);
+      personaPreview = null;
+      toast("已从 " + histPaths.length + " 个历史工程提取习惯并保存，重启后自动生效", "ok");
+    } else {
+      personaPreview = r;
+      toast("预览已生成（尚未保存），确认无误后点击「保存此预览」", "");
+    }
+    renderPrefs();
+    syncPersonaToggles();
+  } catch (e) {
+    toast("提取失败：" + e.message, "bad");
+  } finally {
+    button.disabled = false;
+    button.classList.remove("loading");
+    button.lastChild.textContent = label;
+  }
+}
+$("ps-extract-preview").onclick = () => runExtract(false, $("ps-extract-preview"));
+$("ps-extract-save").onclick = () => runExtract(true, $("ps-extract-save"));
+
+async function resetPersona() {
+  const ok = await confirmDialog(
+    "恢复默认个人配置？",
+    "将清空所有已提取的习惯、手动调整与学习历史，并恢复系统默认值。此操作不可撤销。",
+    "恢复默认",
+  );
+  if (!ok) return;
+  try {
+    storePersona(await api("/api/style/reset", "POST", {}));
+    personaPreview = null;
+    personaOnce = null;
+    renderPersona();
+    syncPersonaToggles();
+    toast("已恢复默认个人配置", "ok");
+  } catch (e) {
+    toast("重置失败：" + e.message, "bad");
+  }
+}
+$("ps-reset").onclick = $("ps-reset-bottom").onclick = resetPersona;
+
+async function putPref(key, change) {
+  try {
+    storePersona(await api("/api/style/personal", "PUT", { preferences: { [key]: change } }));
+    const what =
+      "enabled" in change
+        ? (change.enabled ? "已启用「" : "已关闭「") + prefLabel(key) + "」"
+        : "「" + prefLabel(key) + "」已改为 " + fmtPref(key, change.value);
+    toast(what + " · 已保存，重启后自动生效", "ok");
+  } catch (e) {
+    toast("保存失败：" + e.message, "bad");
+  }
+  renderPrefs();
+  syncPersonaToggles();
+}
+function prefControl(key, pref, readOnly) {
+  const meta = PREF_META[key] || { kind: typeof pref.value === "number" ? "num" : "text" };
+  const label = prefLabel(key);
+  let node;
+  if (meta.kind === "bool") {
+    node = el("div", undefined, "segmented sm ps-bool");
+    node.setAttribute("role", "radiogroup");
+    node.setAttribute("aria-label", label);
+    for (const [v, text] of [
+      [true, "开启"],
+      [false, "关闭"],
+    ]) {
+      const b = btn(text);
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(pref.value === v));
+      b.classList.toggle("on", pref.value === v);
+      b.disabled = readOnly;
+      b.dataset.fk = key + ":" + v;
+      b.onclick = () => pref.value !== v && putPref(key, { value: v });
+      node.append(b);
+    }
+    return node;
+  }
+  if (meta.kind === "enum" || meta.kind === "package") {
+    node = el("select", undefined, "set-select ps-select");
+    const opts =
+      meta.kind === "enum"
+        ? Object.entries(meta.options)
+        : [...new Set([...PACKAGES, String(pref.value)])].map((p) => [p, p]);
+    if (meta.kind === "enum" && !(pref.value in meta.options)) opts.push([pref.value, String(pref.value)]);
+    for (const [v, text] of opts) node.add(new Option(text, v));
+    node.value = String(pref.value);
+    node.onchange = () => putPref(key, { value: node.value });
+  } else if (meta.kind === "num") {
+    node = el("span", undefined, "ps-num-wrap");
+    const input = el("input", undefined, "set-input ps-num-input mono");
+    Object.assign(input, { type: "number", min: "0.01", step: "0.01", value: String(pref.value) });
+    input.setAttribute("aria-label", label + "（mm）");
+    input.dataset.fk = key;
+    input.disabled = readOnly;
+    const commit = () => {
+      const v = Number(input.value);
+      if (!(v > 0) || !Number.isFinite(v)) {
+        toast("「" + label + "」必须是大于 0 的数值", "warn");
+        input.value = String(pref.value);
+        return;
+      }
+      if (Math.abs(v - Number(pref.value)) > 1e-9) putPref(key, { value: v });
+    };
+    input.onchange = commit;
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") input.blur();
+    };
+    node.append(input, el("small", "mm", "ps-unit"));
+    return node;
+  } else if (meta.kind === "dict") {
+    node = el("span", fmtPref(key, pref.value), "set-value");
+    node.title = JSON.stringify(pref.value);
+    return node;
+  } else {
+    node = el("input", undefined, "set-input ps-text-input mono");
+    Object.assign(node, { type: "text", value: String(pref.value ?? ""), maxLength: 32 });
+    node.onchange = () => {
+      const v = node.value.trim();
+      if (!v) {
+        toast("「" + label + "」不能为空", "warn");
+        node.value = String(pref.value ?? "");
+      } else if (v !== pref.value) putPref(key, { value: v });
+    };
+  }
+  node.setAttribute("aria-label", label);
+  node.dataset.fk = key;
+  node.disabled = readOnly;
+  return node;
+}
+function prefRow(key, pref, readOnly) {
+  const row = el("div", undefined, "ps-pref" + (pref.enabled ? "" : " off"));
+  const name = el("div", undefined, "ps-pref-name");
+  name.append(el("strong", prefLabel(key)), el("small", key, "mono"));
+
+  const val = el("div", undefined, "ps-pref-val");
+  val.append(prefControl(key, pref, readOnly));
+  val.append(
+    el(
+      "small",
+      pref.enabled
+        ? "生效值：" + fmtPref(key, pref.value)
+        : "已关闭 · 使用默认（" + fmtPref(key, PREF_DEFAULTS[key]) + "）",
+      "ps-eff" + (pref.enabled ? "" : " off"),
+    ),
+  );
+
+  const ev = el("div", undefined, "ps-pref-ev");
+  const sources = [...new Set(pref.sources || [])];
+  if (sources.length) {
+    const list = el("div", undefined, "ps-sources");
+    list.append(el("span", "来源工程", "ps-ev-label"));
+    for (const s of sources) {
+      const chip = el("span", s === MANUAL_SOURCE ? s : baseName(s), "ps-src" + (s === MANUAL_SOURCE ? " manual" : ""));
+      chip.title = s;
+      list.append(chip);
+    }
+    ev.append(list);
+  }
+  const stats = el("div", undefined, "ps-stats");
+  stats.append(el("span", "支持样本 " + num(pref.support_count), "ps-stat"));
+  const conf = Math.round(100 * (Number(pref.confidence) || 0));
+  const meter = el("span", undefined, "ps-stat ps-conf" + (conf >= 67 ? " hi" : conf >= 34 ? " mid" : ""));
+  const bar = el("span", undefined, "ps-meter");
+  const fill = el("span");
+  fill.style.width = conf + "%";
+  bar.append(fill);
+  meter.append(document.createTextNode("置信度 " + conf + "%"), bar);
+  stats.append(meter);
+  ev.append(stats);
+  if (pref.fallback_reason) ev.append(el("span", "回退：" + pref.fallback_reason, "ps-fallback"));
+
+  const sw = el("label", undefined, "switch");
+  const input = el("input");
+  Object.assign(input, { type: "checkbox", checked: !!pref.enabled, disabled: readOnly });
+  input.setAttribute("aria-label", "启用「" + prefLabel(key) + "」");
+  input.dataset.fk = key + ":enabled";
+  input.onchange = () => putPref(key, { enabled: input.checked });
+  sw.append(input, el("span", undefined, "switch-track"));
+  const swWrap = el("div", undefined, "ps-pref-sw");
+  swWrap.append(sw, el("small", pref.enabled ? "已启用" : "已关闭", "ps-sw-text"));
+
+  row.append(name, val, ev, swWrap);
+  return row;
+}
+function renderPrefs() {
+  const list = $("ps-pref-list");
+  const focusKey = document.activeElement?.dataset?.fk;
+  const moreOpen = list.querySelector("details.ps-more")?.open;
+  list.replaceChildren();
+  const data = personaPreview || persona;
+  const banner = $("ps-preview-banner");
+  banner.hidden = !personaPreview;
+  if (personaPreview) {
+    const n = personaProjects(personaPreview).size;
+    banner.replaceChildren(
+      el("span", "预览结果 · 尚未保存。以下是从 " + n + " 个工程提取的习惯，当前生效配置未改变。", "ps-banner-text"),
+    );
+    const save = btn("保存此预览", "btn primary sm", "check");
+    save.onclick = () => runExtract(true, $("ps-extract-save"));
+    const drop = btn("放弃预览", "btn sm");
+    drop.onclick = () => {
+      personaPreview = null;
+      renderPrefs();
+    };
+    banner.append(save, drop);
+  }
+  if (!data) {
+    list.append(el("p", "正在读取个人配置…", "muted ps-loading"));
+    $("ps-pref-summary").textContent = "";
+    return;
+  }
+  const prefs = data.preferences || {};
+  const keys = [...Object.keys(PREF_META).filter((k) => k in prefs), ...Object.keys(prefs).filter((k) => !(k in PREF_META))];
+  const head = el("div", undefined, "ps-pref ps-pref-head");
+  for (const h of ["习惯项", "当前值 / 生效值", "来源与证据", "启用"]) head.append(el("span", h));
+  list.append(head);
+  const main = keys.filter((k) => !PREF_META[k]?.more);
+  const more = keys.filter((k) => PREF_META[k]?.more);
+  for (const k of main) list.append(prefRow(k, prefs[k], !!personaPreview));
+  if (more.length) {
+    const det = el("details", undefined, "ps-more");
+    det.open = !!moreOpen;
+    const sum = el("summary");
+    sum.append(icon("chevron", "ic chev"), document.createTextNode("更多习惯项（" + more.length + "）"));
+    det.append(sum);
+    for (const k of more) det.append(prefRow(k, prefs[k], !!personaPreview));
+    list.append(det);
+  }
+  const enabled = keys.filter((k) => prefs[k].enabled).length;
+  const evidenced = keys.filter((k) => prefs[k].support_count > 0).length;
+  $("ps-pref-summary").textContent =
+    "已启用 " + enabled + "/" + keys.length + " · 有证据 " + evidenced + " 项 · " + personaProjects(data).size + " 个历史工程";
+  if (focusKey) list.querySelector('[data-fk="' + CSS.escape(focusKey) + '"]')?.focus({ preventScroll: true });
+}
+
+/* ---- Tab 2: restyle a foreign project */
+function syncRestyleMode() {
+  const on = $("ps-use-personal").getAttribute("aria-checked") === "true";
+  $("ps-use-personal").classList.toggle("on", on);
+  $("ps-preset-wrap").hidden = on;
+}
+$("ps-use-personal").onclick = () => {
+  const b = $("ps-use-personal");
+  b.setAttribute("aria-checked", String(b.getAttribute("aria-checked") !== "true"));
+  syncRestyleMode();
+};
+syncRestyleMode();
+function auditItem(item) {
+  return typeof item === "string" ? item : JSON.stringify(item);
+}
+function metricChip(text, kind = "") {
+  return el("span", text, "ps-metric" + (kind ? " " + kind : ""));
+}
+function renderRestyleResult(r) {
+  const out = $("ps-restyle-result");
+  const a = r.audit || {};
+  const passed = !!a.passed;
+  const nodes = [];
+
+  const strip = el("div", undefined, "ps-audit " + (passed ? "ok" : "bad"));
+  const title = el("div", undefined, "ps-audit-title");
+  title.append(
+    el("span", passed ? "✓" : "✕", "ps-audit-mark"),
+    el("strong", passed ? "逐脚网表复核通过" : "逐脚网表复核未通过 · 已拦截"),
+  );
+  strip.append(title);
+  const metrics = el("div", undefined, "ps-metrics");
+  const src = a.verification_source;
+  const intrusions = (r.title_block_intrusions || []).length;
+  const renamed = Object.keys(r.net_rename_map || {}).length;
+  const pcbSame = r.pcb_hash_unchanged ?? a.pcb_hash_unchanged;
+  metrics.append(
+    metricChip(
+      "校验来源：" +
+        (src === "lceda_cli_netlist" ? "嘉立创客户端独立网表" : src === "offline_sch_geometry" ? "离线几何校验" : src || "—"),
+    ),
+    metricChip("已核对引脚：" + num(a.pin_count)),
+    metricChip("网络数：" + num(a.net_count)),
+    metricChip(pcbSame ? "PCB 哈希未改动 ✓" : "PCB 哈希已改变 ✕", pcbSame ? "ok" : "bad"),
+    metricChip("标题栏冲突：" + intrusions, intrusions ? "warn" : "ok"),
+  );
+  if (renamed) metrics.append(metricChip("网络改名：" + renamed + " 处"));
+  strip.append(metrics);
+  const problems = [
+    ["断开的连接", a.broken_connections],
+    ["缺失引脚", a.missing_pins],
+    ["被合并的网络", a.merged_nets],
+    ["标题栏侵入", r.title_block_intrusions],
+  ].filter(([, items]) => items && items.length);
+  for (const [label, items] of problems) {
+    const box = el("div", undefined, "ps-problems");
+    box.append(el("strong", label + "（" + items.length + "）"));
+    const ul = el("ul");
+    for (const it of items.slice(0, 30)) ul.append(el("li", auditItem(it), "mono"));
+    if (items.length > 30) ul.append(el("li", "… 另有 " + (items.length - 30) + " 项"));
+    box.append(ul);
+    strip.append(box);
+  }
+  nodes.push(strip);
+
+  if ((r.warnings || []).length) {
+    const warn = el("div", undefined, "ps-warns");
+    for (const w of r.warnings) warn.append(el("p", w, "ps-warn"));
+    nodes.push(warn);
+  }
+  if (renamed) {
+    const det = el("details", undefined, "ps-rename");
+    det.append(el("summary", "查看网络改名对照（" + renamed + "）"));
+    const ul = el("ul", undefined, "mono");
+    for (const [from, to] of Object.entries(r.net_rename_map)) ul.append(el("li", from + " → " + to));
+    det.append(ul);
+    nodes.push(det);
+  }
+
+  const bar = el("div", undefined, "ps-result-bar");
+  const open = btn("在嘉立创EDA中打开副本", "btn primary sm", "open");
+  open.onclick = () =>
+    busyToast(open, async () => {
+      await api("/api/open-project", "POST", { project_dir: r.project_dir });
+      toast("已在嘉立创EDA中打开副本：" + baseName(r.project_dir), "ok");
+    });
+  const copy = btn("复制副本路径", "btn sm", "copy");
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(r.project_path);
+      toast("已复制副本路径", "ok");
+    } catch {
+      toast(r.project_path);
+    }
+  };
+  const path = el("code", r.project_path, "ps-path mono");
+  path.title = r.project_path;
+  bar.append(open, copy, path);
+  nodes.push(bar);
+
+  const grid = el("div", undefined, "ps-compare");
+  for (const [label, url, tag] of [
+    ["原图（Before）", r.before_svg_url, "只读原图"],
+    ["重排副本（After）", r.after_svg_url, passed ? "复核通过" : "未通过复核"],
+  ]) {
+    const fig = el("figure", undefined, "ps-fig");
+    const cap = el("figcaption");
+    cap.append(el("strong", label), el("span", tag, "badge" + (label.startsWith("重排") ? (passed ? " ok" : " bad") : "")));
+    if (url) {
+      const frame = btn("", "ps-frame");
+      frame.setAttribute("aria-label", "放大查看" + label);
+      const img = el("img");
+      img.src = url;
+      img.alt = label;
+      img.loading = "lazy";
+      img.decoding = "async";
+      frame.append(img, el("span", undefined, "ps-zoom-hint"));
+      frame.lastChild.append(icon("expand"), document.createTextNode("点击放大"));
+      frame.onclick = () => openLightbox(label + " · " + baseName(r.project_dir), url);
+      fig.append(cap, frame);
+    } else fig.append(cap, el("div", "该预览暂不可用", "ps-frame empty"));
+    grid.append(fig);
+  }
+  nodes.push(grid);
+  out.replaceChildren(...nodes);
+}
+async function busyToast(button, task) {
+  button.disabled = true;
+  try {
+    await task();
+  } catch (e) {
+    toast(e.message, "bad");
+  } finally {
+    button.disabled = false;
+  }
+}
+$("ps-restyle-run").onclick = async () => {
+  const source = cleanPath($("ps-src").value);
+  if (!source) {
+    $("ps-src").focus();
+    toast("请先填写或选择目标单页工程目录", "warn");
+    return;
+  }
+  const usePersonal = $("ps-use-personal").getAttribute("aria-checked") === "true";
+  const body = {
+    source_path: source,
+    output_dir: cleanPath($("ps-out").value),
+    use_personal_style: usePersonal,
+    style_preset: $("ps-preset").value || "modular_netlabel",
+    preserve_net_names: $("ps-preserve").checked,
+  };
+  const usedOnce = usePersonal && personaOnce && Object.keys(personaOnce).length;
+  if (usedOnce) body.once = { ...personaOnce };
+  const run = $("ps-restyle-run");
+  const progress = $("ps-restyle-progress");
+  run.disabled = true;
+  progress.hidden = false;
+  $("ps-restyle-msg").textContent = "正在重排并逐脚复核网表…";
+  const t0 = performance.now();
+  const ticker = setInterval(() => {
+    $("ps-restyle-timer").textContent = ((performance.now() - t0) / 1000).toFixed(1) + " s";
+  }, 100);
+  try {
+    const r = await api("/api/restyle", "POST", body);
+    if (usedOnce) consumePersonaOnce();
+    renderRestyleResult(r);
+    toast(
+      r.audit?.passed ? "重排完成，逐脚网表复核通过" : "重排完成，但复核未通过，请查看拦截详情",
+      r.audit?.passed ? "ok" : "warn",
+    );
+    $("ps-restyle-result").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    const card = el("div", undefined, "abort-card");
+    card.append(
+      el("strong", "重排已拦截"),
+      el("p", e.message),
+      el("p", "常见原因：多页工程、子部件歧义、断线端点或路径不是嘉立创EDA专业版工程目录。原图未被修改。", "muted"),
+    );
+    $("ps-restyle-result").replaceChildren(card);
+  } finally {
+    clearInterval(ticker);
+    run.disabled = false;
+    progress.hidden = true;
+  }
+};
+
+/* ---- Tab 3: learn from manual edits */
+const ACTIONS = [
+  ["once", "仅本次"],
+  ["save", "保存到个人配置"],
+  ["ignore", "忽略"],
+];
+function setCandAction(i, action) {
+  const c = learnCands[i];
+  c.action = action;
+  // The backend accepts one decision per key: keep sibling candidates for the same key ignored.
+  if (action !== "ignore")
+    learnCands.forEach((o, j) => {
+      if (j !== i && o.key === c.key) o.action = "ignore";
+    });
+  renderCandidates();
+}
+function renderCandidates() {
+  const card = $("ps-cand-card");
+  card.hidden = !learnCands.length && !learnWarnings.length;
+  const warn = $("ps-cand-warn");
+  warn.replaceChildren(...learnWarnings.map((w) => el("p", w, "ps-warn")));
+  const list = $("ps-cand-list");
+  list.replaceChildren();
+  if (!learnCands.length)
+    list.append(el("p", "没有发现可学习的风格差异（仅检测连线、间距、模块框、封装、网络命名等可复用习惯）。", "muted ps-empty-line"));
+  learnCands.forEach((c, i) => {
+    const row = el("div", undefined, "ps-cand" + (c.action === "ignore" ? " ignored" : ""));
+    const main = el("div", undefined, "ps-cand-main");
+    const head = el("div", undefined, "ps-cand-head");
+    head.append(el("strong", prefLabel(c.key)), el("small", c.key, "mono muted"));
+    const diff = el("div", undefined, "ps-diff");
+    diff.append(
+      el("span", fmtPref(c.key, c.previous), "ps-old"),
+      el("span", "→", "ps-arrow"),
+      el("span", fmtPref(c.key, c.value), "ps-new"),
+    );
+    main.append(head, diff);
+    if (c.evidence) main.append(el("p", "依据：" + c.evidence, "ps-evidence"));
+    if (c.source) main.append(el("small", "来自 " + c.source, "muted"));
+    const seg = el("div", undefined, "segmented sm ps-act");
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-label", prefLabel(c.key) + " 的处理方式");
+    for (const [value, label] of ACTIONS) {
+      const b = btn(label);
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(c.action === value));
+      b.classList.toggle("on", c.action === value);
+      b.dataset.act = value;
+      b.onclick = () => setCandAction(i, value);
+      seg.append(b);
+    }
+    row.append(main, seg);
+    list.append(row);
+  });
+  const counts = { once: 0, save: 0, ignore: 0 };
+  for (const c of learnCands) counts[c.action]++;
+  $("ps-cand-count").textContent =
+    learnCands.length + " 条候选 · 保存 " + counts.save + " · 仅本次 " + counts.once + " · 忽略 " + counts.ignore;
+  $("ps-learn-apply").disabled = !learnCands.length;
+}
+$("ps-learn-run").onclick = async () => {
+  const generated = cleanPath($("ps-gen").value),
+    edited = cleanPath($("ps-edit").value);
+  if (!generated || !edited) {
+    (generated ? $("ps-edit") : $("ps-gen")).focus();
+    toast("请同时填写工具生成的原工程目录与手改后的工程目录", "warn");
+    return;
+  }
+  const b = $("ps-learn-run");
+  b.disabled = true;
+  try {
+    const r = await api("/api/style/learn-from-edit", "POST", { generated_dir: generated, edited_dir: edited });
+    const seen = new Set();
+    learnCands = (r.candidates || []).map((c) => {
+      const first = !seen.has(c.key);
+      seen.add(c.key);
+      return { ...c, action: first ? "save" : "ignore" };
+    });
+    learnWarnings = r.warnings || [];
+    renderCandidates();
+    toast(
+      learnCands.length ? "发现 " + learnCands.length + " 条候选偏好，请逐条确认" : "未发现可学习的风格差异",
+      learnCands.length ? "ok" : "",
+    );
+    $("ps-cand-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (e) {
+    toast("分析失败：" + e.message, "bad");
+  } finally {
+    b.disabled = false;
+  }
+};
+$("ps-learn-apply").onclick = async () => {
+  const b = $("ps-learn-apply");
+  b.disabled = true;
+  try {
+    const r = await api("/api/style/learn-apply", "POST", { candidates: learnCands.map((c) => ({ ...c })) });
+    storePersona(r);
+    const once = r.once || {};
+    if (Object.keys(once).length) personaOnce = { ...(personaOnce || {}), ...once };
+    const saved = learnCands.filter((c) => c.action === "save").length;
+    const onceN = Object.keys(once).length;
+    learnCands = [];
+    learnWarnings = [];
+    renderCandidates();
+    renderPersona();
+    syncPersonaToggles();
+    toast(
+      "已保存 " +
+        saved +
+        " 项" +
+        (onceN ? "，暂存 " + onceN + " 项仅本次（下一次开启「参考个人工程」的出图或重排生效）" : ""),
+      "ok",
+    );
+  } catch (e) {
+    toast("应用失败：" + e.message, "bad");
+    b.disabled = false;
+  }
+};
+$("ps-learn-undo").onclick = async () => {
+  const ok = await confirmDialog(
+    "撤销上次保存的学习项？",
+    "将把最近一批「保存到个人配置」的习惯恢复为学习前的值。",
+    "撤销",
+  );
+  if (!ok) return;
+  try {
+    storePersona(await api("/api/style/learn-undo", "POST", {}));
+    renderPersona();
+    syncPersonaToggles();
+    toast("已撤销最近一批学习项", "ok");
+  } catch (e) {
+    toast(e.message, "warn");
+  }
+};
+function renderHistory() {
+  const box = $("ps-history");
+  box.replaceChildren();
+  const history = persona?.history || [];
+  $("ps-learn-undo").disabled = !history.length;
+  if (personaOnce && Object.keys(personaOnce).length) {
+    const once = el("div", undefined, "ps-once");
+    once.append(el("strong", "待用的「仅本次」偏好"));
+    for (const [k, v] of Object.entries(personaOnce)) once.append(el("span", prefLabel(k) + "：" + fmtPref(k, v), "ps-src"));
+    const drop = btn("清除", "btn xs");
+    drop.onclick = consumePersonaOnce;
+    once.append(drop);
+    box.append(once);
+  }
+  if (!history.length) {
+    box.append(el("p", "还没有保存过学习项。", "muted ps-empty-line"));
+    return;
+  }
+  const ol = el("ol", undefined, "ps-hist");
+  history
+    .map((h, i) => [h, i])
+    .reverse()
+    .slice(0, 10)
+    .forEach(([h, i], n) => {
+      const li = el("li", undefined, n === 0 ? "latest" : "");
+      const changes = Object.entries(h.changes || {});
+      const top = el("div", undefined, "ps-hist-top");
+      top.append(el("strong", "第 " + (i + 1) + " 批 · 保存 " + changes.length + " 项"));
+      if (n === 0) top.append(el("span", "可撤销", "badge"));
+      li.append(top);
+      for (const [k, c] of changes) {
+        const prev = h.previous?.[k]?.value;
+        li.append(
+          el(
+            "p",
+            prefLabel(k) +
+              "：" +
+              (prev === c.value || JSON.stringify(prev) === JSON.stringify(c.value)
+                ? "保持 " + fmtPref(k, c.value) + "（新增一份证据）"
+                : fmtPref(k, prev) + " → " + fmtPref(k, c.value)) +
+              (c.source ? " · 来自 " + c.source : ""),
+            "ps-hist-line",
+          ),
+        );
+      }
+      ol.append(li);
+    });
+  box.append(ol);
+}
+function renderPersona() {
+  renderHistList();
+  renderPrefs();
+  renderHistory();
+}
+renderPersona();
+
 /* ------------------------------------------------------------------ settings */
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const sameRef = (a, b) => !!a && !!b && a.profile === b.profile && a.model === b.model;
@@ -2026,6 +2961,7 @@ function normalizeSettings(s) {
   c.lceda_path = (c.lceda_path || "").trim() || null;
   c.max_repair_rounds = Number(c.max_repair_rounds) || 3;
   c.auto_open_in_eda = !!c.auto_open_in_eda;
+  c.lceda_edition = EDITIONS.includes(c.lceda_edition) ? c.lceda_edition : "auto";
   return c;
 }
 function settingsDirty() {
@@ -2130,6 +3066,7 @@ function renderSettings(force = false) {
     (s.output_root ? "" : "（控制台默认目录）");
   $("set-max-repair").value = String(s.max_repair_rounds || 3);
   $("set-auto-open").checked = !!s.auto_open_in_eda;
+  renderEdition();
   syncSaveBar();
 }
 function syncSaveBar() {
@@ -2167,6 +3104,77 @@ $("set-auto-open").onchange = () => {
   draftSettings.auto_open_in_eda = $("set-auto-open").checked;
   syncSaveBar();
 };
+/* EDA client edition: auto / mainland (嘉立创EDA) / international (EasyEDA Pro). */
+const EDITIONS = ["auto", "mainland", "international"];
+const EDITION_NAMES = { mainland: "大陆版 (嘉立创EDA)", international: "国际版 (EasyEDA Pro)" };
+function editionChoiceLabel(value) {
+  return value === "mainland" || value === "international" ? EDITION_NAMES[value] : "自动检测";
+}
+function renderEdition() {
+  const choice = draftSettings?.lceda_edition || "auto";
+  $("lceda-edition")
+    .querySelectorAll("button")
+    .forEach((b) => {
+      const on = b.dataset.edition === choice;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+      b.tabIndex = on ? 0 : -1;
+    });
+  const detected = settingsData?.detected_editions || status?.detected_editions || {};
+  const box = $("edition-detect");
+  box.replaceChildren();
+  for (const ed of ["mainland", "international"]) {
+    const item = el("span", undefined, "ed-item" + (detected[ed] ? " ok" : ""));
+    item.append(
+      el("span", undefined, "dot " + (detected[ed] ? "ok" : "idle")),
+      document.createTextNode(
+        (ed === "mainland" ? "大陆版" : "国际版") + "：" + (detected[ed] ? "已检测" : "未安装"),
+      ),
+    );
+    box.append(item);
+  }
+  const active = settingsData?.active_lceda_edition;
+  box.append(
+    el(
+      "span",
+      "当前生效：" + (active ? EDITION_NAMES[active] : "未检测到客户端（离线模式）"),
+      "ed-active",
+    ),
+  );
+  if (choice !== "auto" && !detected[choice] && !draftSettings?.lceda_path)
+    box.append(el("span", "本机未检测到所选版本，可在下方手动填写客户端路径", "tag warn"));
+}
+$("lceda-edition")
+  .querySelectorAll("button")
+  .forEach((b) => {
+    b.onclick = () => {
+      if (!draftSettings) return;
+      draftSettings.lceda_edition = b.dataset.edition;
+      renderEdition();
+      syncSaveBar();
+    };
+    b.onkeydown = (e) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      if (!step || !draftSettings) return;
+      e.preventDefault();
+      const i = EDITIONS.indexOf(draftSettings.lceda_edition || "auto");
+      draftSettings.lceda_edition = EDITIONS[(i + step + EDITIONS.length) % EDITIONS.length];
+      renderEdition();
+      syncSaveBar();
+      $("lceda-edition").querySelector('[data-edition="' + draftSettings.lceda_edition + '"]').focus();
+    };
+  });
+$("side-eda-btn").onclick = () => {
+  showView("settings");
+  const group = $("set-group-desktop");
+  markSettingsNav("set-group-desktop");
+  group.scrollIntoView({ behavior: "smooth", block: "start" });
+  const row = $("lceda-edition").closest(".set-row");
+  row.classList.remove("flash");
+  void row.offsetWidth;
+  row.classList.add("flash");
+};
+
 $("reset-output-root").onclick = () => {
   if (!draftSettings) return;
   draftSettings.output_root = null;
@@ -2208,7 +3216,13 @@ $("settings-save").onclick = async () => {
     sessionOutputRoot = null;
     await loadStatus();
     renderSettings(true);
-    toast("设置已保存", "ok");
+    toast(
+      "设置已保存 · EDA 客户端：" +
+        (settingsData.active_lceda_edition
+          ? EDITION_NAMES[settingsData.active_lceda_edition]
+          : "未检测到（离线模式）"),
+      "ok",
+    );
   } catch (e) {
     toast("保存失败：" + e.message, "bad");
     syncSaveBar();
@@ -2776,6 +3790,9 @@ async function init() {
   const select = wishFields.style_preset;
   presets.styles.forEach((s) => select.add(new Option(styleLabel(s), s)));
   if (presets.styles.includes("modular_netlabel")) select.value = "modular_netlabel";
+  presets.styles.forEach((s) => $("ps-preset").add(new Option(styleLabel(s), s)));
+  if (presets.styles.includes("modular_netlabel")) $("ps-preset").value = "modular_netlabel";
+  tasks.push(loadPersona(true));
   presets.cases.forEach((c, i) => $("cases").append(check("case_ids", c.case_id, c.title, i === 0)));
   if (!presets.cases.length)
     $("cases").append(el("p", "当前目录没有案例，请从含 cases 的仓库目录启动控制台。", "muted"));
