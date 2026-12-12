@@ -393,3 +393,25 @@ def test_slash_voltage_cap_and_partial_typec_16p_resolution():
     }
     hit = resolver.select_candidate(j1, [typec_16], "lib", "typec")
     assert hit is not None and hit.lcsc_id == "C165948"
+
+
+def test_polarity_synonyms_normalize_cleanly():
+    raw = {
+        "project_name": "Pol",
+        "board": {"width_mm": 30, "height_mm": 20},
+        "components": [
+            {**part("D1", "Red LED", "AK", "led"), "polarity": "polarized"},
+            {**part("D2", "Green LED", "KA", "led"), "polarity": True},
+            {**part("C1", "Cap 10uF", "12", "passive"), "polarity": "unpolarized"},
+            {**part("C2", "Elec 100uF", "12", "passive"), "polarity": "pin1_positive"},
+            {**part("D3", "Diode", "12", "other"), "polarity": "cathode_pin1"},
+        ],
+    }
+    plan = ArchitecturePlan.model_validate(normalize_plan(raw))
+    assert [c.polarity for c in plan.components] == [
+        "pin1_anode",
+        "pin1_cathode",
+        "none",
+        "pin1_anode",
+        "pin1_cathode",
+    ]

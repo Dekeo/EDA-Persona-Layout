@@ -60,6 +60,48 @@ def _volts(name):
     return None
 
 
+def _normalize_polarity(raw, pins):
+    if raw is None or raw is False:
+        return "none"
+    text = str(raw).strip().lower()
+    if text in {"none", "pin1_anode", "pin1_cathode"}:
+        return text
+    if text in {
+        "",
+        "false",
+        "no",
+        "unpolarized",
+        "non-polarized",
+        "nonpolarized",
+        "n/a",
+        "null",
+        "bi",
+        "bidirectional",
+    }:
+        return "none"
+    if any(k in text for k in ("cathode", "pin1_neg", "pin1_k", "neg", "pin2_anode", "pin2_pos")):
+        return "pin1_cathode"
+    if any(k in text for k in ("anode", "pin1_pos", "pin1_a", "pos", "pin2_cathode", "pin2_neg")):
+        return "pin1_anode"
+    if raw is True or "polar" in text or text in {"true", "yes", "a/k", "k/a"}:
+        if isinstance(pins, list):
+            p1 = next(
+                (
+                    p
+                    for p in pins
+                    if isinstance(p, dict) and str(p.get("number", "")).strip() == "1"
+                ),
+                None,
+            )
+            name = str(p1.get("name", "")).strip().upper() if p1 else ""
+            if name in {"K", "CATHODE", "-"}:
+                return "pin1_cathode"
+            if name in {"A", "ANODE", "+"}:
+                return "pin1_anode"
+        return "pin1_cathode" if text == "k/a" else "pin1_anode"
+    return "none"
+
+
 def _normalize_part(part):
     if "designator" in part:
         part["designator"] = _ref(part["designator"])
@@ -68,6 +110,8 @@ def _normalize_part(part):
         ref, name = str(part.get("designator", "")), str(part.get("name", ""))
         part["value"] = passive_value(passive_kind(ref, name, role), name)
     role = part["role"] = _ROLES.get(role, role)
+    if "polarity" in part:
+        part["polarity"] = _normalize_polarity(part["polarity"], part.get("pins"))
     if role == "mounting_hole":
         part.update(name="M3 mounting hole", package="NPTH-3.2", pins=[])
     package = re.sub("[^A-Z0-9]", "", str(part.get("package", "")).upper())
