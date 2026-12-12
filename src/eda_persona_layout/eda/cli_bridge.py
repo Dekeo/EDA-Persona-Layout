@@ -16,6 +16,44 @@ from ..core.units import api_angle_to_file_angle, mm_to_pcb_mil
 _EDITIONS = ("lceda-pro", "easyeda-pro")
 
 
+def _windows_registry_executables(exe_names: tuple[str, ...]) -> list[Path]:
+    """Query Windows Uninstall registry keys for installed JLCEDA / EasyEDA Pro clients."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found: list[Path] = []
+    subkeys = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    )
+    for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for subkey in subkeys:
+            try:
+                key = winreg.OpenKey(root_key, subkey)
+            except OSError:
+                continue
+            with key:
+                count = winreg.QueryInfoKey(key)[0]
+                for idx in range(count):
+                    try:
+                        name = winreg.EnumKey(key, idx)
+                        with winreg.OpenKey(key, name) as item:
+                            loc, _ = winreg.QueryValueEx(item, "InstallLocation")
+                    except OSError:
+                        continue
+                    if not isinstance(loc, str) or not loc.strip():
+                        continue
+                    base = Path(loc.strip().strip('"'))
+                    for exe in exe_names:
+                        candidate = base / exe
+                        if candidate.is_file() and candidate not in found:
+                            found.append(candidate)
+    return found
+
+
 def discover_lceda_executable(edition: str = "auto") -> str | None:
     """Find the mainland (lceda-pro) or international (easyeda-pro) client.
 
@@ -64,6 +102,9 @@ def discover_lceda_executable(edition: str = "auto") -> str | None:
             if path.is_file():
                 return str(path)
         return None
+    exe_names = tuple(f"{n}.exe" for n in names)
+    if reg_hits := _windows_registry_executables(exe_names):
+        return str(reg_hits[0])
     folders: list[tuple[str, str]] = []
     if edition in {"auto", "mainland"}:
         folders.extend(

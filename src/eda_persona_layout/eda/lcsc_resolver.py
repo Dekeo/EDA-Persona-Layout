@@ -184,7 +184,10 @@ def _component_kind(c: ComponentSpec) -> str:
 
 
 def _value(c):
-    return c.value.strip() or passive_value(_component_kind(c), c.name)
+    kind = _component_kind(c)
+    if kind in PASSIVES.values():
+        return passive_value(kind, c.value) or passive_value(kind, c.name) or c.value.strip()
+    return c.value.strip()
 
 
 def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
@@ -458,7 +461,7 @@ def _passive_matches(c, category, attrs, text, package, title, description):
         actual_dielectric = str(attrs.get("Temperature Coefficient", "")).upper()
         if dielectric and dielectric[0] != actual_dielectric:
             return False
-        voltage = re.search(r"(\d+(?:\.\d+)?)\s*V\b", c.name, re.IGNORECASE)
+        voltage = re.search(r"(\d+(?:\.\d+)?)\s*V\b", f"{c.value} {c.name}", re.IGNORECASE)
         required = c.rated_voltage or (float(voltage[1]) if voltage else 0)
         rating = re.match(
             r"(\d+(?:\.\d+)?)\s*V", str(attrs.get("Voltage Rating", "")), re.IGNORECASE
@@ -673,7 +676,8 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             if color and _color(actual_color) != color:
                 continue
         pins = device.get("pins") or []
-        if not pins or len(pins) > max(len(c.pins) + 4, 2 * len(c.pins)):
+        max_pins = 24 if kind == "typec" else max(len(c.pins) + 4, 2 * len(c.pins))
+        if not pins or len(pins) > max_pins:
             continue
         numbers = {str(p["pinNumber"]): str(p.get("pinName", "")).upper() for p in pins}
         if kind in {"header", "ph", "xh"} and len(numbers) != len(c.pins):
@@ -1001,10 +1005,7 @@ def resolve_parts(
             _component_kind(c) == "capacitor"
             and c.package == "0603"
             and not c.lcsc_part
-            and "X7R" in c.name.upper()
-            and design.metadata.get("bom_recommendations", {}).get(c.designator, {}).get("package")
-            == "0603"
-            and isclose(_quantity(c.value) or 0, 1e-5)
+            and isclose(_quantity(_value(c)) or 0, 1e-5)
         ):
             alternatives[c.designator] = c.model_copy(update={"package": "0805"})
     suggested = {

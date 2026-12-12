@@ -310,3 +310,86 @@ def test_adjacent_signal_labels_stay_on_the_wire_and_alternate():
     assert [a["align"] for a in attrs] == ["CENTER_BOTTOM", "CENTER_TOP"]
     assert [a["y"] for a in attrs] == [510, 500]
     assert all(500 <= a["x"] <= 520 for a in attrs)
+
+
+def test_slash_voltage_cap_and_partial_typec_16p_resolution():
+    from eda_persona_layout.core.models import ComponentSpec, PinDef, origin
+
+    cap = ComponentSpec(
+        designator="C1",
+        name="VBUS bulk capacitor",
+        value="10uF/10V",
+        role="passive",
+        package="0603",
+        width_mm=1.6,
+        footprint_depth_mm=0.8,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[PinDef(number="1", name="1", net="VBUS"), PinDef(number="2", name="2", net="GND")],
+    )
+    cap_row = candidate(
+        "CL21A106KAYNNNE",
+        "C0805",
+        ["1", "2"],
+        code="C15850",
+        Capacitance="10uF",
+        **{"Voltage Rating": "25V"},
+    )
+    assert resolver.select_candidate(
+        cap.model_copy(update={"package": "0805"}), [cap_row], "lib", "cap"
+    )
+    assert (
+        resolver.select_candidate(
+            cap.model_copy(update={"value": "10uF/35V", "package": "0805"}),
+            [cap_row],
+            "lib",
+            "cap",
+        )
+        is None
+    )
+
+    j1 = ComponentSpec(
+        designator="J1",
+        name="USB-C input",
+        value="USB-C 16P",
+        role="connector",
+        package="TYPE-C-16P",
+        width_mm=9.0,
+        footprint_depth_mm=7.5,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[
+            PinDef(number="1", name="GND", net="GND"),
+            PinDef(number="2", name="VBUS", net="VBUS"),
+            PinDef(number="3", name="CC1", net="CC1"),
+            PinDef(number="4", name="CC2", net="CC2"),
+            PinDef(number="9", name="VBUS", net="VBUS"),
+            PinDef(number="10", name="GND", net="GND"),
+        ],
+    )
+    typec_16 = {
+        **candidate("TYPE-C-31-M-12", "USB-C_SMD-TYPE-C-31-M-12_1", [], code="C165948"),
+        "pins": [
+            {"pinNumber": n, "pinName": p}
+            for n, p in [
+                ("A1B12", "GND"),
+                ("B1A12", "GND"),
+                ("A4B9", "VBUS"),
+                ("B4A9", "VBUS"),
+                ("A5", "CC1"),
+                ("B5", "CC2"),
+                ("A6", "DP1"),
+                ("B6", "DP2"),
+                ("A7", "DN1"),
+                ("B7", "DN2"),
+                ("A8", "SBU1"),
+                ("B8", "SBU2"),
+                ("1", "EH"),
+                ("2", "EH"),
+                ("3", "EH"),
+                ("4", "EH"),
+            ]
+        ],
+    }
+    hit = resolver.select_candidate(j1, [typec_16], "lib", "typec")
+    assert hit is not None and hit.lcsc_id == "C165948"
