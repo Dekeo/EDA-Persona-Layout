@@ -8,10 +8,6 @@ v0.23.0 · Python 3.11+ · [MIT](LICENSE) · #嘉立创EDA AI生态热身赛
 
 [快速开始](#快速开始) · [生成示例](#生成一块-555-呼吸灯板) · [已有工程](#按自己的习惯重排) · [六个验收案例](#运行验收案例) · [进阶指南](docs/workflows.md)
 
-| 555 呼吸灯板 · 模块化原理图 | 555 呼吸灯板 · 双层 PCB |
-| :---: | :---: |
-| [<img src="docs/images/555-schematic.svg" alt="555 模块化原理图" width="420">](docs/images/555-schematic.svg) | [<img src="docs/images/555-pcb.svg" alt="555 双层 PCB 预览" width="420">](docs/images/555-pcb.svg) |
-
 ## 快速开始
 
 在项目根目录打开 **Windows PowerShell**。首次安装需要 Python 3.11 或更新版本。已有 `.venv` 可跳过第一行，无需激活。如果只安装了其他受支持版本，请将 `-3.11` 改成对应版本。
@@ -66,7 +62,7 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 & $eda audit $project --json-out "$run\audit.json"
 ```
 
-页首两张图来自这个离线示例，点击可查看大图。板框为 70 × 48 mm，含 24 个器件、14 个网络。`validate` 应显示 `overlapCount = 0`，`audit` 应显示 `P0=0  P1=0  P2=0  P3=0`。
+该离线示例生成的板框为 70 × 48 mm，含 24 个器件、14 个网络。`validate` 应显示 `overlapCount = 0`，`audit` 应显示 `P0=0  P1=0  P2=0  P3=0`。
 
 | 想检查什么 | 在 `$run` 下查看 |
 | --- | --- |
