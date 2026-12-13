@@ -1,0 +1,1 @@
+"""Local, declarative workbench extensions."""

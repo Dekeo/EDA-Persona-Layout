@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from ..core.change_plan import draft_change_plan, header_requested
 from ..core.models import CircuitDesign, ComponentSpec, NetConnection, PinDef, origin
+from ..extensions.skills import collect_active_skill_context
 from ..llm.provider import (
     LLMError,
     LLMMessage,
@@ -14,7 +15,7 @@ from ..llm.provider import (
     LLMTransientError,
     UnifiedLLMClient,
 )
-from ..persona.profile import StyleProfile
+from ..persona.profile import StyleProfile, list_builtin_profiles
 from ..placement.constraints import EnclosureProfile
 from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
@@ -204,11 +205,16 @@ def _mock_revision(current_design, instruction, change_plan=None):
 
 class ArchitectAgent:
     def __init__(
-        self, client: UnifiedLLMClient, fallback_clients: list[UnifiedLLMClient] | None = None
+        self,
+        client: UnifiedLLMClient,
+        fallback_clients: list[UnifiedLLMClient] | None = None,
+        *,
+        skill_context: str | None = None,
     ):
         self.client = client
         self.active_client = client
         self.fallback_clients = fallback_clients or []
+        self.skill_context = skill_context
 
     def plan_from_wish(
         self,
@@ -299,7 +305,10 @@ class ArchitectAgent:
                 )
             else:
                 plan = controller(brief.project_name, buck=True)
-            if current_design is None and brief.personal_style is not None:
+            if current_design is None and (
+                brief.personal_style is not None
+                or style.profile_name not in list_builtin_profiles()
+            ):
                 # Apply defaults only to generic chip passives on a new draft.
                 dimensions = {"0402": (1, 0.5), "0603": (1.6, 0.8), "0805": (2, 1.25)}
                 package = style.preferred_passive_package
@@ -410,6 +419,13 @@ class ArchitectAgent:
                 ),
             ),
         ]
+        context = self.skill_context
+        if context is None:
+            _, context = collect_active_skill_context("architect")
+        if context:
+            messages[0].content += (
+                "\nApply these design guidelines within the topology contract." + context
+            )
         if current_design is not None:
             messages[0].content += (
                 " Revise the supplied current design incrementally. Preserve all unmentioned "

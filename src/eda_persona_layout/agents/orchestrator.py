@@ -2,7 +2,9 @@
 
 import json
 import os
+import threading
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,8 +21,9 @@ from ..eda.eprj3 import Eprj3IO, publish_files
 from ..eda.library_synth import offline_routing_pads
 from ..eda.native_builder import NativeLcedaBuilder
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
+from ..extensions.skills import workflow_skills
 from ..llm.provider import LLMMessage, UnifiedLLMClient
-from ..persona.profile import get_builtin_profile, load_profile_safe, save_profile
+from ..persona.profile import get_builtin_profile, get_profile, load_profile_safe, save_profile
 from ..persona.profiler import StyleProfiler
 from ..persona.schematic_restyler import (
     SchematicRestyler,
@@ -38,6 +41,19 @@ from ..placement.extractor import ConstraintExtractor
 from ..placement.solver import PhysicsEnclosurePlacer
 from .architect import ArchitectAgent, ArchitectureContractError
 from .schemas import AgentStepTrace, DesignBrief, WorkflowResult
+
+eda_cli_lock = threading.Lock()
+
+
+@contextmanager
+def _native_build_slot(progress):
+    if not eda_cli_lock.acquire(blocking=False):
+        progress("正在排队等待本机 EDA 客户端完成上一工程出图…")
+        eda_cli_lock.acquire()
+    try:
+        yield
+    finally:
+        eda_cli_lock.release()
 
 
 def _directory(path):
@@ -59,7 +75,7 @@ def _style(brief):
     if path.is_file() or path.suffix.lower() == ".json":
         profile, issues = load_profile_safe(path)
         return profile, warnings + issues
-    return get_builtin_profile(brief.style_preset), warnings
+    return get_profile(brief.style_preset), warnings
 
 
 def _repair_connections(design, actions, package):
@@ -382,6 +398,10 @@ class HardwareWorkflowOrchestrator:
         try:
             if not may_publish:
                 raise ValueError("Choose an output directory separate from the source project")
+            result.active_skills, design_skills, review_skills = workflow_skills()
+            architect = ArchitectAgent(
+                self.primary_client, self.fallback_clients, skill_context=design_skills
+            )
             emit(
                 "phase_start", stage_index=1, total_stages=5, message="正在分析原理图个人风格模板…"
             )
@@ -411,7 +431,6 @@ class HardwareWorkflowOrchestrator:
                     raise ValueError("Project destination overlaps the source project")
                 warnings = design._eprj3_source.warnings
             else:
-                architect = ArchitectAgent(self.primary_client, self.fallback_clients)
 
                 def architect_event(event):
                     if event.get("type") == "llm_fallback":
@@ -473,15 +492,10 @@ class HardwareWorkflowOrchestrator:
                     "repair_start",
                     message=f"Critic 检出 {codes}，正在自动通知 Architect 修正电路连接…",
                 )
-                editor = (
-                    ArchitectAgent(self.primary_client, self.fallback_clients)
-                    if source
-                    else architect
-                )
                 instruction = "仅修复以下电气问题，保留无关连接、器件与板框。\n" + "\n".join(
                     f.model_dump_json() for f in findings
                 )
-                _, revised = editor.revise_design(
+                _, revised = architect.revise_design(
                     result.design, instruction, brief, result.style_profile, on_event=on_event
                 )
                 revised.board = result.design.board.model_copy(deep=True)
@@ -563,6 +577,7 @@ class HardwareWorkflowOrchestrator:
                     result.placement_result.constraints,
                     result.style_profile,
                     self.critic_client,
+                    skill_context=review_skills,
                 )
                 result.critic_report = report
                 trace(
@@ -675,16 +690,17 @@ class HardwareWorkflowOrchestrator:
             with TemporaryDirectory(dir=stage.parent) as native_tmp:
                 native_stage = Path(native_tmp)
                 evidence = {}
-                project, fit = NativeLcedaBuilder(bridge).build(
-                    result.design,
-                    native_stage,
-                    result.style_profile,
-                    result.placement_result.constraints.enclosure,
-                    brief.allow_dual_side_fallback if brief else False,
-                    on_progress=progress,
-                    evidence=evidence,
-                    **({"locked_poses": locked_poses} if locked_poses else {}),
-                )
+                with _native_build_slot(progress):
+                    project, fit = NativeLcedaBuilder(bridge).build(
+                        result.design,
+                        native_stage,
+                        result.style_profile,
+                        result.placement_result.constraints.enclosure,
+                        brief.allow_dual_side_fallback if brief else False,
+                        on_progress=progress,
+                        evidence=evidence,
+                        **({"locked_poses": locked_poses} if locked_poses else {}),
+                    )
                 # On Windows a closed editor can briefly retain a directory handle.
                 # Publish the verified files together without renaming that directory.
                 files = {
@@ -778,6 +794,7 @@ class HardwareWorkflowOrchestrator:
                     "exit_code",
                     "mode",
                     "provider_info",
+                    "active_skills",
                     "repair_rounds",
                     "traces",
                     "delivery",

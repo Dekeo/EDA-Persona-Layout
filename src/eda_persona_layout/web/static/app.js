@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.22 — local console.
+/* EDA Persona Studio v0.23 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -102,7 +102,7 @@ async function busy(button, task) {
 }
 function action(label, handler, cls = "btn") {
   const b = btn(label, cls);
-  b.onclick = () => busy(b, handler);
+  b.addEventListener("click", () => busy(b, handler));
   return b;
 }
 function table(headers, rows) {
@@ -153,9 +153,9 @@ function setCollapsed(collapsed) {
   $("expand-sidebar").hidden = !collapsed;
   $("scrim").hidden = collapsed || !narrow();
 }
-$("toggle-sidebar").onclick = () => setCollapsed(true);
-$("expand-sidebar").onclick = () => setCollapsed(false);
-$("scrim").onclick = () => setCollapsed(true);
+$("toggle-sidebar").addEventListener("click", () => setCollapsed(true));
+$("expand-sidebar").addEventListener("click", () => setCollapsed(false));
+$("scrim").addEventListener("click", () => setCollapsed(true));
 window.matchMedia("(max-width: 899px)").addEventListener("change", (event) => {
   if (event.matches) setCollapsed(true);
 });
@@ -166,6 +166,7 @@ window.addEventListener("resize", () => {
 let view = "wish";
 let wishMode = "welcome"; // welcome | chat
 function showView(name) {
+  openingSession = null;
   view = name;
   for (const id of ["wish", "persona", "providers", "eval", "settings"]) $(id).hidden = id !== name;
   document.querySelectorAll(".side-nav [data-view]").forEach((b) => {
@@ -178,6 +179,7 @@ function showView(name) {
   $("scroll").scrollTop = 0;
   if (name === "settings") {
     markSettingsNav("set-group-models");
+    void loadExtensions();
     if (!settingsData) loadSettings();
     else renderSettings();
   }
@@ -193,17 +195,17 @@ function setWishMode(mode) {
   syncChrome();
 }
 document.querySelectorAll("[data-view]").forEach((b) => {
-  b.onclick = () => showView(b.dataset.view);
+  b.addEventListener("click", () => showView(b.dataset.view));
 });
-$("side-provider").onclick = () => showView("providers");
+$("side-provider").addEventListener("click", () => showView("providers"));
 
 function newDesign(clear = true) {
   paneStatus("");
   clearPlan();
   detachPaneViews();
-  sessionId = null;
+  switchChatDraft(null);
   session = null;
-  if (clear && !pending) {
+  if (clear) {
     wishFields.wish_text.value = "";
     syncComposer();
   }
@@ -213,11 +215,11 @@ function newDesign(clear = true) {
   renderRuns();
   wishFields.wish_text.focus({ preventScroll: true });
 }
-$("new-design").onclick = $("ws-new").onclick = $("topbar-new").onclick = () => newDesign(true);
-$("close-wish-result").onclick = () => {
+for (const button of [$("new-design"), $("ws-new"), $("topbar-new")]) button.addEventListener("click", () => newDesign(true));
+$("close-wish-result").addEventListener("click", () => {
   if (paneShown()) setPaneOpen(false);
   else newDesign(false);
-};
+});
 
 /* ------------------------------------------------------------------ status */
 const ROLES = ["style_profiler", "architect", "schematic", "placement", "critic"];
@@ -272,7 +274,7 @@ async function loadStatus() {
   rebuildModelChoice();
 }
 
-$("switch-half-offline").onclick = async (event) => {
+$("switch-half-offline").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   try {
@@ -284,7 +286,7 @@ $("switch-half-offline").onclick = async (event) => {
     await loadStatus();
     button.disabled = false;
   }
-};
+});
 
 /* Composer model selector: orchestration modes + every saved model, grouped by provider. */
 function defaultChoice() {
@@ -411,7 +413,7 @@ function focusOutputRootInput() {
   input.scrollIntoView({ block: "center", behavior: "smooth" });
   input.focus({ preventScroll: true });
 }
-$("save-root-chip").onclick = async () => {
+$("save-root-chip").addEventListener("click", async () => {
   const chip = $("save-root-chip");
   chip.disabled = true;
   toast("正在打开文件夹选择窗口…");
@@ -433,7 +435,7 @@ $("save-root-chip").onclick = async () => {
   } finally {
     chip.disabled = false;
   }
-};
+});
 async function saveDefaultRoot(path) {
   if (!settingsData) await loadSettings();
   const wasDirty = settingsDirty();
@@ -464,16 +466,16 @@ function toast(message, kind = "", actions = []) {
   t.replaceChildren(el("span", message, "toast-text"));
   for (const [label, handler] of actions) {
     const b = btn(label, "toast-action");
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       hideToast();
       handler();
-    };
+    });
     t.append(b);
   }
   const close = btn("", "toast-close");
   close.setAttribute("aria-label", "关闭提示");
   close.append(icon("x"));
-  close.onclick = hideToast;
+  close.addEventListener("click", hideToast);
   t.append(close);
   t.hidden = false;
   toastTimer = setTimeout(hideToast, actions.length ? 10000 : kind ? 4500 : 15000);
@@ -484,7 +486,7 @@ function syncComposer() {
   const ta = wishFields.wish_text;
   ta.style.height = "auto";
   ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
-  $("send").classList.toggle("ready", !!ta.value.trim() && !pending);
+  $("send").classList.toggle("ready", !!ta.value.trim());
 }
 wishFields.wish_text.addEventListener("input", syncComposer);
 wishFields.wish_text.addEventListener("keydown", (e) => {
@@ -507,12 +509,12 @@ function closeTemplateMenu() {
   $("template-menu").hidden = true;
   $("template-btn").setAttribute("aria-expanded", "false");
 }
-$("template-btn").onclick = (e) => {
+$("template-btn").addEventListener("click", (e) => {
   e.stopPropagation();
   const open = $("template-menu").hidden;
   $("template-menu").hidden = !open;
   $("template-btn").setAttribute("aria-expanded", String(open));
-};
+});
 document.addEventListener("click", (e) => {
   if (!$("template-menu").hidden && !$("template-menu").contains(e.target)) closeTemplateMenu();
 });
@@ -529,10 +531,10 @@ TEMPLATES.forEach(([title, text], i) => {
   const item = btn("", "tpl-item");
   item.setAttribute("role", "menuitem");
   item.append(el("strong", title), el("small", text));
-  item.onclick = () => {
+  item.addEventListener("click", () => {
     closeTemplateMenu();
     fillTemplate(text);
-  };
+  });
   $("template-menu").append(item);
 });
 
@@ -595,16 +597,16 @@ function createMonitor(opts = {}) {
     t.setAttribute("role", "tab");
     m.counts[key] = el("span", key === "events" ? "0" : "0 字", "term-count");
     t.append(document.createTextNode(label), m.counts[key]);
-    t.onclick = () => {
+    t.addEventListener("click", () => {
       m.userTab = true;
       selectTab(m, key);
       setOpen(m, true, true);
-    };
+    });
     m.tabs[key] = t;
     tabs.append(t);
   }
   m.toggle = btn("展开", "term-toggle", "chevron");
-  m.toggle.onclick = () => setOpen(m, !m.open, true);
+  m.toggle.addEventListener("click", () => setOpen(m, !m.open, true));
   if (m.compact) tabs.prepend(m.toggle);
   else tabs.append(el("span", undefined, "spacer"), m.toggle);
 
@@ -816,7 +818,10 @@ function updateMonitor(m, live, traces, finalState) {
 }
 
 /* ------------------------------------------------------------------ sessions & chat state */
-let pending = null; // the single in-flight request: {kind, sessionId, title, userNode, cardNode, mon}
+const runningJobs = new Map(); // temporary wish ID or real session ID → independent request
+const chatDrafts = new Map();
+let openingSession = null;
+let runsSeq = 0;
 let session = null; // full payload of the open session (GET /api/runs/<id>)
 let sessionId = null;
 let runsCache = [];
@@ -899,7 +904,7 @@ function syncChrome() {
         : view === "settings"
           ? "设置"
           : chat
-            ? session?.title || pending?.title || "新设计"
+            ? session?.title || runningJobs.get(sessionId)?.title || "新设计"
             : "";
   $("topbar-title").textContent = title;
   $("topbar-title").title = chat && session ? "双击重命名" : "";
@@ -954,8 +959,8 @@ function syncPane(resizing = false) {
   // Preserve an unsent quote or a running delivery check while the viewport changes.
   if (shown && !(resizing && paneTab === "delivery" && $("pane-body").querySelector(".delivery-view"))) renderPane();
 }
-$("pane-toggle").onclick = () => setPaneOpen(!paneShown());
-$("pane-close").onclick = () => setPaneOpen(false);
+$("pane-toggle").addEventListener("click", () => setPaneOpen(!paneShown()));
+$("pane-close").addEventListener("click", () => setPaneOpen(false));
 $("pane-rev").onchange = () => {
   selectRevision(Number($("pane-rev").value));
 };
@@ -1026,7 +1031,7 @@ function paneStatus(text, kind = "") {
   p.className = "action-status" + (kind ? " " + kind : "");
   p.hidden = !text;
 }
-$("pane-open").onclick = async () => {
+$("pane-open").addEventListener("click", async () => {
   const rev = revisionOf(paneRev);
   if (!rev?.project_dir) return;
   const b = $("pane-open");
@@ -1040,7 +1045,7 @@ $("pane-open").onclick = async () => {
   } finally {
     b.disabled = false;
   }
-};
+});
 async function copyText(text, label) {
   try {
     await navigator.clipboard.writeText(text);
@@ -1049,10 +1054,10 @@ async function copyText(text, label) {
     paneStatus(text);
   }
 }
-$("pane-copy").onclick = () => {
+$("pane-copy").addEventListener("click", () => {
   const rev = revisionOf(paneRev);
   if (rev?.project_dir) copyText(rev.project_dir, "工程路径");
-};
+});
 
 function deliveryWarning(rev) {
   const delivery = rev?.delivery;
@@ -1174,7 +1179,7 @@ function paneContent(rev) {
     img.src = url;
     img.alt = title + " · v" + rev.rev;
     frame.append(img, el("span", "点击放大", "pane-zoom-hint"));
-    frame.onclick = () => openLightbox(title + " · v" + rev.rev, url);
+    frame.addEventListener("click", () => openLightbox(title + " · v" + rev.rev, url));
     nodes.push(frame);
     return nodes;
   }
@@ -1249,7 +1254,7 @@ function filesContent(rev) {
     copy.setAttribute("aria-label", "复制" + label);
     copy.title = "复制" + label;
     copy.append(icon("copy"));
-    copy.onclick = () => copyText(value, label);
+    copy.addEventListener("click", () => copyText(value, label));
     dd.append(el("span", value, "mono-path"), copy);
     row.append(el("dt", label), dd);
     dl.append(row);
@@ -1274,7 +1279,7 @@ function filesContent(rev) {
   if (rev.rev === session.accepted_revision && rev.delivery?.mode === "native" && rev.project_dir) {
     const mfg = btn("导出制造文件（BOM / Gerber / 坐标 / STEP）", "btn", "download");
     const downloads = el("div", "", "artifact-links");
-    mfg.onclick = async () => {
+    mfg.addEventListener("click", async () => {
       mfg.disabled = true;
       paneStatus("正在导出 BOM、Gerber、贴片坐标和 STEP…");
       try {
@@ -1298,7 +1303,7 @@ function filesContent(rev) {
       } finally {
         mfg.disabled = false;
       }
-    };
+    });
     nodes.push(sectionTitle("制造输出"), mfg, downloads);
   }
   const warnings = latest ? [...(session.warnings || []), session.open_warning].filter(Boolean) : [];
@@ -1433,13 +1438,13 @@ function syncCompareButton() {
       ? "v" + paneRev + " 之前没有可对比的版本"
       : "对比 v" + prev + " → v" + paneRev;
 }
-$("pane-compare-prev").onclick = () => {
+$("pane-compare-prev").addEventListener("click", () => {
   const base = paneRev == null ? null : previousRevision(paneRev);
   if (base == null) return;
   setDiffPair(base, paneRev);
   paneTab = "diff";
   renderPane();
-};
+});
 const diffWideAllowed = () => window.innerWidth > 1200 && !narrowPane();
 function syncDiffWide() {
   const allowed = diffWideAllowed();
@@ -1515,15 +1520,15 @@ function buildDiffRoot() {
     paneRev = diffState.target;
     renderPane();
   };
-  swap.onclick = () => {
+  swap.addEventListener("click", () => {
     setDiffPair(diffState.target, diffState.base);
     paneRev = diffState.target;
     renderPane();
-  };
-  wide.onclick = () => {
+  });
+  wide.addEventListener("click", () => {
     diffState.wide = !$("preview-pane").classList.contains("diff-wide");
     syncDiffWide();
-  };
+  });
   diffState.root = root;
   diffState.ui = { baseSel, targetSel, swap, wide, exportLink, body };
 }
@@ -1631,7 +1636,7 @@ function diffErrorBox(message) {
   const text = el("div", undefined, "diff-alert-text");
   text.append(el("strong", "对照失败"), el("p", message));
   const retry = btn("重试", "btn xs");
-  retry.onclick = retryDiff;
+  retry.addEventListener("click", retryDiff);
   box.append(text, retry);
   return box;
 }
@@ -1657,7 +1662,7 @@ function diffAlerts(d) {
   more.append(list);
   text.append(more);
   const retry = btn("重试", "btn xs");
-  retry.onclick = retryDiff;
+  retry.addEventListener("click", retryDiff);
   box.append(text, retry);
   return box;
 }
@@ -1731,7 +1736,7 @@ function diffViewer() {
     b.dataset.view = view;
     const has = s.data.base_previews?.[key] || s.data.target_previews?.[key];
     if (!has) b.title = "两版均无该视图预览";
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       if (s.view === view) return;
       s.view = view;
       seg.querySelectorAll("button").forEach((x) => {
@@ -1739,7 +1744,7 @@ function diffViewer() {
         x.setAttribute("aria-pressed", String(x.dataset.view === view));
       });
       loadDiffFigures();
-    };
+    });
     b.classList.toggle("on", s.view === view);
     b.setAttribute("aria-pressed", String(s.view === view));
     seg.append(b);
@@ -1748,7 +1753,7 @@ function diffViewer() {
   cur.append(el("span", "当前高亮：", "muted small"));
   const chip = el("span", "未选择", "diff-ref-chip mono empty");
   const clear = btn("清除高亮", "btn xs ghost");
-  clear.onclick = () => selectDiffRef(null);
+  clear.addEventListener("click", () => selectDiffRef(null));
   cur.append(chip, clear);
   bar.append(seg, cur);
   const figs = el("div", undefined, "diff-figs");
@@ -1770,6 +1775,9 @@ function diffViewer() {
     fig.append(cap, host, miss);
     figs.append(fig);
     const entry = { side, label, rev, host, miss, zoom, svg: null, url: null };
+    zoom.addEventListener("click", () => {
+      if (entry.url) openLightbox(entry.zoomTitle, entry.url);
+    });
     host.addEventListener("click", (e) => onDiffSvgClick(entry, e));
     s.figs.push(entry);
   }
@@ -1804,7 +1812,7 @@ function loadDiffFigures() {
     fig.url = url;
     fig.miss.hidden = true;
     fig.zoom.disabled = !url;
-    fig.zoom.onclick = url ? () => openLightbox(title + " · " + fig.label + " v" + fig.rev, url) : null;
+    fig.zoomTitle = title + " · " + fig.label + " v" + fig.rev;
     if (!url) {
       fig.host.replaceChildren(
         el("p", "v" + fig.rev + " 没有" + title + "预览（裸板模式或审查阶段中止）", "pane-empty"),
@@ -1872,9 +1880,9 @@ function scrubSvg(root, prefix) {
   for (const n of [...root.querySelectorAll("*")])
     if (SVG_DROP.has(n.localName.toLowerCase()) && n.parentNode) n.remove();
   // 2. Inline <style> sheets are resolved into per-element declarations, never inserted as markup.
-  const pending = new Map();
+  const stylesByNode = new Map();
   const queue = (node, css) => {
-    if (css) pending.set(node, (pending.get(node) || "") + css + ";");
+    if (css) stylesByNode.set(node, (stylesByNode.get(node) || "") + css + ";");
   };
   for (const styleEl of [...root.querySelectorAll("style")]) {
     try {
@@ -1920,7 +1928,7 @@ function scrubSvg(root, prefix) {
       }
     }
   }
-  for (const [node, css] of pending) node.setAttribute("data-diff-style", remapUrl(css));
+  for (const [node, css] of stylesByNode) node.setAttribute("data-diff-style", remapUrl(css));
 }
 function applyCssomStyles(svg) {
   // CSSOM writes are not inline-markup styles, so the strict CSP stays intact.
@@ -2051,7 +2059,7 @@ function diffRow(ref, tag, tone, text, extra) {
   row.title = "在左右双图中高亮 " + ref;
   row.append(el("span", tag, "diff-tag " + tone), el("span", text, "diff-row-text mono"));
   if (extra) row.append(extra);
-  row.onclick = () => selectDiffRef(diffState.selectedDiffRef === ref ? null : ref);
+  row.addEventListener("click", () => selectDiffRef(diffState.selectedDiffRef === ref ? null : ref));
   diffState.rows.push(row);
   diffState.refs.add(ref);
   return row;
@@ -2112,9 +2120,9 @@ function componentsSection(d) {
     const hint = el("div", undefined, "diff-hint-row");
     hint.append(el("span", "疑似改名（未合并）：", "small"));
     const from = btn(h.from, "diff-ref-link mono");
-    from.onclick = () => selectDiffRef(h.from);
+    from.addEventListener("click", () => selectDiffRef(h.from));
     const to = btn(h.to, "diff-ref-link mono");
-    to.onclick = () => selectDiffRef(h.to);
+    to.addEventListener("click", () => selectDiffRef(h.to));
     hint.append(from, el("span", " → "), to, el("span", " · 封装、取值与引脚网络一致", "muted small"));
     body.push(hint);
   }
@@ -2361,7 +2369,7 @@ function assistantMessage(m) {
   const details = el("div", undefined, "done-details");
   details.hidden = true;
   let built = false;
-  summary.onclick = () => {
+  summary.addEventListener("click", () => {
     if (!built) {
       const mon = createMonitor({ compact: true, ask });
       mon.roleModels = m.role_models || m.live_summary?.role_models;
@@ -2374,7 +2382,7 @@ function assistantMessage(m) {
     summary.setAttribute("aria-expanded", String(!details.hidden));
     summary.classList.toggle("open", !details.hidden);
     summary.querySelector(".done-more").textContent = details.hidden ? "展开思考过程与事件流" : "收起";
-  };
+  });
   card.append(summary, details);
   const body = el("div", undefined, "msg-body");
   body.append(el("p", stripCollab(m.content, m.role_models), "msg-text"));
@@ -2405,11 +2413,11 @@ function assistantMessage(m) {
   body.append(roleBadges(m.role_models));
   if (!ask && revisionOf(m.revision)) {
     const open = btn("打开 v" + m.revision + " 工程预览", "btn sm preview-link", "pane");
-    open.onclick = () => {
+    open.addEventListener("click", () => {
       paneRev = m.revision;
       paneTab = revisionOf(m.revision)?.ok ? "sch" : "metrics";
       setPaneOpen(true);
-    };
+    });
     body.append(open);
   }
   card.append(body);
@@ -2429,64 +2437,80 @@ function chatStream() {
   return stream;
 }
 function scrollChatToEnd() {
+  const id = sessionId;
   requestAnimationFrame(() => {
-    $("scroll").scrollTop = $("scroll").scrollHeight;
+    if (inChat() && id === sessionId) $("scroll").scrollTop = $("scroll").scrollHeight;
   });
 }
 function renderChat() {
   const stream = chatStream();
   for (const m of session?.messages || [])
     stream.append(m.role === "user" ? userMessage(m) : assistantMessage(m));
-  if (pending && pending.sessionId && pending.sessionId === sessionId)
-    stream.append(pending.userNode, pending.cardNode);
+  const job = runningJobs.get(sessionId);
+  if (job) stream.append(job.userNode, job.cardNode);
   $("wish-result").replaceChildren(stream);
   scrollChatToEnd();
 }
-function showPendingNew() {
-  if (!pending || pending.kind !== "wish") return;
-  sessionId = null;
+function switchChatDraft(id) {
+  if (sessionId === id) return;
+  if (session && chatText.value) chatDrafts.set(sessionId, chatText.value);
+  chatText.value = chatDrafts.get(id) || "";
+  chatDrafts.delete(id);
+  sessionId = id;
+}
+function showPendingNew(job) {
+  clearPlan();
+  detachPaneViews();
+  switchChatDraft(job.tempId);
   session = null;
-  const stream = chatStream();
-  stream.append(pending.userNode, pending.cardNode);
-  $("wish-result").replaceChildren(stream);
   showView("wish");
   setWishMode("chat");
+  renderChat();
   renderRuns();
-  scrollChatToEnd();
 }
 
 /* poll /api/progress while a request is in flight */
-async function runTracked(mon, progressId, request) {
-  const ticker = setInterval(() => tickMonitor(mon), 100);
-  let running = true;
+async function runTracked(job, request) {
+  const { mon, jobId } = job;
+  const key = job.tempId || job.sessionId;
+  const running = () => runningJobs.get(key) === job;
+  job.ticker = setInterval(() => tickMonitor(mon), 100);
   const poll = async () => {
-    if (!running) return;
+    if (!running()) return;
     try {
-      const p = await api("/api/progress?id=" + encodeURIComponent(progressId));
-      if (running) {
+      const p = await api("/api/progress?id=" + encodeURIComponent(jobId));
+      if (running()) {
         if (p.live) updateMonitor(mon, p.live, p.traces);
         else if (p.traces?.length) renderSteps(mon, null, p.traces, "running", mon.roleModels);
       }
     } catch {
       /* the final response carries the complete record */
     }
-    if (running) setTimeout(poll, 350);
+    if (running()) job.pollTimer = setTimeout(poll, 350);
   };
   poll();
   try {
     return await request();
   } finally {
-    running = false;
-    clearInterval(ticker);
+    clearInterval(job.ticker);
+    clearTimeout(job.pollTimer);
+    if (running()) runningJobs.delete(key);
   }
 }
-function setSending(on) {
-  for (const id of ["send", "chat-send"]) {
-    $(id).classList.toggle("loading", on);
-    $(id).setAttribute("aria-label", on ? "正在生成" : "发送");
-  }
-  syncComposer();
-  syncChatComposer();
+function viewingJob(id) {
+  return inChat() && sessionId === id && !openingSession;
+}
+function completedInBackground(r, action) {
+  const label = r.ok ? action : "已中止";
+  toast("《" + r.title + "》" + label + "，可在左侧工作区查看", r.ok ? "ok" : "warn", [
+    ["查看", () => openSession(r.id)],
+  ]);
+}
+function refreshCompletedRun(r) {
+  // Publish immediately. A late list response must not remove a newer completion.
+  runsCache = [r, ...runsCache.filter((item) => item.id !== r.id)];
+  renderRuns();
+  void loadRuns();
 }
 function choicePayload(target) {
   const c = currentChoice();
@@ -2499,10 +2523,7 @@ function choicePayload(target) {
 }
 
 async function submitWish() {
-  if (pending) {
-    toast("已有一个任务正在生成，请等待完成。", "warn");
-    return;
-  }
+  if (wishMode !== "welcome" || view !== "wish") return;
   const text = wishFields.wish_text.value.trim();
   if (!text) {
     wishFields.wish_text.focus();
@@ -2510,12 +2531,14 @@ async function submitWish() {
   }
   closeTemplateMenu();
   notice();
+  const jobId = crypto.randomUUID();
+  const tempId = "pending-" + jobId;
   const data = {
     wish_text: text,
     require_acceptance: true,
     include_enclosure: enclosureUse,
     style_preset: wishFields.style_preset.value || "modular_netlabel",
-    progress_id: crypto.randomUUID(),
+    progress_id: jobId,
   };
   const choice = choicePayload(data);
   const usedOnce = personaPayload(data);
@@ -2523,9 +2546,9 @@ async function submitWish() {
   const title = text.length > 24 ? text.slice(0, 24) + "…" : text;
   const card = pendingCard(false);
   if (choice.mode === "role_routing" && status?.role_models) card.mon.roleModels = status.role_models;
-  pending = {
+  const job = {
     kind: "wish",
-    sessionId: null,
+    tempId, jobId,
     title,
     userNode: userBubble(text, [
       ["首次需求", "accent"],
@@ -2535,19 +2558,18 @@ async function submitWish() {
     cardNode: card.node,
     mon: card.mon,
   };
-  showPendingNew();
-  setSending(true);
+  // Consume the submitted draft synchronously, before another design can be started.
+  runningJobs.set(tempId, job);
+  wishFields.wish_text.value = "";
+  syncComposer();
+  if (usedOnce) consumePersonaOnce();
+  showPendingNew(job);
   try {
-    const r = await runTracked(card.mon, data.progress_id, () => api("/api/wish", "POST", data));
-    if (status?.lceda_run_mode === "OFFLINE") void loadStatus();
-    if (usedOnce) consumePersonaOnce();
-    const shown = inChat() && sessionId === null && $("wish-result").contains(card.node);
-    pending = null;
-    wishFields.wish_text.value = "";
-    syncComposer();
-    if (shown) {
+    const r = await runTracked(job, () => api("/api/wish", "POST", data));
+    if (viewingJob(tempId)) {
+      if (status?.lceda_run_mode === "OFFLINE") void loadStatus();
+      switchChatDraft(r.id);
       session = r;
-      sessionId = r.id;
       paneStatus("");
       paneRev = r.revision;
       paneTab = r.ok ? "sch" : "metrics";
@@ -2555,19 +2577,15 @@ async function submitWish() {
       renderChat();
       syncChrome();
     } else {
-      toast("设计「" + r.title + "」已" + (r.ok ? "完成" : "中止"), r.ok ? "ok" : "warn", [
-        ["查看", () => openSession(r.id)],
-      ]);
+      completedInBackground(r, "已完成");
     }
-    await loadRuns();
+    refreshCompletedRun(r);
   } catch (e) {
-    pending = null;
     updateMonitor(card.mon, null, [], "failed");
     card.mon.msg.textContent = "已中止 · " + e.message;
     card.node.append(abortCard("生成请求失败：" + e.message, text));
+    if (!viewingJob(tempId)) toast("《" + title + "》生成失败 · " + e.message, "bad");
     renderRuns();
-  } finally {
-    setSending(false);
   }
 }
 
@@ -2743,7 +2761,7 @@ function deliveryAssembly(data, rev) {
         const revise = btn("从该问题发起改板", "btn sm");
         revise.disabled = data.candidate || data.stale === true;
         revise.addEventListener("click", async () => {
-          if (pending || rev.rev !== session.accepted_revision) return;
+          if (runningJobs.has(sessionId) || rev.rev !== session.accepted_revision) return;
           if (chatText.value.trim() && !await confirmDialog("替换当前改板草稿？", problem.instruction)) return;
           if (!card.isConnected || rev.rev !== session.accepted_revision) return;
           document.querySelector('[data-chat-mode="revise"]').click();
@@ -2862,13 +2880,26 @@ function deliveryCost(data, outputs) {
   }
   components.append(el("summary", "未装件 DNP · 勾选后不计用量和贴装点"), refs);
   const quotes = el("details");
+  const quoteSource = el("select", undefined, "pane-rev");
+  quoteSource.setAttribute("aria-label", "报价来源");
+  quoteSource.append(new Option("手填或导入报价", ""));
+  for (const id of presets.price_tables || []) quoteSource.append(new Option(id, id));
+  quoteSource.hidden = quoteSource.options.length === 1;
   const editor = el("textarea");
   editor.rows = 5;
   editor.spellcheck = false;
   editor.setAttribute("aria-label", "阶梯价格表 JSON");
   editor.placeholder = JSON.stringify([{lcsc_part: "C100", source: "供应商报价", currency: "CNY",
     valid_until: "2026-12-31", tiers: [[1, "0.12"], [30, "0.08"]], moq: 25, pack_multiple: 10}], null, 2);
-  if (settings.price_table?.length) editor.value = JSON.stringify(settings.price_table, null, 2);
+  if (cost?.price_table_id) {
+    // Historical estimates keep their original inputs, without reusing a disabled plugin.
+    if (presets.price_tables?.includes(cost.price_table_id)) {
+      quoteSource.value = cost.price_table_id;
+      quotes.hidden = true;
+    } else {
+      card.append(el("p", "原报价表已停用或卸载，请在下次核算前重新选价。", "review-note warn"));
+    }
+  } else if (settings.price_table?.length) editor.value = JSON.stringify(settings.price_table, null, 2);
   const file = el("input");
   Object.assign(file, { type: "file", accept: ".json,application/json" });
   file.setAttribute("aria-label", "加载本地报价文件");
@@ -2879,6 +2910,7 @@ function deliveryCost(data, outputs) {
     }
   });
   quotes.append(el("summary", "导入或粘贴阶梯报价"), file, el("p", "人民币报价数组，金额建议用十进制字符串。", "delivery-hint"), editor);
+  quoteSource.addEventListener("change", () => { quotes.hidden = !!quoteSource.value; });
   const result = el("div", undefined, "delivery-results");
   if (cost) {
     const total = el("div", undefined, "delivery-line");
@@ -2910,12 +2942,13 @@ function deliveryCost(data, outputs) {
     result.append(el("p", cost.note, "delivery-hint"));
     if (outputs) result.append(deliveryLink(outputs, "cost.json", "导出 cost.json"));
   }
-  card.append(grid, components, quotes, result);
+  card.append(grid, components, quoteSource, quotes, result);
   function read() {
     const params = { dnp_refs: Array.from(refs.querySelectorAll("input:checked"), n => n.value) };
     for (const [key, input] of Object.entries(inputs)) {
       if (input.value !== "") params[key] = key === "board_count" ? Number(input.value) : input.value;
     }
+    if (quoteSource.value) return { ...params, price_table_id: quoteSource.value };
     try {
       params.price_table = JSON.parse(editor.value.trim() || "[]");
       if (!Array.isArray(params.price_table)) throw Error();
@@ -3247,7 +3280,7 @@ function simCandidates(job, rev) {
     note.textContent = "已取消调参，原版未变化。";
   });
   apply.addEventListener("click", async () => {
-    if (selected === null || deciding || pending) return;
+    if (selected === null || deciding || runningJobs.has(sessionId)) return;
     const index = selected, row = job.candidates[index];
     const ok = await confirmDialog("创建调参候选", note.textContent +
       "。标称" + (row.nominal_pass ? "通过" : "未通过") + "，全容差" +
@@ -3659,7 +3692,7 @@ function clearPlan() {
 }
 async function previewPlan(policy = "notify_on_move") {
   const sid = sessionId, instruction = chatText.value.trim(), include = enclosureUse;
-  if (!instruction || !sid || pending || chatMode !== "revise") return;
+  if (!instruction || !sid || runningJobs.has(sid) || chatMode !== "revise") return;
   if (!session.accepted_revision) {
     setPaneOpen(true);
     paneStatus(session.needs_baseline_selection ? "请先设定历史基准。" : "暂无可用基准，请先完成首版设计。", "warn");
@@ -3783,7 +3816,7 @@ function renderReviewHeader(rev) {
 
 let deciding = false;
 async function reviewAction(path, body, rev, message) {
-  if (deciding || pending) return;
+  if (deciding || runningJobs.has(sessionId)) return;
   const sid = sessionId, url = "/api/runs/" + encodeURIComponent(sid);
   deciding = true;
   $("preview-pane").setAttribute("aria-busy", "true");
@@ -3961,12 +3994,16 @@ function reviewPanel(diff) {
 const chatForm = $("chat-form"),
   chatText = chatForm.elements.message;
 function syncChatComposer() {
+  const running = !!session && runningJobs.has(sessionId);
   $("plan-preview").hidden = chatMode !== "revise";
-  $("plan-preview").disabled = !!pending || !chatText.value.trim();
+  $("plan-preview").disabled = running || !chatText.value.trim();
   if (chatMode !== "revise" || planPreview?.instruction !== chatText.value.trim()) clearPlan();
   chatText.style.height = "auto";
   chatText.style.height = Math.min(chatText.scrollHeight, 180) + "px";
-  $("chat-send").classList.toggle("ready", !!chatText.value.trim() && !pending);
+  $("chat-send").disabled = running;
+  $("chat-send").classList.toggle("loading", running);
+  $("chat-send").setAttribute("aria-label", running ? "正在生成" : "发送");
+  $("chat-send").classList.toggle("ready", !!chatText.value.trim() && !running);
   $("chat-next-rev").textContent = session ? " v" + ((session.revision || 1) + 1) : "迭代";
   chatText.placeholder =
     chatMode === "ask"
@@ -3987,7 +4024,7 @@ chatForm.onsubmit = (e) => {
 $("chat-mode")
   .querySelectorAll("button")
   .forEach((b) => {
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       chatMode = b.dataset.chatMode;
       $("chat-mode")
         .querySelectorAll("button")
@@ -3998,15 +4035,11 @@ $("chat-mode")
         });
       syncChatComposer();
       chatText.focus();
-    };
+    });
   });
 
 async function submitChat(confirmed = null) {
-  if (pending) {
-    toast("已有一个任务正在生成，请等待完成。", "warn");
-    return;
-  }
-  if (!sessionId || !session) return;
+  if (!sessionId || !session || runningJobs.has(sessionId)) return;
   const text = chatText.value.trim();
   if (!text) {
     chatText.focus();
@@ -4031,8 +4064,10 @@ async function submitChat(confirmed = null) {
   const nextRev = (session.revision || 1) + 1;
   const card = pendingCard(mode === "ask");
   if (choice.mode === "role_routing" && status?.role_models) card.mon.roleModels = status.role_models;
-  pending = {
+  const job = {
     kind: "chat",
+    jobId: body.progress_id,
+    snapshot: session,
     sessionId: sid,
     title: session.title,
     userNode: userBubble(text, [
@@ -4043,18 +4078,18 @@ async function submitChat(confirmed = null) {
     cardNode: card.node,
     mon: card.mon,
   };
+  runningJobs.set(sid, job);
   chatText.value = "";
+  if (usedOnce) consumePersonaOnce();
   renderChat();
-  setSending(true);
+  syncChatComposer();
   renderRuns();
   try {
-    const r = await runTracked(card.mon, body.progress_id, () =>
+    const r = await runTracked(job, () =>
       api("/api/runs/" + encodeURIComponent(sid) + "/chat", "POST", body),
     );
-    if (mode !== "ask" && status?.lceda_run_mode === "OFFLINE") void loadStatus();
-    if (usedOnce) consumePersonaOnce();
-    pending = null;
-    if (sessionId === sid && inChat()) {
+    if (viewingJob(sid)) {
+      if (mode !== "ask" && status?.lceda_run_mode === "OFFLINE") void loadStatus();
       session = r;
       if (mode !== "ask") {
         paneRev = r.revision;
@@ -4067,31 +4102,27 @@ async function submitChat(confirmed = null) {
       renderChat();
       syncChrome();
     } else {
-      toast("「" + r.title + "」已" + (mode === "ask" ? "回答" : "更新至 v" + r.revision), "ok", [
-        ["查看", () => openSession(sid)],
-      ]);
+      completedInBackground(r, mode === "ask" ? "已回答" : "已更新至 v" + r.revision);
     }
-    await loadRuns();
+    refreshCompletedRun(r);
   } catch (e) {
-    pending = null;
     updateMonitor(card.mon, null, [], "failed");
     card.mon.msg.textContent = "已中止 · " + e.message;
-    if (sessionId === sid && inChat() && card.node.isConnected) {
+    if (viewingJob(sid) && card.node.isConnected) {
+      syncChatComposer();
       const retry = el("div", undefined, "abort-card");
       retry.append(el("strong", "本轮请求失败"), el("p", e.message));
       const again = btn("恢复输入内容", "btn sm", "edit");
-      again.onclick = () => {
+      again.addEventListener("click", () => {
         chatText.value = text;
         syncChatComposer();
         chatText.focus();
-      };
+      });
       retry.append(again);
       card.node.after(retry);
       scrollChatToEnd();
-    }
+    } else toast("《" + job.title + "》请求失败 · " + e.message, "bad");
     renderRuns();
-  } finally {
-    setSending(false);
   }
 }
 
@@ -4105,16 +4136,15 @@ async function openSession(id) {
   closeMenus();
   paneStatus("");
   clearPlan();
-  if (id !== sessionId) detachPaneViews();
-  if (id === "__pending__") {
-    showPendingNew();
-    return;
-  }
-  sessionId = id;
-  renderRuns();
+  const job = runningJobs.get(id);
+  if (job?.kind === "wish") return showPendingNew(job);
+  const intent = { id };
+  openingSession = intent;
   try {
-    const r = await api("/api/runs/" + encodeURIComponent(id));
-    if (sessionId !== id) return;
+    const r = job?.snapshot || await api("/api/runs/" + encodeURIComponent(id));
+    if (openingSession !== intent) return;
+    if (id !== sessionId) detachPaneViews();
+    switchChatDraft(id);
     session = r;
     resetDiffState();
     syncBaselineEnclosure();
@@ -4127,8 +4157,9 @@ async function openSession(id) {
     renderChat();
     renderRuns();
   } catch (e) {
+    if (openingSession !== intent) return;
+    openingSession = null;
     notice(e.message, "bad");
-    sessionId = null;
     await loadRuns();
   }
 }
@@ -4148,17 +4179,15 @@ function syncChoiceFromSession(r) {
 
 /* ------------------------------------------------------------------ workspace list */
 async function loadRuns() {
+  const seq = ++runsSeq;
   try {
-    runsCache = (await api("/api/runs")).runs || [];
+    const items = (await api("/api/runs")).runs || [];
+    if (seq !== runsSeq) return;
+    runsCache = items;
   } catch {
     /* keep the last known list */
   }
-  if (session) {
-    const fresh = runsCache.find((r) => r.id === session.id);
-    if (fresh) Object.assign(session, { title: fresh.title, pinned: fresh.pinned, tags: fresh.tags, note: fresh.note });
-  }
   renderRuns();
-  syncChrome();
 }
 function sessionItem(r) {
   const li = el("li", undefined, "run-li");
@@ -4170,7 +4199,7 @@ function sessionItem(r) {
   const top = el("span", undefined, "run-top");
   if (r.pinned) top.append(el("span", "📌", "run-pin"));
   top.append(el("span", r.title || "未命名设计", "run-title ellipsis"));
-  const running = pending && pending.sessionId === r.id;
+  const running = runningJobs.has(r.id);
   const meta = el("span", undefined, "run-meta");
   meta.append(
     el("span", undefined, "dot " + (running ? "live" : r.ok ? "ok" : "bad")),
@@ -4184,16 +4213,22 @@ function sessionItem(r) {
     if (r.note) sub.append(el("span", r.note, "run-note ellipsis"));
     main.append(sub);
   }
-  main.onclick = () => openSession(r.id);
+  main.addEventListener("click", () => openSession(r.id));
+  if (running) {
+    row.classList.add("running");
+    row.append(main);
+    li.append(row);
+    return li;
+  }
   const more = btn("", "run-more");
   more.setAttribute("aria-label", "会话操作：" + (r.title || ""));
   more.setAttribute("aria-haspopup", "menu");
   more.append(icon("dots"));
-  more.onclick = (e) => {
+  more.addEventListener("click", (e) => {
     e.stopPropagation();
     const rect = more.getBoundingClientRect();
     openSessionMenu(r, rect.left, rect.bottom + 4);
-  };
+  });
   row.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     openSessionMenu(r, e.clientX, e.clientY);
@@ -4205,21 +4240,13 @@ function sessionItem(r) {
 function renderRuns() {
   const q = $("run-search").value.trim().toLowerCase();
   const items = [];
-  if (pending?.kind === "wish" && !q && !runFilter) {
-    const li = el("li", undefined, "run-li");
-    const row = el("div", undefined, "run-row" + (inChat() && sessionId === null ? " on" : ""));
-    const main = btn("", "run-item");
-    const top = el("span", undefined, "run-top");
-    const meta = el("span", undefined, "run-meta");
-    meta.append(el("span", undefined, "dot live"), el("span", "生成中"));
-    top.append(el("span", pending.title, "run-title ellipsis"), meta);
-    main.append(top);
-    main.onclick = () => openSession("__pending__");
-    row.append(main);
-    li.append(row);
-    items.push(li);
+  for (const [id, job] of runningJobs) {
+    const row = job.snapshot || { id, title: job.title };
+    if (!q || [row.title, row.wish_text, row.note, ...(row.tags || [])].join(" ").toLowerCase().includes(q))
+      items.unshift(sessionItem(row));
   }
   for (const r of runsCache) {
+    if (runningJobs.has(r.id)) continue;
     const hay = [r.title, r.wish_text, (r.tags || []).join(" "), r.note].join(" ").toLowerCase();
     if (q && !hay.includes(q)) continue;
     if (runFilter === "__pinned__" && !r.pinned) continue;
@@ -4235,24 +4262,24 @@ function renderRuns() {
     const clear = btn("", "chip-x");
     clear.setAttribute("aria-label", "清除筛选");
     clear.append(icon("x"));
-    clear.onclick = () => {
+    clear.addEventListener("click", () => {
       runFilter = "";
       renderRuns();
-    };
+    });
     chip.replaceChildren(
       el("span", "筛选：" + (runFilter === "__pinned__" ? "📌 置顶" : runFilter)),
       clear,
     );
   }
 }
-$("search-toggle").onclick = () => {
+$("search-toggle").addEventListener("click", () => {
   const box = $("run-search");
   box.hidden = !box.hidden;
   if (box.hidden) {
     box.value = "";
     renderRuns();
   } else box.focus();
-};
+});
 $("run-search").oninput = renderRuns;
 setInterval(renderRuns, 30000);
 
@@ -4288,7 +4315,7 @@ $("scroll").addEventListener("scroll", closeMenus, { passive: true });
 $("session-menu")
   .querySelectorAll("[data-act]")
   .forEach((b) => {
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       const r = menuRun;
       closeMenus();
       if (!r) return;
@@ -4297,9 +4324,9 @@ $("session-menu")
       else if (act === "rename") openRename(r);
       else if (act === "tags") openTags(r);
       else if (act === "delete") openDelete(r);
-    };
+    });
   });
-$("tag-filter-btn").onclick = (e) => {
+$("tag-filter-btn").addEventListener("click", (e) => {
   e.stopPropagation();
   const menu = $("tag-filter-menu");
   if (!menu.hidden) return closeMenus();
@@ -4313,11 +4340,11 @@ $("tag-filter-btn").onclick = (e) => {
     b.setAttribute("aria-checked", String(runFilter === value));
     b.append(el("span", label, "ellipsis"));
     if (count !== undefined) b.append(el("small", String(count)));
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       runFilter = value;
       closeMenus();
       renderRuns();
-    };
+    });
     return b;
   };
   const items = [option("", "全部会话", runsCache.length), option("__pinned__", "📌 仅看置顶", pinned)];
@@ -4327,12 +4354,15 @@ $("tag-filter-btn").onclick = (e) => {
   const rect = e.currentTarget.getBoundingClientRect();
   placeMenu(menu, rect.left, rect.bottom + 4);
   e.currentTarget.setAttribute("aria-expanded", "true");
-};
+});
 
 /* session edits */
 async function patchSession(id, changes) {
   const r = await api("/api/runs/" + encodeURIComponent(id), "PATCH", changes);
-  if (session && session.id === id) Object.assign(session, r.run);
+  if (session && session.id === id) {
+    Object.assign(session, r.run);
+    syncChrome();
+  }
   await loadRuns();
   return r.run;
 }
@@ -4345,7 +4375,7 @@ async function togglePin(r) {
   }
 }
 document.querySelectorAll("dialog [data-close]").forEach((b) => {
-  b.onclick = () => b.closest("dialog").close();
+  b.addEventListener("click", () => b.closest("dialog").close());
 });
 let editRun = null;
 function openRename(r) {
@@ -4379,12 +4409,12 @@ function renderTagEditor() {
       const on = tagDraft.includes(t);
       const b = btn((on ? "✓ " : "") + t, "quick-tag" + (on ? " on" : ""));
       b.setAttribute("aria-pressed", String(on));
-      b.onclick = () => {
+      b.addEventListener("click", () => {
         if (on) tagDraft = tagDraft.filter((x) => x !== t);
         else if (tagDraft.length < 8) tagDraft.push(t);
         else $("tags-error").textContent = "最多 8 个标签";
         renderTagEditor();
-      };
+      });
       return b;
     }),
   );
@@ -4396,10 +4426,10 @@ function renderTagEditor() {
       const x = btn("", "ref-chip-x");
       x.setAttribute("aria-label", "移除标签 " + t);
       x.append(icon("x"));
-      x.onclick = () => {
+      x.addEventListener("click", () => {
         tagDraft = tagDraft.filter((v) => v !== t);
         renderTagEditor();
-      };
+      });
       chip.append(x);
       return chip;
     }),
@@ -4477,11 +4507,11 @@ function setZoom(value) {
   $("lightbox-img").style.width = zoom * 100 + "%";
   $("lightbox-zoom").textContent = Math.round(zoom * 100) + "%";
 }
-$("zoom-in").onclick = () => setZoom(zoom * 1.25);
-$("zoom-out").onclick = () => setZoom(zoom / 1.25);
-$("zoom-reset").onclick = () => setZoom(1);
-$("lightbox-close").onclick = () => lightbox.close();
-lightbox.onclick = (event) => {
+$("zoom-in").addEventListener("click", () => setZoom(zoom * 1.25));
+$("zoom-out").addEventListener("click", () => setZoom(zoom / 1.25));
+$("zoom-reset").addEventListener("click", () => setZoom(1));
+$("lightbox-close").addEventListener("click", () => lightbox.close());
+lightbox.addEventListener("click", (event) => {
   if (event.target === lightbox) {
     const box = lightbox.getBoundingClientRect();
     if (
@@ -4492,7 +4522,7 @@ lightbox.onclick = (event) => {
     )
       lightbox.close();
   }
-};
+});
 function openLightbox(title, src) {
   $("lightbox-title").textContent = title;
   $("lightbox-img").src = $("lightbox-original").href = src;
@@ -4519,12 +4549,12 @@ function abortCard(reason, wishText) {
   card.append(el("strong", "生成中止"), el("p", reason));
   const row = el("div", undefined, "row");
   const again = btn("重新编辑需求", "btn", "edit");
-  again.onclick = () => {
+  again.addEventListener("click", () => {
     newDesign(false);
     if (wishText) fillTemplate(wishText);
-  };
+  });
   const switchP = btn("切换供应商", "btn", "plug");
-  switchP.onclick = () => showView("providers");
+  switchP.addEventListener("click", () => showView("providers"));
   row.append(again, switchP);
   card.append(row);
   return card;
@@ -4681,7 +4711,7 @@ function syncPersonaToggles() {
       badge.tabIndex = 0;
       badge.setAttribute("role", "link");
       const go = () => openPersona("habits");
-      badge.onclick = go;
+      badge.addEventListener("click", go);
       badge.onkeydown = (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -4692,21 +4722,21 @@ function syncPersonaToggles() {
     } else {
       const go = btn("导入旧图提取习惯 →", "persona-go");
       go.title = "还没有导入过历史工程：去「个人风格」页导入旧图";
-      go.onclick = () => openPersona("habits", true);
+      go.addEventListener("click", () => openPersona("habits", true));
       box.append(go);
     }
   });
 }
 document.querySelectorAll("[data-persona-toggle]").forEach((b) => {
-  b.onclick = () => {
+  b.addEventListener("click", () => {
     personaUse = !personaUse;
     syncPersonaToggles();
     if (personaUse && !persona) loadPersona();
     toast(
-      personaUse ? "已开启「参考个人工程」：按已保存的个人风格出图" : "已关闭「参考个人工程」：按所选内置工程规范出图",
+      personaUse ? "已开启「参考个人工程」，按已保存的个人风格出图" : "已关闭「参考个人工程」，按所选风格预设出图",
       "",
     );
-  };
+  });
 });
 /* Adds use_personal_style (+ one-shot overrides) to a wish/chat body; returns true if `once` was sent. */
 function personaPayload(target) {
@@ -4738,7 +4768,7 @@ function setPsTab(name) {
   });
 }
 document.querySelectorAll("[data-ps-tab]").forEach((t, i, all) => {
-  t.onclick = () => setPsTab(t.dataset.psTab);
+  t.addEventListener("click", () => setPsTab(t.dataset.psTab));
   t.onkeydown = (e) => {
     const step = { ArrowRight: 1, ArrowLeft: -1, Home: -i, End: all.length - 1 - i }[e.key];
     if (step === undefined || (step === 0 && !e.key.startsWith("Arrow"))) return;
@@ -4786,7 +4816,7 @@ async function pickInto(input, button) {
   }
 }
 document.querySelectorAll("[data-pick-into]").forEach((b) => {
-  b.onclick = () => pickInto($(b.dataset.pickInto), b);
+  b.addEventListener("click", () => pickInto($(b.dataset.pickInto), b));
 });
 
 /* ---- Tab 1: history projects + preference list */
@@ -4807,38 +4837,38 @@ function renderHistList() {
     const x = btn("", "ref-chip-x");
     x.setAttribute("aria-label", "移除 " + path);
     x.append(icon("x"));
-    x.onclick = () => {
+    x.addEventListener("click", () => {
       histPaths.splice(i, 1);
       renderHistList();
-    };
+    });
     chip.append(x);
     list.append(chip);
   });
   if (!histPaths.length)
     list.append(el("span", "尚未添加历史工程 · 可添加多个，样本越多习惯判断越稳定", "muted ps-empty-line"));
 }
-$("ps-hist-add").onclick = () => {
+$("ps-hist-add").addEventListener("click", () => {
   const input = $("ps-hist-input");
   if (addHistPath(input.value)) input.value = "";
   else {
     input.focus();
     toast("请先输入或选择一个工程目录", "warn");
   }
-};
+});
 $("ps-hist-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.isComposing) {
     e.preventDefault();
-    $("ps-hist-add").onclick();
+    $("ps-hist-add").click();
   }
 });
-$("ps-hist-pick").onclick = async () => {
+$("ps-hist-pick").addEventListener("click", async () => {
   const input = $("ps-hist-input");
   const path = await pickInto(input, $("ps-hist-pick"));
   if (path) {
     addHistPath(path);
     input.value = "";
   }
-};
+});
 async function runExtract(save, button) {
   const pendingText = cleanPath($("ps-hist-input").value);
   if (pendingText) {
@@ -4874,8 +4904,8 @@ async function runExtract(save, button) {
     button.lastChild.textContent = label;
   }
 }
-$("ps-extract-preview").onclick = () => runExtract(false, $("ps-extract-preview"));
-$("ps-extract-save").onclick = () => runExtract(true, $("ps-extract-save"));
+$("ps-extract-preview").addEventListener("click", () => runExtract(false, $("ps-extract-preview")));
+$("ps-extract-save").addEventListener("click", () => runExtract(true, $("ps-extract-save")));
 
 async function resetPersona() {
   const ok = await confirmDialog(
@@ -4895,7 +4925,7 @@ async function resetPersona() {
     toast("重置失败：" + e.message, "bad");
   }
 }
-$("ps-reset").onclick = $("ps-reset-bottom").onclick = resetPersona;
+for (const button of [$("ps-reset"), $("ps-reset-bottom")]) button.addEventListener("click", resetPersona);
 
 async function putPref(key, change) {
   try {
@@ -4929,7 +4959,7 @@ function prefControl(key, pref, readOnly) {
       b.classList.toggle("on", pref.value === v);
       b.disabled = readOnly;
       b.dataset.fk = key + ":" + v;
-      b.onclick = () => pref.value !== v && putPref(key, { value: v });
+      b.addEventListener("click", () => pref.value !== v && putPref(key, { value: v }));
       node.append(b);
     }
     return node;
@@ -5055,12 +5085,12 @@ function renderPrefs() {
       el("span", "预览结果 · 尚未保存。以下是从 " + n + " 个工程提取的习惯，当前生效配置未改变。", "ps-banner-text"),
     );
     const save = btn("保存此预览", "btn primary sm", "check");
-    save.onclick = () => runExtract(true, $("ps-extract-save"));
+    save.addEventListener("click", () => runExtract(true, $("ps-extract-save")));
     const drop = btn("放弃预览", "btn sm");
-    drop.onclick = () => {
+    drop.addEventListener("click", () => {
       personaPreview = null;
       renderPrefs();
-    };
+    });
     banner.append(save, drop);
   }
   if (!data) {
@@ -5098,11 +5128,11 @@ function syncRestyleMode() {
   $("ps-use-personal").classList.toggle("on", on);
   $("ps-preset-wrap").hidden = on;
 }
-$("ps-use-personal").onclick = () => {
+$("ps-use-personal").addEventListener("click", () => {
   const b = $("ps-use-personal");
   b.setAttribute("aria-checked", String(b.getAttribute("aria-checked") !== "true"));
   syncRestyleMode();
-};
+});
 syncRestyleMode();
 function auditItem(item) {
   return typeof item === "string" ? item : JSON.stringify(item);
@@ -5173,20 +5203,20 @@ function renderRestyleResult(r) {
 
   const bar = el("div", undefined, "ps-result-bar");
   const open = btn("在嘉立创EDA中打开副本", "btn primary sm", "open");
-  open.onclick = () =>
+  open.addEventListener("click", () =>
     busyToast(open, async () => {
       await api("/api/open-project", "POST", { project_dir: r.project_dir });
       toast("已在嘉立创EDA中打开副本：" + baseName(r.project_dir), "ok");
-    });
+    }));
   const copy = btn("复制副本路径", "btn sm", "copy");
-  copy.onclick = async () => {
+  copy.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(r.project_path);
       toast("已复制副本路径", "ok");
     } catch {
       toast(r.project_path);
     }
-  };
+  });
   const path = el("code", r.project_path, "ps-path mono");
   path.title = r.project_path;
   bar.append(open, copy, path);
@@ -5210,7 +5240,7 @@ function renderRestyleResult(r) {
       img.decoding = "async";
       frame.append(img, el("span", undefined, "ps-zoom-hint"));
       frame.lastChild.append(icon("expand"), document.createTextNode("点击放大"));
-      frame.onclick = () => openLightbox(label + " · " + baseName(r.project_dir), url);
+      frame.addEventListener("click", () => openLightbox(label + " · " + baseName(r.project_dir), url));
       fig.append(cap, frame);
     } else fig.append(cap, el("div", "该预览暂不可用", "ps-frame empty"));
     grid.append(fig);
@@ -5228,7 +5258,7 @@ async function busyToast(button, task) {
     button.disabled = false;
   }
 }
-$("ps-restyle-run").onclick = async () => {
+$("ps-restyle-run").addEventListener("click", async () => {
   const source = cleanPath($("ps-src").value);
   if (!source) {
     $("ps-src").focus();
@@ -5276,7 +5306,7 @@ $("ps-restyle-run").onclick = async () => {
     run.disabled = false;
     progress.hidden = true;
   }
-};
+});
 
 /* ---- Tab 3: learn from manual edits */
 const ACTIONS = [
@@ -5326,7 +5356,7 @@ function renderCandidates() {
       b.setAttribute("aria-checked", String(c.action === value));
       b.classList.toggle("on", c.action === value);
       b.dataset.act = value;
-      b.onclick = () => setCandAction(i, value);
+      b.addEventListener("click", () => setCandAction(i, value));
       seg.append(b);
     }
     row.append(main, seg);
@@ -5338,7 +5368,7 @@ function renderCandidates() {
     learnCands.length + " 条候选 · 保存 " + counts.save + " · 仅本次 " + counts.once + " · 忽略 " + counts.ignore;
   $("ps-learn-apply").disabled = !learnCands.length;
 }
-$("ps-learn-run").onclick = async () => {
+$("ps-learn-run").addEventListener("click", async () => {
   const generated = cleanPath($("ps-gen").value),
     edited = cleanPath($("ps-edit").value);
   if (!generated || !edited) {
@@ -5368,8 +5398,8 @@ $("ps-learn-run").onclick = async () => {
   } finally {
     b.disabled = false;
   }
-};
-$("ps-learn-apply").onclick = async () => {
+});
+$("ps-learn-apply").addEventListener("click", async () => {
   const b = $("ps-learn-apply");
   b.disabled = true;
   try {
@@ -5395,8 +5425,8 @@ $("ps-learn-apply").onclick = async () => {
     toast("应用失败：" + e.message, "bad");
     b.disabled = false;
   }
-};
-$("ps-learn-undo").onclick = async () => {
+});
+$("ps-learn-undo").addEventListener("click", async () => {
   const ok = await confirmDialog(
     "撤销上次保存的学习项？",
     "将把最近一批「保存到个人配置」的习惯恢复为学习前的值。",
@@ -5411,7 +5441,7 @@ $("ps-learn-undo").onclick = async () => {
   } catch (e) {
     toast(e.message, "warn");
   }
-};
+});
 function renderHistory() {
   const box = $("ps-history");
   box.replaceChildren();
@@ -5422,7 +5452,7 @@ function renderHistory() {
     once.append(el("strong", "待用的「仅本次」偏好"));
     for (const [k, v] of Object.entries(personaOnce)) once.append(el("span", prefLabel(k) + "：" + fmtPref(k, v), "ps-src"));
     const drop = btn("清除", "btn xs");
-    drop.onclick = consumePersonaOnce;
+    drop.addEventListener("click", consumePersonaOnce);
     once.append(drop);
     box.append(once);
   }
@@ -5567,10 +5597,10 @@ function renderSettings(force = false) {
     const x = btn("", "ref-chip-x");
     x.setAttribute("aria-label", "移除回退模型 " + refLabel(ref));
     x.append(icon("x"));
-    x.onclick = () => {
+    x.addEventListener("click", () => {
       draftSettings.fallback_models.splice(i, 1);
       renderSettings();
-    };
+    });
     chip.append(x);
     list.append(chip);
   });
@@ -5604,11 +5634,11 @@ function syncSaveBar() {
 $("exec-mode")
   .querySelectorAll("button")
   .forEach((b) => {
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       if (!draftSettings) return;
       draftSettings.execution_mode = b.dataset.mode;
       renderSettings();
-    };
+    });
   });
 $("set-output-root").oninput = () => {
   if (!draftSettings) return;
@@ -5673,12 +5703,12 @@ function renderEdition() {
 $("lceda-edition")
   .querySelectorAll("button")
   .forEach((b) => {
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       if (!draftSettings) return;
       draftSettings.lceda_edition = b.dataset.edition;
       renderEdition();
       syncSaveBar();
-    };
+    });
     b.onkeydown = (e) => {
       const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
       if (!step || !draftSettings) return;
@@ -5690,7 +5720,7 @@ $("lceda-edition")
       $("lceda-edition").querySelector('[data-edition="' + draftSettings.lceda_edition + '"]').focus();
     };
   });
-$("side-eda-btn").onclick = () => {
+$("side-eda-btn").addEventListener("click", () => {
   showView("settings");
   const group = $("set-group-desktop");
   markSettingsNav("set-group-desktop");
@@ -5699,14 +5729,14 @@ $("side-eda-btn").onclick = () => {
   row.classList.remove("flash");
   void row.offsetWidth;
   row.classList.add("flash");
-};
+});
 
-$("reset-output-root").onclick = () => {
+$("reset-output-root").addEventListener("click", () => {
   if (!draftSettings) return;
   draftSettings.output_root = null;
   renderSettings(true);
-};
-$("pick-output-root").onclick = async () => {
+});
+$("pick-output-root").addEventListener("click", async () => {
   const b = $("pick-output-root");
   b.disabled = true;
   try {
@@ -5726,13 +5756,13 @@ $("pick-output-root").onclick = async () => {
   } finally {
     b.disabled = false;
   }
-};
-$("settings-discard").onclick = () => {
+});
+$("settings-discard").addEventListener("click", () => {
   if (!settingsData) return;
   draftSettings = clone(settingsData.settings);
   renderSettings(true);
-};
-$("settings-save").onclick = async () => {
+});
+$("settings-save").addEventListener("click", async () => {
   const b = $("settings-save");
   b.disabled = true;
   try {
@@ -5753,7 +5783,7 @@ $("settings-save").onclick = async () => {
     toast("保存失败：" + e.message, "bad");
     syncSaveBar();
   }
-};
+});
 
 /* Search filter across every setting row (title, description, field name, current value). */
 $("settings-search").oninput = () => {
@@ -5788,7 +5818,7 @@ function markSettingsNav(id) {
 $("settings-nav")
   .querySelectorAll("button")
   .forEach((b) => {
-    b.onclick = () => {
+    b.addEventListener("click", () => {
       const group = $(b.dataset.target);
       if (group.hidden) {
         $("settings-search").value = "";
@@ -5796,7 +5826,7 @@ $("settings-nav")
       }
       markSettingsNav(b.dataset.target);
       group.scrollIntoView({ behavior: "smooth", block: "start" });
-    };
+    });
   });
 $("scroll").addEventListener("scroll", () => {
   if (view !== "settings") return;
@@ -5808,6 +5838,197 @@ $("scroll").addEventListener("scroll", () => {
   for (const g of groups) if (g.getBoundingClientRect().top - top <= 96) current = g.id;
   if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) current = groups.at(-1).id;
   markSettingsNav(current);
+});
+
+/* Local declarative extensions. Changes are saved separately from the settings draft. */
+let extensionsSeq = 0;
+function updatePresets(data) {
+  presets = data;
+  for (const select of [wishFields.style_preset, $("ps-preset")]) {
+    const previous = select.value;
+    select.replaceChildren(...data.styles.map((key) => new Option(styleLabel(key), key)));
+    select.value = data.styles.includes(previous) ? previous : "modular_netlabel";
+  }
+}
+function extensionButton(title, action, cls = "btn sm") {
+  const button = btn(title, cls);
+  button.addEventListener("click", () => busyToast(button, action));
+  return button;
+}
+function extensionRow(name, description, labels = []) {
+  const row = el("div", undefined, "set-row stack");
+  const info = el("div", undefined, "set-label");
+  const heading = el("div", undefined, "extension-labels");
+  heading.append(el("strong", name), ...labels.map((label) => el("span", label, "mini-tag")));
+  info.append(heading);
+  if (description) info.append(el("small", description));
+  const actions = el("div", undefined, "set-control wrap");
+  row.append(info, actions);
+  return { row, info, actions };
+}
+function extensionStatus(found, yes, no) {
+  const state = el("span", undefined, "extension-status");
+  state.append(el("span", undefined, "dot " + (found ? "ok" : "idle")), found ? yes : no);
+  return state;
+}
+async function changeExtension(url, body, message, method = "POST") {
+  const result = await api(url, method, body);
+  await loadExtensions();
+  toast(message, "ok");
+  return result;
+}
+function extensionSwitch(item, url) {
+  const control = el("label", undefined, "switch");
+  const input = el("input");
+  input.type = "checkbox";
+  input.checked = item.effective_enabled ?? item.enabled;
+  input.disabled = item.disabled_reason === "plugin_disabled";
+  input.setAttribute("aria-label", "启用 " + item.name);
+  input.addEventListener("change", async () => {
+    const enabled = input.checked;
+    input.disabled = true;
+    try {
+      await changeExtension(url, { id: item.id, enabled }, item.name + (enabled ? " 已启用" : " 已停用"));
+    } catch (err) {
+      input.checked = !enabled;
+      toast(err.message, "bad");
+    } finally {
+      input.disabled = false;
+    }
+  });
+  control.append(input, el("span", undefined, "switch-track"));
+  return control;
+}
+function viewExtension(title, content) {
+  $("extension-title").textContent = title;
+  $("extension-content").textContent = content;
+  $("extension-preview").showModal();
+}
+$("extension-close").addEventListener("click", () => $("extension-preview").close());
+function removalButton(item, base, action, explanation) {
+  return extensionButton(action, async () => {
+    if (!await confirmDialog(action + "「" + item.name + "」？", explanation, action)) return;
+    await changeExtension(base + encodeURIComponent(item.id), null, "已" + action + " " + item.name, "DELETE");
+  }, "btn sm danger");
+}
+function pluginRow(plugin) {
+  const { row, info, actions } = extensionRow(plugin.name, plugin.description, [
+    plugin.skills_count + " Skills", plugin.style_presets_count + " 风格预设", plugin.price_tables_count + " 报价表",
+  ]);
+  info.append(el("small", plugin.id + " · v" + plugin.version + (plugin.author ? " · " + plugin.author : "")));
+  info.title = plugin.install_dir;
+  actions.append(
+    extensionButton("查看清单", () => viewExtension("plugin.json · " + plugin.id, JSON.stringify(plugin.manifest, null, 2))),
+    removalButton(plugin, "/api/extensions/plugins/", "卸载", "同时移除该插件提供的 Skill、风格预设和报价表。源文件保留。"),
+    extensionSwitch(plugin, "/api/extensions/plugins/toggle"),
+  );
+  return row;
+}
+function builtinRow(module) {
+  const { row, actions } = extensionRow(module.name, module.detected || module.hint);
+  if (module.id === "builtin-eda-cli") {
+    actions.append(extensionButton("配置客户端", () => {
+      $("settings-nav").querySelector('[data-target="set-group-desktop"]').click();
+    }));
+  }
+  actions.append(extensionStatus(module.available, "已检测到", "未检测到"));
+  return row;
+}
+function skillRow(skill) {
+  const source = skill.source === "builtin" ? "内置" : skill.source === "user" ? "本地" : skill.source.replace("plugin:", "插件 · ");
+  const roles = skill.roles.map(role => role === "architect" ? "Architect" : "Critic");
+  const { row, info, actions } = extensionRow(skill.name, skill.description, [source, ...roles]);
+  info.append(el("small", skill.id + " · " + skill.chars + " 字符"));
+  if (skill.disabled_reason === "plugin_disabled") info.append(el("small", "所属插件已停用", "extension-blocked"));
+  actions.append(extensionButton("查看 SKILL.md", async () => {
+    const detail = await api("/api/extensions/skills/" + encodeURIComponent(skill.id));
+    viewExtension("SKILL.md · " + skill.id + " · " + detail.content_chars + " 字符", detail.content);
+  }));
+  if (skill.source === "user") {
+    actions.append(removalButton(skill, "/api/extensions/skills/", "删除", "将删除保存在工作台中的 Skill 副本。此操作无法撤销。"));
+  }
+  actions.append(extensionSwitch(skill, "/api/extensions/skills/toggle"));
+  return row;
+}
+async function installHost(target, dest) {
+  const result = await changeExtension("/api/extensions/skills/install-host", { target, dest, force: true },
+    "已安装 eda-persona-layout");
+  if (target === "custom") $("host-custom-status").textContent = "已安装 · " + result.path;
+}
+function hostRow(host) {
+  const names = { codex: "Codex", claude: "Claude Code", antigravity: "Antigravity" };
+  const { row, actions } = extensionRow(names[host.target], host.path);
+  actions.append(extensionStatus(host.installed, "已安装", "未安装"),
+    extensionButton("安装 / 更新", () => installHost(host.target)));
+  return row;
+}
+async function loadExtensions() {
+  const seq = ++extensionsSeq;
+  try {
+    const [plugins, skills, data] = await Promise.all([
+      api("/api/extensions/plugins"), api("/api/extensions/skills"), api("/api/presets"),
+    ]);
+    if (seq !== extensionsSeq) return;
+    updatePresets(data);
+    $("plugin-root").textContent = "本地配置目录 · " + plugins.config_dir;
+    $("plugin-list").replaceChildren(...(plugins.installed.length ? plugins.installed.map(pluginRow) :
+      [el("div", "尚未安装插件。可展开上方清单规范，下载示例模板后试用。", "set-row extension-empty")]));
+    $("builtin-plugins").replaceChildren(...plugins.builtin.map(builtinRow));
+    $("skill-list").replaceChildren(...skills.skills.map(skillRow));
+    $("skill-hosts").replaceChildren(...skills.hosts.map(hostRow));
+    const count = skills.skills.filter(item => item.effective_enabled).length;
+    const usage = (role) => skills.active_chars[role] + " / " + skills.active_budget_chars + " 字符";
+    $("skill-budget").textContent = "已启用 " + count + " 项 · Architect " + usage("architect") + " · Critic " + usage("critic");
+    $("settings-search").dispatchEvent(new Event("input"));
+  } catch (err) {
+    if (seq === extensionsSeq) toast("读取扩展失败 · " + err.message, "bad");
+  }
+}
+$("extensions-refresh").addEventListener("click", () => busyToast($("extensions-refresh"), loadExtensions));
+$("host-install").addEventListener("click", () => busyToast($("host-install"), () =>
+  installHost("custom", cleanPath($("host-path").value))));
+$("plugin-copy").addEventListener("click", () => busyToast($("plugin-copy"), async () => {
+  await navigator.clipboard.writeText($("plugin-example").textContent);
+  toast("已复制 plugin.json", "ok");
+}));
+function bindLocalInstall(button, input, url, success) {
+  button.addEventListener("click", () => busyToast(button, async () => {
+    const path = cleanPath(input.value);
+    if (!path) {
+      input.focus();
+      throw Error("请先选择或填写本地路径。");
+    }
+    try {
+      await changeExtension(url, { path }, success);
+    } catch (err) {
+      if (err.code !== "extension_exists") throw err;
+      if (!await confirmDialog("更新已安装的扩展？", err.message, "覆盖更新")) return;
+      await changeExtension(url, { path, overwrite: true }, success);
+    }
+  }));
+}
+bindLocalInstall($("plugin-install"), $("plugin-path"), "/api/extensions/plugins/install", "已安装插件");
+bindLocalInstall($("skill-import"), $("skill-path"), "/api/extensions/skills/import", "已导入 Skill");
+$("skill-new").addEventListener("click", () => {
+  $("skill-form").reset();
+  $("skill-error").textContent = "";
+  $("skill-dialog").showModal();
+});
+$("skill-cancel").addEventListener("click", () => $("skill-dialog").close());
+$("skill-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const data = { ...Object.fromEntries(form), roles: form.getAll("roles") };
+  $("skill-create").disabled = true;
+  try {
+    if (!data.roles.length) throw Error("请至少选择一个角色。");
+    await changeExtension("/api/extensions/skills/create", data, "已创建并启用 Skill");
+    $("skill-dialog").close();
+  } catch (err) {
+    $("skill-error").textContent = err.message;
+  } finally {
+    $("skill-create").disabled = false;
+  }
 });
 
 /* Unified grouped model selector dialog. */
@@ -5884,7 +6105,7 @@ function renderModelSelector() {
       const txt = el("span", undefined, "ms-option-text");
       txt.append(el("strong", o.title), el("small", o.desc));
       b.append(txt, el("span", selected ? "✓" : "", "ms-check"));
-      b.onclick = () => applySlot(o.ref);
+      b.addEventListener("click", () => applySlot(o.ref));
       sec.append(b);
     }
     nodes.push(sec);
@@ -5914,7 +6135,7 @@ function renderModelSelector() {
       b.title = p.profile + " · " + model;
       b.disabled = inFallback;
       b.append(el("span", model, "ellipsis"), el("span", inFallback ? "已添加" : selected ? "✓" : "", "ms-check"));
-      b.onclick = () => applySlot(ref);
+      b.addEventListener("click", () => applySlot(ref));
       grid.append(b);
     }
     sec.append(title, grid);
@@ -5924,22 +6145,22 @@ function renderModelSelector() {
     const empty = el("div", undefined, "ms-empty");
     empty.append(el("p", "尚未配置任何供应商，请先添加供应商并获取模型列表。"));
     const go = btn("前往供应商管理", "btn primary sm", "plug");
-    go.onclick = () => {
+    go.addEventListener("click", () => {
       $("model-selector").close();
       showView("providers");
-    };
+    });
     empty.append(go);
     nodes.push(empty);
   } else if (!nodes.length) nodes.push(el("p", "没有匹配的模型", "ms-empty"));
   list.replaceChildren(...nodes);
 }
 $("ms-query").oninput = renderModelSelector;
-$("ms-close").onclick = () => $("model-selector").close();
-$("model-selector").onclick = (event) => {
+$("ms-close").addEventListener("click", () => $("model-selector").close());
+$("model-selector").addEventListener("click", (event) => {
   if (event.target === $("model-selector")) $("model-selector").close();
-};
+});
 document.querySelectorAll(".pick-model").forEach((b) => {
-  b.onclick = () => openModelSelector(b.dataset.slot);
+  b.addEventListener("click", () => openModelSelector(b.dataset.slot));
 });
 
 /* ------------------------------------------------------------------ provider editor */
@@ -6001,13 +6222,13 @@ function updateHint() {
         : "按协议自动补全请求路径");
 }
 fields.full_url.onchange = fields.api_style.onchange = updateHint;
-$("show-key").onclick = () => {
+$("show-key").addEventListener("click", () => {
   const show = fields.api_key.type === "password";
   fields.api_key.type = show ? "text" : "password";
   $("show-key").setAttribute("aria-pressed", String(show));
   $("show-key").setAttribute("aria-label", show ? "隐藏密钥" : "显示密钥");
   $("show-key").textContent = show ? "隐藏" : "显示";
-};
+});
 function setInlineStatus(id, text, kind = "") {
   const box = $(id);
   box.textContent = text;
@@ -6068,7 +6289,7 @@ $("model-picker").onchange = () => {
   renderModels();
 };
 $("model-query").oninput = fields.model.oninput = renderModels;
-$("add-model").onclick = () => {
+$("add-model").addEventListener("click", () => {
   const query = $("model-query"),
     id = query.value.trim();
   if (!id) {
@@ -6079,7 +6300,7 @@ $("add-model").onclick = () => {
   if (!fields.model.value) fields.model.value = id;
   query.value = "";
   renderModels();
-};
+});
 fields.model.oninvalid = () => {
   form.querySelector("details").open = true;
 };
@@ -6140,8 +6361,8 @@ async function probe(button, list) {
     button.disabled = false;
   }
 }
-$("fetch-models").onclick = (e) => probe(e.currentTarget, true);
-$("test-draft").onclick = (e) => probe(e.currentTarget, false);
+$("fetch-models").addEventListener("click", (e) => probe(e.currentTarget, true));
+$("test-draft").addEventListener("click", (e) => probe(e.currentTarget, false));
 form.onsubmit = async (event) => {
   event.preventDefault();
   const data = draft();
@@ -6158,9 +6379,9 @@ form.onsubmit = async (event) => {
     button.disabled = false;
   }
 };
-$("close").onclick = $("cancel").onclick = () => $("editor").close();
-$("add").onclick = () =>
-  edit({ api_style: "openai_compatible", model: "gpt-4.1-mini", enabled_for_eval: true });
+for (const button of [$("close"), $("cancel")]) button.addEventListener("click", () => $("editor").close());
+$("add").addEventListener("click", () =>
+  edit({ api_style: "openai_compatible", model: "gpt-4.1-mini", enabled_for_eval: true }));
 $("editor").addEventListener("close", () => {
   fields.api_key.value = "";
   editId++;
@@ -6234,7 +6455,7 @@ async function refresh() {
   $("vendors").replaceChildren();
   providers.presets.forEach((p) => {
     const b = btn("", "preset");
-    b.onclick = () => edit(p);
+    b.addEventListener("click", () => edit(p));
     const label = el("span", undefined, "preset-label");
     label.append(el("strong", p.vendor), el("small", p.model, "ellipsis"));
     b.append(el("span", String(p.vendor).slice(0, 2).toUpperCase(), "vendor-icon"), label);
@@ -6309,15 +6530,10 @@ async function init() {
   renderRuns();
   const tasks = [refresh(), loadRuns()];
   try {
-    presets = await api("/api/presets");
+    updatePresets(await api("/api/presets"));
   } catch (e) {
     notice(e.message, "bad");
   }
-  const select = wishFields.style_preset;
-  presets.styles.forEach((s) => select.add(new Option(styleLabel(s), s)));
-  if (presets.styles.includes("modular_netlabel")) select.value = "modular_netlabel";
-  presets.styles.forEach((s) => $("ps-preset").add(new Option(styleLabel(s), s)));
-  if (presets.styles.includes("modular_netlabel")) $("ps-preset").value = "modular_netlabel";
   tasks.push(loadPersona(true));
   presets.cases.forEach((c, i) => $("cases").append(check("case_ids", c.case_id, c.title, i === 0)));
   if (!presets.cases.length)

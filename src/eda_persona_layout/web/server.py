@@ -30,6 +30,8 @@ from ..eda.cli_bridge import (
 from ..eda.eprj3 import Eprj3IO
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
+from ..extensions import plugins, skills
+from ..extensions.registry import ExtensionExists
 from ..firmware.build import ObservationRequest
 from ..firmware.workflow import firmware_check
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
@@ -40,9 +42,9 @@ from ..persona.learner import apply_learning, learn_from_edit, undo_learning
 from ..persona.profile import (
     STYLE_LOCK,
     PersonalStyle,
+    available_profiles,
     edit_personal,
-    get_builtin_profile,
-    list_builtin_profiles,
+    get_profile,
     load_personal,
     save_personal,
 )
@@ -194,9 +196,7 @@ def _style_request(method, path, body, *, default_restyle_dir=None, bridge=None)
                 save_personal(style)
         return style.payload()
     if path == "/api/restyle":
-        profile = _personal(body) or get_builtin_profile(
-            body.get("style_preset", "modular_netlabel")
-        )
+        profile = _personal(body) or get_profile(body.get("style_preset", "modular_netlabel"))
         preserve = body.get("preserve_net_names", True)
         out_dir = (body.get("output_dir") or "").strip() or (
             str(default_restyle_dir) if default_restyle_dir else ""
@@ -213,6 +213,62 @@ def _style_request(method, path, body, *, default_restyle_dir=None, bridge=None)
     if path == "/api/style/learn-undo":
         return undo_learning()
     raise ValueError("未知风格接口")
+
+
+def extension_request(method, path, body):
+    if method == "GET":
+        if path == "/api/extensions/plugins":
+            return plugins.list_plugins()
+        if path == "/api/extensions/skills":
+            _, architect, critic = skills.workflow_skills()
+            return {
+                "skills": skills.list_skills(),
+                "hosts": skills.list_host_skill_targets(),
+                "active_budget_chars": skills.BUDGET,
+                "active_chars": {"architect": len(architect), "critic": len(critic)},
+            }
+        if path.startswith("/api/extensions/skills/"):
+            return skills.get_skill(unquote(path.removeprefix("/api/extensions/skills/")))
+    if method == "DELETE":
+        if path.startswith("/api/extensions/plugins/"):
+            return plugins.remove_plugin(unquote(path.removeprefix("/api/extensions/plugins/")))
+        if path.startswith("/api/extensions/skills/"):
+            return skills.remove_skill(unquote(path.removeprefix("/api/extensions/skills/")))
+    if method == "POST":
+        overwrite = body.get("overwrite", False)
+        if type(overwrite) is not bool:
+            raise ValueError("overwrite 必须为布尔值")
+        if path in ("/api/extensions/plugins/install", "/api/extensions/skills/import"):
+            source = body.get("path")
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError("请填写本地路径")
+            install = (
+                plugins.install_plugin
+                if path.endswith("/install")
+                else skills.import_skill_from_dir
+            )
+            return install(Path(source.strip()), overwrite=overwrite)
+        if path == "/api/extensions/plugins/toggle":
+            return plugins.set_plugin_enabled(body["id"], body["enabled"])
+        if path == "/api/extensions/skills/toggle":
+            return skills.set_skill_enabled(body["id"], body["enabled"])
+        if path == "/api/extensions/skills/create":
+            return skills.create_custom_skill(
+                body["id"],
+                body["name"],
+                body.get("description", ""),
+                body.get("roles", ["architect"]),
+                body["body"],
+                overwrite=overwrite,
+            )
+        if path == "/api/extensions/skills/install-host":
+            target = body["target"]
+            dest = body.get("dest")
+            if target == "custom" and (not isinstance(dest, str) or not dest.strip()):
+                raise ValueError("请选择自定义宿主目录")
+            destination = skills.install_bundled_skill(target, dest, body.get("force", True))
+            return {"ok": True, "path": str(destination), "installed": True}
+    raise ValueError("无效的扩展管理请求")
 
 
 def create_server(
@@ -373,6 +429,7 @@ def create_server(
                 "delivery",
                 "warnings",
                 "provider_info",
+                "active_skills",
             },
         )
         data.update(
@@ -430,8 +487,12 @@ def create_server(
                 if media == "image/svg+xml"
                 else "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             )
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.end_headers()
+                self.wfile.write(data)
+            except ConnectionError:
+                # Navigation or shutdown can close a tab while a background job finishes.
+                self.close_connection = True
 
         def dispatch(self):
             authority = self.headers.get("Host", "")
@@ -532,6 +593,12 @@ def create_server(
                 )
 
         def get(self, path, query):
+            if path == "/api/extensions/plugins/template":
+                return self.send_data(
+                    plugins.example_archive(), "application/zip", filename="bench-demo.zip"
+                )
+            if path.startswith("/api/extensions/"):
+                return self.extensions(path, {})
             if path == "/api/style/personal":
                 return self.send_data(load_personal().payload())
             if path == "/favicon.ico":
@@ -551,13 +618,12 @@ def create_server(
                 )
             if path == "/api/presets":
                 cases = discover_cases(cases_dir) if any(cases_dir.glob("*/case.json")) else []
+                styles = available_profiles()
                 return self.send_data(
                     {
-                        "styles": list_builtin_profiles(),
-                        "style_labels": {
-                            name: get_builtin_profile(name).description
-                            for name in list_builtin_profiles()
-                        },
+                        "styles": list(styles),
+                        "style_labels": {name: p.description for name, p in styles.items()},
+                        "price_tables": plugins.price_table_ids(),
                         "cases": [
                             c.model_dump(include={"case_id", "title", "kind"}) for c in cases
                         ],
@@ -680,7 +746,18 @@ def create_server(
                 return self.send_data(candidate.read_bytes(), MEDIA[candidate.suffix])
             return self.send_data({"error": "未找到"}, status=404)
 
+        def extensions(self, path, body):
+            try:
+                result = extension_request(self.command, path, body)
+            except ExtensionExists as exc:
+                return self.send_data({"code": "extension_exists", "error": str(exc)}, status=400)
+            except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
+                return self.send_data({"error": str(exc)[:600]}, status=400)
+            return self.send_data(result)
+
         def mutate(self, path, body, query):
+            if path.startswith("/api/extensions/"):
+                return self.extensions(path, body)
             if self.command == "POST" and path == "/api/eda/switch-mode":
                 target = body.get("target")
                 if target not in ("half_offline", "offline"):
@@ -960,6 +1037,7 @@ def create_server(
                 "board_count",
                 "spare_ratio",
                 "price_table",
+                "price_table_id",
                 "dnp_refs",
                 "pcb_unit_cost",
                 "setup_cost",
@@ -1255,8 +1333,10 @@ def create_server(
             cfg = workflow.primary_client.config
             style = body.get("style_preset", prior.get("style_preset") or "modular_netlabel")
             personal = _personal(body)
-            if style not in list_builtin_profiles():
-                raise ValueError("Unknown style")
+            if style not in available_profiles():
+                if not entry or "style_preset" in body:
+                    raise ValueError("Unknown style")
+                style = "modular_netlabel"
             message = body.get("message" if entry else "wish_text")
             if mode == "revise" and message is None and isinstance(body.get("change_plan"), dict):
                 message = body["change_plan"].get("instruction")

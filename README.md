@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.22.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.23.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -25,7 +25,54 @@
 
 ---
 
-## v0.22.0 交付与成本
+## v0.23.0 本地插件、Skill 与并行设计
+
+从「设置 → 插件管理」展开「插件清单规范」，点击「生成示例插件模板」下载 `bench-demo.zip`。粘贴 ZIP 路径或选择解压后的目录即可安装。启停和卸载即时保存，原始包不受影响。页面也会检测大陆版和国际版 EDA 客户端、Arm GCC、ngspice 与 CadQuery。
+
+安装示例后，在首页或旧图重排可选「打样示例 · 0805」，在「交付与成本」可以按需选择插件报价表。模板报价只用于演示，已标为过期。停用插件会撤下预设和报价表，并停用附带 Skill。重新启用时保留每条 Skill 原来的开关。
+
+### 开发声明式插件
+
+在插件根目录保存 `plugin.json`，并按清单放入对应文件。示例中的三类贡献都可省略。
+
+```json
+{
+  "schema_version": 1,
+  "id": "bench-demo",
+  "name": "打样示例",
+  "version": "1.0.0",
+  "skills": ["skills/probe-check"],
+  "style_presets": ["styles/bench.json"],
+  "price_tables": ["prices/demo.json"]
+}
+```
+
+- `skills/probe-check/SKILL.md` 的目录名是 Skill ID。YAML 头支持 `name`、`description`、`version` 和 `roles: [architect, critic]`，默认只用于 Architect。正文写 Markdown 指令。
+- `styles/bench.json` 遵循 `StyleProfile`，例如 `{"profile_name":"bench_demo","preferred_passive_package":"0805"}`。预设名和 Skill ID 分别全局唯一。
+- `prices/demo.json` 使用下文人民币阶梯报价数组或含 `price_table` 的对象。插件提供料号报价，板数、备料率和加工费用由本次核算指定。
+- 插件和 Skill ID 匹配 `^[a-z0-9][a-z0-9_-]{1,48}$`，保留内置 ID 和系统设备名。清单使用相对路径和正斜杠。目录和 ZIP 限 1024 项，包体及解压总量各限 10 MiB。ZIP 支持存储或 Deflate 压缩。禁止路径穿越和符号链接。工作台只安装声明的数据文件，不运行插件脚本。
+
+「设置 → Skill 管理」可导入本地目录、新建指令或查看全文。默认启用电源与退耦核查，手焊指南可按需开启。新工作流会为 Architect 和启用模型审查的 Critic 各准备最多 4000 字符的指令，按列表顺序截断。`workflow_trace.json` 的 `active_skills` 记录生效项的 ID、名称、来源和角色。离线 Mock 沿用确定性算法。**Skill 正文会进入所选模型的上下文，请仅安装可信内容，勿写入密钥。**
+
+扩展存于 `EDA_PERSONA_CONFIG_DIR`（默认 `~/.eda-persona`）下的 `plugins/`、`skills/` 和 `extensions_state.json`。同页的宿主分发仅安装或更新软件自带的 `eda-persona-layout`，支持 Codex、Claude Code、Antigravity 和自定义 skills 目录。
+
+```powershell
+eda-persona plugins install .\bench-demo.zip
+eda-persona plugins list
+eda-persona skills list
+eda-persona skills enable hand-solder-dfm-guide
+eda-persona skills import .\my-checklist
+eda-persona verify-delivery $rev --scope pcba --plugin-price-table bench-demo/prices/demo.json
+eda-persona plugins disable bench-demo
+eda-persona plugins enable bench-demo
+eda-persona plugins remove bench-demo
+eda-persona skills disable my-checklist
+eda-persona skills remove my-checklist
+```
+
+再次安装同 ID 的插件或导入同 ID 的本地 Skill 时，加 `--overwrite` 确认更新。生成期间可随时点击「新建硬件设计」继续发起任务，也可在其他会话中改板。工作区蓝点标记在途任务，点击可查看各自的事件与计时。后台完成只更新工作区并弹出提示。同一进程内仅原生 EDA 建图互斥，等待时事件流会显示排队提示。
+
+## 交付与成本（v0.22）
 
 在工作台打开已接受版本，先从「产物文件」导出原生制造文件，再到「交付与成本」选范围、填板数和报价，点击「核查交付并计价」。没有制造文件也可以估算成本。候选版只能预检，正式交付绑定当前已接受版及其内容摘要。系统止于导出，不会下单。装配卡上的「从该问题发起改板」会预填指令并打开 v0.19 范围确认，替代料也需要用户确认。
 

@@ -70,6 +70,21 @@ def list_builtin_profiles() -> list[str]:
     return list(_PROFILES)
 
 
+def available_profiles() -> dict[str, StyleProfile]:
+    from ..extensions.plugins import get_plugin_presets
+
+    return {**_PROFILES, **get_plugin_presets()}
+
+
+def get_profile(name: str) -> StyleProfile:
+    if name in _PROFILES:
+        return get_builtin_profile(name)
+    profile = available_profiles().get(name)
+    if profile is None:
+        raise ValueError(f"未知或已停用的风格预设 {name}")
+    return profile.model_copy(deep=True)
+
+
 def get_builtin_profile(name: str) -> StyleProfile:
     if name not in _PROFILES:
         raise ValueError(f"Unknown profile {name!r}. Available: {', '.join(_PROFILES)}")

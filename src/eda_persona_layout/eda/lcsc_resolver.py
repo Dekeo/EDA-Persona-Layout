@@ -693,7 +693,19 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             if color and _color(actual_color) != color:
                 continue
         pins = device.get("pins") or []
-        max_pins = 24 if kind == "typec" else max(len(c.pins) + 4, 2 * len(c.pins))
+        max_num = max((int(p.number) for p in c.pins if p.number.isdigit()), default=0)
+        pkg_match = re.search(
+            r"(?:LQFP|QFP|QFN|TSSOP|SSOP|SOIC|SOP|DIP|BGA|WLCSP)[- _]?(\d+)",
+            c.package,
+            re.IGNORECASE,
+        )
+        pkg_pins = int(pkg_match[1]) if pkg_match else 0
+        if kind == "typec":
+            max_pins = 24
+        else:
+            max_pins = max(len(c.pins) + 4, 2 * len(c.pins))
+            if category == "ic" or c.role == "mcu":
+                max_pins = max(max_pins, max_num + 8, pkg_pins + 4)
         if not pins or len(pins) > max_pins:
             continue
         numbers = {str(p["pinNumber"]): str(p.get("pinName", "")).upper() for p in pins}

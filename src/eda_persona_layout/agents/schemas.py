@@ -44,6 +44,7 @@ class AgentStepTrace(Model):
 
 
 class WorkflowResult(Model):
+    active_skills: list[dict] = Field(default_factory=list)
     plan_check: PlanCheckReport | None = None
     ok: bool
     exit_code: int

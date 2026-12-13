@@ -482,3 +482,35 @@ def test_schematic_js_never_folds_vertical_power_flag_back_over_stub():
         / "schematic.js"
     ).read_text(encoding="utf-8")
     assert "dy===sign ? [0,15,-15,30,-30] : [15,-15,25,-25,35,-35]" in script
+
+
+def test_partial_connected_lqfp48_mcu_resolves():
+    from eda_persona_layout.core.models import ComponentSpec, PinDef, origin
+
+    mcu = ComponentSpec(
+        designator="U1",
+        name="STM32F103C8T6 MCU",
+        value="STM32F103C8T6",
+        role="mcu",
+        package="LQFP-48",
+        width_mm=7.0,
+        footprint_depth_mm=7.0,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[
+            PinDef(number="1", name="VBAT", net="+3V3"),
+            PinDef(number="7", name="NRST", net="NRST"),
+            PinDef(number="8", name="VSSA", net="GND"),
+            PinDef(number="9", name="VDDA", net="+3V3"),
+            PinDef(number="34", name="PA13/SWDIO", net="SWDIO"),
+            PinDef(number="37", name="PA14/SWCLK", net="SWCLK"),
+            PinDef(number="47", name="VSS_3", net="GND"),
+            PinDef(number="48", name="VDD_3", net="+3V3"),
+        ],
+    )
+    row = {
+        **candidate("STM32F103C8T6", "LQFP-48_L7.0-W7.0-P0.50-LS9.0-BL", [], code="C8734"),
+        "pins": [{"pinNumber": str(i), "pinName": f"P{i}"} for i in range(1, 49)],
+    }
+    hit = resolver.select_candidate(mcu, [row], "lib", "STM32F103C8T6")
+    assert hit is not None and hit.lcsc_id == "C8734"

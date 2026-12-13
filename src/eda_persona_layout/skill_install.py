@@ -1,6 +1,7 @@
 """Install the bundled Agent Skill into a host's skills directory."""
 
 import os
+import sys
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -17,13 +18,22 @@ HOSTS = {
 def _source() -> Path:
     if override := os.getenv("EDA_PERSONA_SKILL_DIR"):
         return Path(override)
-    checkout = Path(__file__).resolve().parents[2] / "skills" / NAME
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    checkout = root / "skills" / NAME
     if (checkout / "SKILL.md").is_file():
         return checkout
     package = distribution(NAME)
+    # pip --target relocates data files alongside the package, while RECORD
+    # may still point to the original prefix-relative share directory.
+    relative = f"share/{NAME}/skills/{NAME}/SKILL.md"
+    adjacent = Path(package.locate_file(relative))
+    if adjacent.is_file():
+        return adjacent.parent
     for file in package.files or ():
-        if file.as_posix().endswith(f"share/{NAME}/skills/{NAME}/SKILL.md"):
-            return Path(package.locate_file(file)).parent
+        if file.as_posix().endswith(relative):
+            located = Path(package.locate_file(file))
+            if located.is_file():
+                return located.parent
     raise ValueError("Skill resources missing. Reinstall eda-persona-layout.")
 
 

@@ -6,6 +6,7 @@ from pydantic import Field
 from ..core.models import BBox, CircuitDesign, Model
 from ..core.units import A4_SCH_HEIGHT_UNITS, A4_TITLE_BLOCK_FORBIDDEN, sch_unit_to_mm
 from ..eda.eprj3 import schematic_library_geometry
+from ..extensions.skills import collect_active_skill_context
 from ..llm.provider import LLMMessage, UnifiedLLMClient
 from ..persona.profile import StyleProfile
 from ..placement.constraints import PlacementConstraintSet
@@ -120,6 +121,8 @@ class DesignCritic:
         constraints: PlacementConstraintSet | None = None,
         profile: StyleProfile | None = None,
         reviewer_client: UnifiedLLMClient | None = None,
+        *,
+        skill_context: str | None = None,
     ) -> CriticReport:
         rules = constraints or ConstraintExtractor.extract(design)
         layout = evaluate_layout(design, rules)
@@ -210,15 +213,22 @@ class DesignCritic:
         report.findings_by_designator = dict(grouped)
         if reviewer_client:
             try:
+                if skill_context is None:
+                    _, skill_context = collect_active_skill_context("critic")
                 note = reviewer_client.chat(
                     [
+                        LLMMessage(
+                            role="system",
+                            content="Review the hardware audit. Keep the deterministic verdict unchanged."
+                            + skill_context,
+                        ),
                         LLMMessage(
                             role="user",
                             content="Summarize the following hardware audit in one actionable paragraph.\n"
                             + report.model_dump_json(
                                 include={"findings_by_designator", "exit_code"}
                             ),
-                        )
+                        ),
                     ]
                 )
                 report.llm_review_notes.append(note.content)

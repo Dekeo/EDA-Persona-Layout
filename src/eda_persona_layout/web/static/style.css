@@ -2724,6 +2724,101 @@ dialog::backdrop {
   }
 }
 
+/* v0.23 local plugins and Agent Skills share the settings layout. */
+.extension-head,
+.extension-labels,
+.extension-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.extension-head {
+  justify-content: space-between;
+}
+.extensions .set-label,
+.extensions .set-card-head p,
+.extension-dialog {
+  overflow-wrap: anywhere;
+}
+.extensions .set-label {
+  gap: 4px;
+}
+.extensions .set-input {
+  flex: 1 1 180px;
+}
+.extensions .set-label small,
+.extensions .set-card-head p,
+.extension-empty,
+.extension-status,
+.extension-spec,
+#skill-budget {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.extensions .set-label .extension-blocked,
+#skill-error {
+  color: var(--bad);
+}
+.extensions .switch input:disabled + .switch-track {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.extension-spec {
+  width: 100%;
+}
+.extension-spec summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+.extension-spec p,
+#skill-budget {
+  margin-top: 8px;
+}
+.extension-spec pre,
+#extension-content {
+  white-space: pre-wrap;
+  font: 12.5px/1.65 var(--font-mono);
+}
+.extension-spec pre {
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  margin: 10px 0;
+  padding: 10px 12px;
+  user-select: text;
+}
+.extension-dialog {
+  width: min(620px, calc(100vw - 32px));
+}
+#extension-content {
+  margin: 0;
+  max-height: 65vh;
+  user-select: text;
+}
+#skill-form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 56px);
+}
+#skill-form textarea {
+  border: 1px solid var(--border-composer);
+  border-radius: 9px;
+  padding: 10px;
+  min-height: 100px;
+  resize: vertical;
+  font: 13px/1.6 var(--font-mono);
+}
+#skill-error:empty {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.live { animation: none; }
+}
+@media (max-width: 540px) {
+  #skill-form .grid { grid-template-columns: 1fr; }
+  .extensions .set-input { flex-basis: 100%; }
+}
+
 /* ---------------------------------------------------------------- v0.11 three-pane chat workbench */
 main {
   flex-direction: row;
@@ -3443,8 +3538,8 @@ a.btn.disabled {
   background: #dfe3ea;
   color: var(--text-primary);
 }
-.run-row:hover .run-meta,
-.run-row:focus-within .run-meta {
+.run-row:not(.running):hover .run-meta,
+.run-row:not(.running):focus-within .run-meta {
   display: none;
 }
 .filter-chip {

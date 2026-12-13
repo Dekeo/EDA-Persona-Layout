@@ -42,12 +42,13 @@ from .eda.svg_preview import (
 from .eval.cases import run_all_cases
 from .eval.model_matrix import ModelMatrixEvaluator
 from .eval.sync_acceptance import sync_model_matrix_to_acceptance
+from .extensions import plugins, skills
 from .firmware.workflow import firmware_check
 from .llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient, resolve_provider
 from .llm.store import ProviderStoreManager
 from .persona.profile import (
-    get_builtin_profile,
-    list_builtin_profiles,
+    available_profiles,
+    get_profile,
     load_profile_safe,
     save_profile,
 )
@@ -68,6 +69,68 @@ from .skill_install import install_skill
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
+plugin_app = typer.Typer(no_args_is_help=True, help="Manage local declarative plugins.")
+skill_app = typer.Typer(no_args_is_help=True, help="Manage workbench Agent Skills.")
+app.add_typer(plugin_app, name="plugins")
+app.add_typer(skill_app, name="skills")
+
+
+def _extension_command(operation, *args):
+    try:
+        result = operation(*args)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@plugin_app.command("list")
+def plugins_list():
+    _extension_command(plugins.list_plugins)
+
+
+@plugin_app.command("install")
+def plugins_install(path: Path, overwrite: bool = False):
+    _extension_command(plugins.install_plugin, path, overwrite)
+
+
+@plugin_app.command("enable")
+def plugins_enable(plugin_id: str):
+    _extension_command(plugins.set_plugin_enabled, plugin_id, True)
+
+
+@plugin_app.command("disable")
+def plugins_disable(plugin_id: str):
+    _extension_command(plugins.set_plugin_enabled, plugin_id, False)
+
+
+@plugin_app.command("remove")
+def plugins_remove(plugin_id: str):
+    _extension_command(plugins.remove_plugin, plugin_id)
+
+
+@skill_app.command("list")
+def skills_list():
+    _extension_command(skills.list_skills)
+
+
+@skill_app.command("import")
+def skills_import(path: Path, overwrite: bool = False):
+    _extension_command(skills.import_skill_from_dir, path, overwrite)
+
+
+@skill_app.command("enable")
+def skills_enable(skill_id: str):
+    _extension_command(skills.set_skill_enabled, skill_id, True)
+
+
+@skill_app.command("disable")
+def skills_disable(skill_id: str):
+    _extension_command(skills.set_skill_enabled, skill_id, False)
+
+
+@skill_app.command("remove")
+def skills_remove(skill_id: str):
+    _extension_command(skills.remove_skill, skill_id)
 
 
 @app.command("simulate-rc")
@@ -179,6 +242,7 @@ def verify_delivery_command(
     rev_dir: Path,
     scope: Annotated[str, typer.Option("--scope", help="pcb_only | pcba | full_assembly")],
     price_table: Path | None = None,
+    plugin_price_table: str | None = None,
     boards: Annotated[int, typer.Option("--boards", min=1)] = 10,
     out: Path | None = None,
 ):
@@ -189,6 +253,10 @@ def verify_delivery_command(
 
     try:
         params = {}
+        if plugin_price_table is not None:
+            if price_table:
+                raise ValueError("请单独指定一张已启用的插件报价表")
+            params["price_table_id"] = plugin_price_table
         if price_table:
             data = json.loads(price_table.read_bytes(), parse_float=Decimal)
             params = {"price_table": data} if isinstance(data, list) else data
@@ -1023,11 +1091,12 @@ def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
 
 @app.command()
 def profile_list() -> None:
-    """List built-in schematic styles."""
+    """List built-in and enabled plugin schematic styles."""
     table = Table("Profile", "Wiring", "Package", "Description")
-    for name in list_builtin_profiles():
-        p = get_builtin_profile(name)
-        table.add_row(name, p.wiring_style, p.preferred_passive_package, p.description)
+    for name, p in available_profiles().items():
+        table.add_row(
+            Text(name), p.wiring_style, Text(p.preferred_passive_package), Text(p.description)
+        )
     console.print(table)
 
 
@@ -1059,7 +1128,7 @@ def restyle(
             for warning in warnings:
                 console.print(warning, markup=False, style="yellow")
         else:
-            style = get_builtin_profile(profile)
+            style = get_profile(profile)
         delivery = restyle_project(project_dir, out, style, preserve_net_names=preserve_net_names)
         for warning in delivery["warnings"]:
             console.print(warning, markup=False, style="yellow")

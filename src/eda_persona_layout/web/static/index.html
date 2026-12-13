@@ -140,7 +140,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.22.0</span>
+                <span class="ver-badge">v0.23.0</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -185,7 +185,7 @@
                         </optgroup>
                       </select>
                       <div class="composer-switches">
-                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图，关闭时使用所选风格预设">
                           <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
                         </button>
                         <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
@@ -290,9 +290,9 @@
                     <button type="button" class="pill-toggle" role="switch" aria-checked="true" id="ps-use-personal">
                       <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">使用已确认个人风格</span>
                     </button>
-                    <label class="chip ps-preset" id="ps-preset-wrap" hidden title="内置对照组风格">
+                    <label class="chip ps-preset" id="ps-preset-wrap" hidden title="原理图风格预设">
                       <svg class="ic"><use href="#i-folder" /></svg>
-                      <select id="ps-preset" aria-label="内置对照组风格"></select>
+                      <select id="ps-preset" aria-label="重排风格预设"></select>
                     </label>
                     <label class="check"><input type="checkbox" id="ps-preserve" checked /><span>默认保留原网络名</span></label>
                   </div>
@@ -411,6 +411,8 @@
                 <button type="button" data-target="set-group-models" class="on">AI 角色模型</button>
                 <button type="button" data-target="set-group-project">工程与目录</button>
                 <button type="button" data-target="set-group-desktop">桌面与客户端</button>
+                <button type="button" data-target="set-group-plugins">插件管理</button>
+                <button type="button" data-target="set-group-skills">Skill 管理</button>
               </nav>
 
               <div class="settings-main">
@@ -553,6 +555,90 @@
                   </article>
                 </div>
 
+                <div class="set-group extensions" id="set-group-plugins">
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>安装本地插件</h3>
+                      <p>选择含 plugin.json 的文件夹，或粘贴本机 .zip 文件路径。安装和开关操作即时保存。</p>
+                    </header>
+                    <div class="set-row stack" data-keywords="插件管理 安装 zip">
+                      <div class="set-control grow wrap">
+                        <input id="plugin-path" class="set-input mono" aria-label="本地插件路径" placeholder="插件文件夹或 .zip 路径" spellcheck="false" />
+                        <button type="button" class="btn" data-pick-into="plugin-path"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                        <button type="button" class="btn primary" id="plugin-install">安装插件</button>
+                      </div>
+                    </div>
+                    <div class="set-row stack">
+                      <details class="extension-spec">
+                        <summary>插件清单规范（plugin.json）</summary>
+                        <p>插件仅声明数据，不执行脚本。指令会发送至已配置的模型，请先检查来源和内容。包和解压内容均限 10 MB，禁止绝对路径、上级目录和链接。</p>
+                        <p>插件 ID 和 Skill 目录名使用 2–49 位小写字母、数字、下划线或短横线，以字母或数字开头。路径相对于清单所在目录。</p>
+                        <pre>plugin.json
+skills/probe-check/SKILL.md
+styles/bench.json
+prices/demo.json</pre>
+                        <pre id="plugin-example">{
+  "schema_version": 1,
+  "id": "bench-demo",
+  "name": "打样示例",
+  "version": "1.0.0",
+  "skills": ["skills/probe-check"],
+  "style_presets": ["styles/bench.json"],
+  "price_tables": ["prices/demo.json"]
+}</pre>
+                        <button type="button" class="btn sm" id="plugin-copy">复制清单</button>
+                        <a class="btn sm" href="/api/extensions/plugins/template" download="bench-demo.zip">生成示例插件模板</a>
+                      </details>
+                    </div>
+                  </article>
+                  <article class="set-card">
+                    <header class="set-card-head"><h3>已安装扩展插件</h3><p id="plugin-root"></p></header>
+                    <div id="plugin-list"><div class="set-row">正在读取本地插件…</div></div>
+                  </article>
+                  <article class="set-card">
+                    <header class="set-card-head extension-head">
+                      <h3>内置能力与工具链</h3>
+                      <button type="button" class="btn sm" id="extensions-refresh">重新检测</button>
+                    </header>
+                    <div id="builtin-plugins"><div class="set-row">正在检测本机工具…</div></div>
+                  </article>
+                </div>
+
+                <div class="set-group extensions" id="set-group-skills">
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <div class="extension-head">
+                        <h3>工作台 Agent Skill</h3>
+                        <button type="button" id="skill-new" class="btn sm">新建自定义 Skill</button>
+                      </div>
+                      <p>启用的正文会发送给对应角色的模型，下一次运行生效。各角色分别按列表顺序截断。</p>
+                      <div id="skill-budget" role="status"></div>
+                    </header>
+                    <div class="set-row stack" data-keywords="Skill 管理 从本地文件夹导入 Skill">
+                      <div class="set-control grow wrap">
+                        <input id="skill-path" class="set-input mono" aria-label="本地 Skill 文件夹" placeholder="包含 SKILL.md 的文件夹" spellcheck="false" />
+                        <button type="button" class="btn" data-pick-into="skill-path"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
+                        <button type="button" class="btn primary" id="skill-import">导入 Skill</button>
+                      </div>
+                    </div>
+                    <div id="skill-list"><div class="set-row">正在读取 Skill…</div></div>
+                  </article>
+                  <article class="set-card">
+                    <header class="set-card-head">
+                      <h3>分发到外部 AI 宿主</h3>
+                      <p>在宿主的 skills 目录安装或更新本工具自带的 eda-persona-layout，保留其他 Skill。</p>
+                    </header>
+                    <div id="skill-hosts"></div>
+                    <div class="set-row stack">
+                      <div class="set-label"><strong>自定义目录</strong><small id="host-custom-status">选择宿主的 skills 目录</small></div>
+                      <div class="set-control grow wrap">
+                        <input id="host-path" class="set-input mono" aria-label="自定义宿主目录" placeholder="宿主 skills 目录" spellcheck="false" />
+                        <button type="button" class="btn" data-pick-into="host-path">选择文件夹…</button>
+                        <button type="button" id="host-install" class="btn">安装 / 更新</button>
+                      </div>
+                    </div>
+                  </article>
+                </div>
                 <p class="set-empty" id="settings-empty" hidden>没有匹配的配置项</p>
               </div>
             </div>
@@ -599,7 +685,7 @@
                 <select id="chat-model-choice" class="mini-select" aria-label="模型与调度方式"></select>
                 <button type="button" id="plan-preview" class="btn sm" aria-expanded="false" aria-controls="change-plan">预览改板计划</button>
                 <div class="composer-switches">
-                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
+                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图，关闭时使用所选风格预设">
                     <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
                   </button>
                   <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
@@ -673,6 +759,34 @@
       </main>
     </div>
 
+    <dialog id="extension-preview" class="extension-dialog" aria-labelledby="extension-title">
+      <div class="dialog-head">
+        <h2 id="extension-title"></h2>
+        <button type="button" class="btn sm" id="extension-close">关闭</button>
+      </div>
+      <pre id="extension-content" class="dialog-body mono"></pre>
+    </dialog>
+    <dialog id="skill-dialog" class="extension-dialog" aria-labelledby="skill-title">
+      <form id="skill-form">
+        <div class="dialog-head"><h2 id="skill-title">新建自定义 Skill</h2></div>
+        <div class="dialog-body grid">
+          <label>ID<input name="id" required pattern="[a-z0-9][a-z0-9_\-]{1,48}" maxlength="49" placeholder="例如 bench-check" spellcheck="false" /></label>
+          <label>名称<input name="name" required maxlength="120" placeholder="例如 测试点检查" /></label>
+          <label class="wide">描述<input name="description" maxlength="2000" placeholder="简述适用场景" /></label>
+          <div class="wide row" role="group" aria-label="适用角色">
+            <span>适用角色</span>
+            <label class="check"><input type="checkbox" name="roles" value="architect" checked />Architect</label>
+            <label class="check"><input type="checkbox" name="roles" value="critic" />Critic</label>
+          </div>
+          <label class="wide">Markdown 正文<textarea name="body" required rows="8" placeholder="写入具体的设计指引或审查清单，请勿包含密钥。"></textarea></label>
+          <p id="skill-error" class="wide" role="alert"></p>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="skill-cancel">取消</button>
+          <button type="submit" class="btn primary" id="skill-create">创建并启用</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="editor" aria-labelledby="form-title">
       <form id="provider-form">
         <div class="dialog-head">

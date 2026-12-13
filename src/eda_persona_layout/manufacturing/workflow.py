@@ -6,6 +6,7 @@ from tempfile import NamedTemporaryFile
 
 from ..core.revision_inputs import read_revision_files
 from ..core.revision_meta import META_FILE, RevisionCheck, RevisionError, digest
+from ..extensions.plugins import get_plugin_price_tables
 from ..mechanical.assembly import check_assembly
 from ..sourcing.cost import CostInputs, calculate_cost, part_number, population
 from ..web.review import ReviewSession
@@ -221,6 +222,14 @@ def _view(inputs, accepted, scope, report=None, cost=None, manifest=None):
 
 def run_delivery(rev_dir: Path, *, scope, rev=None, out: Path | None = None, **kwargs):
     require_scope(scope)
+    if "price_table_id" in kwargs:
+        table_id = kwargs.pop("price_table_id")
+        tables = get_plugin_price_tables(table_id=table_id)
+        if not isinstance(table_id, str) or table_id not in tables or "price_table" in kwargs:
+            raise RevisionError("invalid_price", "请重新选择一张已启用的插件报价表")
+        kwargs["price_table"] = tables[table_id]
+    else:
+        table_id = None
     options = CostInputs.model_validate(kwargs)
     folder = local(rev_dir.absolute())
     files, inputs = _inputs(folder, rev)
@@ -230,6 +239,8 @@ def run_delivery(rev_dir: Path, *, scope, rev=None, out: Path | None = None, **k
         warnings.append("已接受版的来源或内容已更改")
     data, paths, export = _load_export(folder)
     cost = calculate_cost(inputs.design, **options.model_dump())
+    if table_id is not None:
+        cost["price_table_id"] = table_id
     cost.update(rev=files.rev, input_hash=files.input_hash, inputs=options.model_dump(mode="json"))
     data[COST] = _json(cost)
     evidence = inputs.delivery.copy()

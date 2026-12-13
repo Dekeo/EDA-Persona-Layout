@@ -77,8 +77,21 @@ class ConstraintExtractor:
                     rails.add(pin.net)
 
         def cluster(c, members, kind, limit, anchor_pin=None):
-            refs = sorted({m.designator for m in members} - {c.designator})
+            items = [m for m in members if m.designator != c.designator]
+            refs = sorted({m.designator for m in items})
             if refs:
+                effective = float(limit)
+                if anchor_pin is None:
+                    clearance = max(design.dfm.min_component_clearance_mm, 2.0)
+                    for m in items:
+                        # Ensure center-to-center limit remains physically feasible for large real footprints.
+                        min_center = (
+                            max(c.width_mm, c.footprint_depth_mm) / 2
+                            + max(m.width_mm, m.footprint_depth_mm) / 2
+                            + clearance
+                        )
+                        if min_center + 3.0 > effective:
+                            effective = round(min_center + 3.0, 2)
                 result.micro_clusters.append(
                     MicroClusterConstraint(
                         name=f"{kind}_{c.designator}_{refs[0]}",
@@ -86,7 +99,7 @@ class ConstraintExtractor:
                         anchor_pin=anchor_pin,
                         member_designators=refs,
                         cluster_type=kind,
-                        max_distance_mm=limit,
+                        max_distance_mm=effective,
                     )
                 )
 

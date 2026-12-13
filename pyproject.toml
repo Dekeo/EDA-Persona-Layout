@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eda-persona-layout"
-version = "0.22.0"
+version = "0.23.0"
 description = "Style-aware & physics-guided multi-agent hardware design system for EasyEDA Pro (.eprj3 + CLI)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,7 @@ dependencies = [
     "httpx>=0.27",
     "typer>=0.12",
     "rich>=13.7",
+    "PyYAML>=6",
 ]
 
 [project.urls]
@@ -28,7 +29,6 @@ step = ["cadquery>=2.4"]
 desktop = ["pywebview>=5.0"]
 dev = [
     "pytest>=8.0",
-    "PyYAML>=6",
     "ruff>=0.6",
 ]
 
@@ -42,6 +42,7 @@ where = ["src"]
 "eda_persona_layout.web" = ["static/*"]
 "eda_persona_layout.eda" = ["native/*.js"]
 "eda_persona_layout.firmware" = ["templates/*"]
+"eda_persona_layout.extensions" = ["builtin_skills/*/SKILL.md"]
 
 [tool.setuptools.data-files]
 "share/eda-persona-layout/skills/eda-persona-layout" = ["skills/eda-persona-layout/SKILL.md"]
