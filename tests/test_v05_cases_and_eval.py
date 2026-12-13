@@ -32,6 +32,17 @@ def mock_client():
     return UnifiedLLMClient(resolve_provider("mock"))
 
 
+def test_default_cases_outside_repo_respect_custom_case_directories(tmp_path, monkeypatch):
+    expected = [case.case_id for case in discover_cases(CASES)]
+    monkeypatch.chdir(tmp_path)
+    assert [case.case_id for case in discover_cases(Path("cases"))] == expected
+    with pytest.raises(ValueError, match="No case.json"):
+        discover_cases(Path("missing-custom-folder"))
+    Path("cases").mkdir()
+    with pytest.raises(ValueError, match="No case.json"):
+        discover_cases(Path("cases"))
+
+
 def test_normalization_after_feedback(monkeypatch):
     parts = [
         {
@@ -303,3 +314,20 @@ def test_cli_project_tools(tmp_path, monkeypatch):
     (tmp_path / "bad.ecfg").touch()
     bad = runner.invoke(app, ["format-check", str(project)])
     assert bad.exit_code != 0 and "FAIL" in bad.output
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, [], {"summary": None}, {"summary": {"error": False}}, {"summary": {"error": "0"}}],
+)
+def test_format_check_rejects_invalid_validation_reports(tmp_path, monkeypatch, value):
+    (tmp_path / "board.epcb2").touch()
+
+    def run(self, cmd):
+        data = {"ok": True, "value": value}
+        return CliExecResult(True, cmd, 0, json.dumps(data), "", False, data)
+
+    monkeypatch.setattr(LcedaCliBridge, "run_command", run)
+    result = CliRunner().invoke(app, ["format-check", str(tmp_path)])
+    assert result.exit_code == 1 and "FAIL" in result.output
+    assert "board.epcb2" in result.output

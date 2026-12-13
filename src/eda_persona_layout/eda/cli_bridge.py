@@ -137,6 +137,14 @@ def discover_lceda_editions() -> dict[str, str | None]:
     }
 
 
+def require_closed_in_editors(project_dir: Path, preferred: str | None = None) -> None:
+    """Check every detected edition before publishing over an existing project."""
+    clients = [preferred, *discover_lceda_editions().values()]
+    for executable in dict.fromkeys(clients):
+        if executable:
+            LcedaCliBridge(executable, dry_run=False).require_closed_project(project_dir)
+
+
 def client_edition(executable: str | None) -> str:
     """Return 'international' for easyeda-pro, otherwise 'mainland'."""
     return (
@@ -153,6 +161,24 @@ class CliExecResult:
     stderr: str
     dry_run: bool
     parsed_json: dict[str, Any] | None = None
+
+    @property
+    def format_report(self) -> dict[str, Any]:
+        """Read a format-validation payload without assuming a successful CLI response."""
+        value = (self.parsed_json or {}).get("value")
+        return value if isinstance(value, dict) else {}
+
+    @property
+    def format_summary(self) -> dict[str, Any]:
+        summary = self.format_report.get("summary")
+        return summary if isinstance(summary, dict) else {}
+
+    @property
+    def format_problems(self) -> list[dict[str, Any]]:
+        problems = self.format_report.get("problems")
+        if not isinstance(problems, list):
+            return []
+        return [problem for problem in problems if isinstance(problem, dict)]
 
 
 class LcedaCliBridge:
@@ -278,8 +304,10 @@ class LcedaCliBridge:
     def validate_file_official(self, target_path: Path) -> CliExecResult:
         result = self.run_command(self.build_format_validate_cmd(target_path))
         if result.ok and not result.dry_run:
-            value = (result.parsed_json or {}).get("value", {})
-            result.ok = value.get("ok") is not False and value.get("summary", {}).get("error") == 0
+            errors = result.format_summary.get("error")
+            result.ok = (
+                result.format_report.get("ok") is not False and type(errors) is int and errors == 0
+            )
         return result
 
     def build_invoke_cmd(

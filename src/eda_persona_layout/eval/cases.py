@@ -12,6 +12,7 @@ from ..core.models import Model
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import publish_files
 from ..llm.provider import UnifiedLLMClient
+from ..resources import bundled_directory
 from .scenarios import SCENARIOS
 
 Kind = Literal["normal", "edge"]
@@ -54,7 +55,15 @@ class SuiteRunReport(Model):
     duration_ms: float
 
 
+def resolve_cases_dir(cases_dir: Path) -> Path:
+    """Fall back to the bundled suite only when the default directory is absent."""
+    if cases_dir == Path("cases") and not cases_dir.exists():
+        return bundled_directory("cases") or cases_dir
+    return cases_dir
+
+
 def discover_cases(cases_dir: Path) -> list[CaseDefinition]:
+    cases_dir = resolve_cases_dir(cases_dir)
     cases = []
     for path in sorted(cases_dir.glob("*/case.json")):
         case = CaseDefinition.model_validate_json(path.read_bytes())
@@ -120,7 +129,7 @@ def run_case(
                 root
             ):
                 rel = path.relative_to(root).as_posix()
-                reports[rel] = (validation.parsed_json or {}).get("value", {}).get("summary", {})
+                reports[rel] = validation.format_summary
                 if not validation.ok:
                     valid = False
                     result.errors.append(

@@ -409,6 +409,22 @@ def test_place_and_eval_cli(tmp_path):
     assert result.exit_code != 0 and "L1" in result.output
 
 
+def test_place_from_index_cannot_overwrite_input(tmp_path):
+    source = Eprj3IO.write(control_board(), tmp_path / "input")
+    index = source / f"{source.name}.eprj3"
+    original = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    runner = CliRunner()
+    for destination in (source.parent, source / "nested"):
+        blocked = runner.invoke(app, ["place", str(index), "--out", str(destination)])
+        assert blocked.exit_code != 0 and "separate" in blocked.output
+    assert all(p.read_bytes() == content for p, content in original.items())
+    out = tmp_path / "out"
+    placed = runner.invoke(app, ["place", str(index), "--out", str(out)])
+    assert placed.exit_code == 0, placed.output
+    result = runner.invoke(app, ["layout-eval", str(out / source.name / index.name)])
+    assert result.exit_code == 0 and "0 violations" in result.output
+
+
 @pytest.mark.skipif(discover_lceda_executable() is None, reason="Official EasyEDA CLI unavailable")
 def test_case03_official_format(solved, tmp_path: Path):
     bridge = LcedaCliBridge(dry_run=False)

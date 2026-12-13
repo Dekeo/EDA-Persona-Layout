@@ -15,7 +15,7 @@ import pytest
 from test_v10_routing_workspace_desktop import serving
 from typer.testing import CliRunner
 
-from eda_persona_layout import skill_install
+from eda_persona_layout import resources, skill_install
 from eda_persona_layout.agents import orchestrator
 from eda_persona_layout.agents.schemas import DesignBrief
 from eda_persona_layout.agents.topologies import rc_low_pass
@@ -156,13 +156,29 @@ def test_relocated_wheel_host_skill(tmp_path, monkeypatch):
     source.mkdir(parents=True)
     (source / "SKILL.md").write_text("from installed wheel")
     monkeypatch.delenv("EDA_PERSONA_SKILL_DIR", raising=False)
-    monkeypatch.setattr(
-        skill_install, "__file__", str(root / "eda_persona_layout" / "skill_install.py")
-    )
+    monkeypatch.setattr(resources, "__file__", str(root / "eda_persona_layout" / "resources.py"))
     root_package = SimpleNamespace(locate_file=root.joinpath, files=[])
-    monkeypatch.setattr(skill_install, "distribution", lambda name: root_package)
+    monkeypatch.setattr(resources, "distribution", lambda name: root_package)
     host = skills.install_bundled_skill("custom", tmp_path / "external")
     assert (host / "SKILL.md").read_text() == "from installed wheel"
+
+
+def test_wheel_case_directory_from_record_in_workbench(tmp_path, monkeypatch):
+    site = tmp_path / "env" / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    case_id = "case01_555_breathing_led"
+    record = Path("../../share") / resources.PACKAGE_NAME / "cases" / case_id / "case.json"
+    case = site / record
+    case.parent.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "cases" / case_id / "case.json"
+    case.write_bytes(source.read_bytes())
+    package = SimpleNamespace(locate_file=site.joinpath, files=[record])
+    monkeypatch.setattr(resources, "distribution", lambda name: package)
+    monkeypatch.setattr(resources, "__file__", str(site / "eda_persona_layout" / "resources.py"))
+    monkeypatch.chdir(tmp_path)
+    with serving(output_root=tmp_path / "runs") as client:
+        cases = client.get("/api/presets").json()["cases"]
+        assert [c["case_id"] for c in cases] == [case_id]
 
 
 def test_real_agent_messages_and_trace_follow_next_run(tmp_path, monkeypatch):

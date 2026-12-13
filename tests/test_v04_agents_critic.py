@@ -387,6 +387,8 @@ def test_cli_all_exit_codes_and_credentials(monkeypatch, tmp_path, faulty):
     out = tmp_path / "cli"
     generated = runner.invoke(app, ["wish", WISH, "--provider", "mock", "--out", str(out)])
     assert generated.exit_code == 0, (generated.output, generated.exception)
+    assert "offline" in generated.output and "未布通" in generated.output
+    assert str(next(out.rglob("*.eprj3"))) in generated.output
     project = next(out.rglob("*.eprj3"))
     config = tmp_path / "tiny.json"
     config.write_text('{"fixed_cavity":true,"board_width_mm":4}')

@@ -1,0 +1,6 @@
+include tests/conftest.py
+recursive-include tests/fixtures *.json
+include benchmarks/models.example.json benchmarks/MODEL_COMPATIBILITY.md
+include docs/architecture.md docs/v0.15_personal_style.md docs/workflows.md
+include docs/acceptance/*.md docs/images/*.svg
+include scripts/build_desktop.ps1

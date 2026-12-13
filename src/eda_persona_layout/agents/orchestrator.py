@@ -16,7 +16,7 @@ from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
 from ..core.revision_inputs import RevisionInputs, read_revision_files
 from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta
 from ..critic.critic import CriticReport, DesignCritic
-from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
+from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable, require_closed_in_editors
 from ..eda.eprj3 import Eprj3IO, publish_files
 from ..eda.library_synth import offline_routing_pads
 from ..eda.native_builder import NativeLcedaBuilder
@@ -54,6 +54,13 @@ def _native_build_slot(progress):
         yield
     finally:
         eda_cli_lock.release()
+
+
+def route_offline_design(design: CircuitDesign):
+    """Route the synthesized footprints at their final positions."""
+    routed = route_board(design, offline_routing_pads(design), ground_plane=False)
+    design.metadata["routing"] = asdict(routed)
+    return routed
 
 
 def _directory(path):
@@ -743,11 +750,11 @@ class HardwareWorkflowOrchestrator:
                 project = self._native_delivery(result, stage, brief, on_event, locked_poses)
                 design = result.design
                 if project is None:
-                    if result.delivery["mode"] == "offline":
-                        routed = route_board(
-                            design, offline_routing_pads(design), ground_plane=False
-                        )
-                        design.metadata["routing"] = asdict(routed)
+                    reroute = result.delivery["mode"] == "offline" or Eprj3IO.has_offline_routing(
+                        design
+                    )
+                    if reroute:
+                        routed = route_offline_design(design)
                         result.delivery.update(
                             track_segments=len(routed.tracks),
                             via_count=len(routed.vias),
@@ -759,6 +766,8 @@ class HardwareWorkflowOrchestrator:
                             )
                     project = Eprj3IO.write(design, stage)
                     written = Eprj3IO.read(project)
+                    if reroute:
+                        Eprj3IO.verify_offline_routing(written, design.metadata["routing"])
                     equivalent = verify_netlist_equivalence(design, written, {})
                     errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
                     if errors:
@@ -815,11 +824,7 @@ class HardwareWorkflowOrchestrator:
                 meta = build_revision_meta(context, files)
                 files[Path(META_FILE)] = meta.model_dump_json(indent=2).encode()
             if result.ok and Path(artifacts["eprj3"]).exists():
-                executable = self.lceda_path or discover_lceda_executable()
-                if executable:
-                    LcedaCliBridge(executable, dry_run=False).require_closed_project(
-                        Path(artifacts["eprj3"]).parent
-                    )
+                require_closed_in_editors(Path(artifacts["eprj3"]).parent, self.lceda_path)
             publish_files(out, files)
             if result.ok:
                 result.project_files = [out / rel for rel in files if rel.parts[0] == project.name]

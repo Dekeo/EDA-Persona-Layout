@@ -174,6 +174,33 @@ def board():
     )
 
 
+def test_unreachable_pair_does_not_repeat_identical_routing_attempts(monkeypatch):
+    pads = [
+        Pad("J1", "1", "SIG", (5, 5), 1, 1, (1,)),
+        Pad("J2", "1", "SIG", (18, 10), 1, 1, (2,)),
+        Pad("U1", "1", None, (5, 5), 7, 7, (1, 2)),
+    ]
+    original = router._route
+    attempts = []
+
+    def trace(design, pads, grid, plane, **kwargs):
+        attempts.append(
+            (
+                grid,
+                tuple(kwargs.get("priority", ())),
+                kwargs.get("dense", False),
+                kwargs.get("reserve", False),
+                frozenset(kwargs.get("selected", ())),
+            )
+        )
+        return original(design, pads, grid, plane, **kwargs)
+
+    monkeypatch.setattr(router, "_route", trace)
+    result = router.route_board(board(), pads, ground_plane=False)
+    assert result.unrouted_pairs == [("SIG", "J1.1", "J2.1")]
+    assert len(attempts) == len(set(attempts))
+
+
 def test_pass_two_rips_up_blocker_and_routes_esop(monkeypatch):
     d = board()
     pads = [

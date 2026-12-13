@@ -15,7 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .agents.orchestrator import HardwareWorkflowOrchestrator
+from .agents.orchestrator import HardwareWorkflowOrchestrator, route_offline_design
 from .agents.schemas import DesignBrief
 from .core.models import (
     BoardOutline,
@@ -393,7 +393,7 @@ def format_check(project_dir: Path):
         raise typer.BadParameter(str(exc)) from exc
     table = Table("File", "Result", "error", "warning", "info")
     for path, r in results:
-        summary = (r.parsed_json or {}).get("value", {}).get("summary", {})
+        summary = r.format_summary
         table.add_row(
             str(path.relative_to(root)),
             "PASS" if r.ok else "FAIL",
@@ -448,15 +448,12 @@ def sync_acceptance(summary_json: Path, acceptance: Path = Path("ACCEPTANCE.md")
 @app.command("live-apply")
 def live_apply(project_dir: Path, session: str | None = None, live: bool = False):
     """Preview the placement transaction and health probe, or run them in EDA."""
-    project_dir = project_dir.resolve()
-    root = project_dir.parent if project_dir.is_file() else project_dir
-    index = root / f"{root.name}.eprj3"
     bridge = LcedaCliBridge(dry_run=not live)
     try:
-        if project_dir.is_file() and project_dir != index:
-            raise ValueError("Specify a project directory or its .eprj3 index")
-        design = Eprj3IO.read(root)
+        design = Eprj3IO.read(project_dir)
         if live:
+            root = design._eprj3_source.root
+            index = root / f"{root.name}.eprj3"
             session = bridge.project_session(index, session)
         results = bridge.apply_pcb_placement_live(design, session)
     except (OSError, ValueError) as exc:
@@ -675,11 +672,7 @@ def audit(
 ) -> None:
     """Audit a project without modifying its placement or connectivity."""
     try:
-        design = Eprj3IO.read(
-            project_dir.parent
-            if project_dir.is_file() and project_dir.suffix.lower() == ".eprj3"
-            else project_dir
-        )
+        design = Eprj3IO.read(project_dir)
         report = DesignCritic.audit(
             design, ConstraintExtractor.extract(design, _enclosure(enclosure))
         )
@@ -739,12 +732,23 @@ def wish(
     for step in result.traces:
         table.add_row(str(step.step_index), step.agent, step.status, step.summary)
     console.print(table)
+    delivery = result.delivery
+    if result.ok:
+        console.print(
+            f"工程模式 {delivery['mode']} · 走线 {delivery['track_segments']} 段 · "
+            f"过孔 {delivery['via_count']} 个 · 未布通 {len(delivery['unrouted_pairs'])} 对"
+        )
+    reason = delivery.get("fallback_reason")
+    if reason and not any(reason in warning for warning in result.warnings):
+        console.print(reason, markup=False)
+    for warning in result.warnings:
+        console.print(warning, markup=False, style="yellow")
     if not result.ok:
         for group in result.critic_report.findings_by_designator.values():
             for issue in group:
                 console.print(issue["message"], markup=False)
     for label, path in result.artifacts.items():
-        console.print(f"{label}  {path}", markup=False)
+        console.print(f"{label}  {path}", markup=False, soft_wrap=True)
     raise typer.Exit(result.exit_code)
 
 
@@ -762,8 +766,11 @@ def place(
         design = Eprj3IO.read(project_dir)
         for warning in design._eprj3_source.warnings:
             console.print(warning, markup=False, style="yellow")
-        if (out / design.project_name).resolve().is_relative_to(project_dir.resolve()):
+        source = design._eprj3_source.root
+        destination = (out / design.project_name).resolve()
+        if destination.is_relative_to(source) or source.is_relative_to(destination):
             raise ValueError("Choose an output directory separate from the source project")
+        Eprj3IO.verify_offline_routing(design)
         result = PhysicsEnclosurePlacer.solve(
             design, enclosure=_enclosure(enclosure), allow_dual_side_fallback=allow_dual_side
         )
@@ -777,6 +784,13 @@ def place(
             raise typer.Exit(1)
         placed = result.design
         placed.metadata["enclosure_profile"] = result.constraints.enclosure.model_dump()
+        if Eprj3IO.has_offline_routing(placed):
+            routed = route_offline_design(placed)
+            console.print(f"已重算离线布线，未布通 {len(routed.unrouted_pairs)} 对")
+        elif Eprj3IO.has_pcb_routing(design):
+            console.print(
+                "仅重排器件，原有布线未跟随移动，请在编辑器中重新布线并运行 DRC。", style="yellow"
+            )
         spec = build_enclosure_spec(placed, result.constraints) if export_enclosure else None
         project = Eprj3IO.write(placed, out)
         render_pcb_svg(placed, out / "pcb_preview.svg")
@@ -1034,14 +1048,18 @@ def demo_eprj3(
 ) -> None:
     """Generate the six-component Type-C status indicator example."""
     design = demo_design()
-    project = Eprj3IO.write(design, out)
-    _previews(design, project)
+    try:
+        project = Eprj3IO.write(design, out)
+        _previews(design, project)
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False, style="red")
+        raise typer.Exit(1) from exc
     console.print(str(project), markup=False)
 
 
 @app.command()
 def validate(project_dir: Path) -> None:
-    """Check the project structure, netlist integrity and placement."""
+    """Check project structure, netlist, generated offline routing and placement."""
     report = Eprj3IO.validate(project_dir)
     table = Table("Check", "Result", "Details", title=project_dir.name)
     blocked = any(e.startswith("Structure:") for e in report.errors)
@@ -1064,7 +1082,9 @@ def validate(project_dir: Path) -> None:
 def preview(project_dir: Path, out: Annotated[Path, typer.Option()] = Path("outputs")) -> None:
     """Render PCB and schematic SVG previews."""
     try:
-        _previews(Eprj3IO.read(project_dir), out)
+        design = Eprj3IO.read(project_dir)
+        Eprj3IO.verify_offline_routing(design)
+        _previews(design, out)
     except (OSError, ValueError) as exc:
         console.print(str(exc), markup=False, style="red")
         raise typer.Exit(1) from exc

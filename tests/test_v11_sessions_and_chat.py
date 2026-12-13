@@ -10,6 +10,7 @@ from test_v10_routing_workspace_desktop import serving
 
 from eda_persona_layout.agents.topologies import breathing_light
 from eda_persona_layout.core.models import CircuitDesign
+from eda_persona_layout.eda.eprj3_stream import parse_document_blocks
 from eda_persona_layout.llm.provider import ProviderConfig, UnifiedLLMClient
 from eda_persona_layout.llm.store import ProviderStoreManager
 
@@ -195,6 +196,11 @@ def test_revise_ask_and_restart(workspace, monkeypatch):
         assert [r["rev"] for r in revised["revisions"]] == [1, 2]
         v2 = archive(client, rid, 2)
         assert v1 != v2 and archive(client, rid, 1) == v1
+        # The downloaded PCB must include the revised route, not just new metadata.
+        pcb_bytes = next(data for name, data in v2.items() if name.endswith(".epcb2"))
+        pcb = parse_document_blocks(pcb_bytes.decode("utf-8-sig"))[-1]
+        assert len(list(pcb.active("LINE"))) == len(new.metadata["routing"]["tracks"]) > 0
+        assert len(list(pcb.active("VIA"))) == len(new.metadata["routing"]["vias"])
         assert revised["previews"]["pcb_preview"] != initial["previews"]["pcb_preview"]
         assert all(
             client.get(r["previews"]["pcb_preview"]).is_success for r in revised["revisions"]

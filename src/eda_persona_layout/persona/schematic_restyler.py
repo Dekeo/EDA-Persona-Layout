@@ -750,11 +750,10 @@ def restyle_project(
         if bridge and not bridge.dry_run:
             path = next(project.rglob("*.esch2"))
             validation = bridge.validate_file_official(path)
-            details = (validation.parsed_json or {}).get("value", {})
-            stages["format_errors"] = details.get("summary", {}).get("error")
+            stages["format_errors"] = validation.format_summary.get("error")
             if not validation.ok:
                 stages["format_problems"] = [
-                    item for item in details.get("problems", []) if item["severity"] == "error"
+                    item for item in validation.format_problems if item.get("severity") == "error"
                 ]
         audit: NetlistAuditReport = verify_restyle_independent(
             root, project, bridge, net_rename_map=result.net_rename_map

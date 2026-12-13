@@ -3,8 +3,8 @@
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
-from itertools import pairwise
-from math import ceil, dist, floor
+from itertools import pairwise, product
+from math import ceil, dist, floor, inf
 
 from ..core.units import oriented_offset
 
@@ -60,6 +60,18 @@ def _search(start, goal, allowed, via_allowed, tree, via_cost=24, bottom_cost=1.
     def estimate(node):
         return abs(node[0] - goal[0]) + abs(node[1] - goal[1]) + via_cost * (node[2] != goal[2])
 
+    # Preserve the neighbour order for deterministic tie breaks. Horizontal runs
+    # are cheaper on top, vertical runs on the bottom.
+    def moves(layer, horizontal, vertical):
+        return (
+            (1, 0, layer, horizontal),
+            (-1, 0, layer, horizontal),
+            (0, 1, layer, vertical),
+            (0, -1, layer, vertical),
+            (0, 0, 3 - layer, via_cost),
+        )
+
+    steps = {1: moves(1, 1.0, 1.18), 2: moves(2, bottom_cost + 0.18, bottom_cost)}
     queue = [(estimate(start), 0, start)]
     costs = {start: 0}
     parent = {}
@@ -74,20 +86,16 @@ def _search(start, goal, allowed, via_allowed, tree, via_cost=24, bottom_cost=1.
                 path.append(node)
             return path[::-1]
         x, y, layer = node
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)):
-            via = dx == dy == 0
-            nxt = (x + dx, y + dy, 3 - layer if via else layer)
-            step = (
-                via_cost
-                if via
-                else (1 + 0.18 * bool(dy) if layer == 1 else bottom_cost + 0.18 * bool(dx))
-            )
-            if node in parent and not via and parent[node][2] == layer:
-                step += 0.04 * (parent[node][0] != x - dx or parent[node][1] != y - dy)
+        prev = parent.get(node)
+        on_trace = prev is not None and prev[2] == layer
+        for dx, dy, next_layer, step in steps[layer]:
+            nxt = (x + dx, y + dy, next_layer)
+            if on_trace and next_layer == layer and (prev[0] != x - dx or prev[1] != y - dy):
+                step += 0.04
             new = cost + step
-            if new >= costs.get(nxt, float("inf")) or not allowed(nxt):
+            if new >= costs.get(nxt, inf) or not allowed(nxt):
                 continue
-            if via and not via_allowed(x, y):
+            if next_layer != layer and not via_allowed(x, y):
                 continue
             costs[nxt] = new
             parent[nxt] = node
@@ -242,7 +250,9 @@ def _retry(design, pads, route, grid, ground_plane, priority):
     """Try the failed nets in place, then remove neighbouring blockers, finally reorder all."""
     best = None
     priority = list(dict.fromkeys(priority))
+    full_passes = set()
     for attempt in range(6):
+        dense = attempt % 2 == 1
         if attempt == 0:
             removed = set(priority)
         elif attempt == 1:
@@ -256,6 +266,11 @@ def _retry(design, pads, route, grid, ground_plane, priority):
                 ):
                     removed.add(t.net)
         else:
+            # A full rebuild is deterministic for a given order and density.
+            key = (dense, tuple(priority))
+            if key in full_passes:
+                break
+            full_passes.add(key)
             removed = {p.net for p in pads if p.net}
         seed = _without_nets(route, removed)
         candidate = _route(
@@ -267,7 +282,7 @@ def _retry(design, pads, route, grid, ground_plane, priority):
             seed=seed,
             selected=removed,
             priority=priority,
-            dense=attempt % 2 == 1,
+            dense=dense,
             reserve=attempt >= 2,
         )
         if not candidate.unrouted_pairs:
@@ -278,18 +293,59 @@ def _retry(design, pads, route, grid, ground_plane, priority):
     return best
 
 
+def _routing_rules(rules):
+    drill = max(0.3, rules.min_via_drill_mm)
+    diameter = max(0.65, drill + 2 * rules.min_annular_ring_mm)
+    return drill, diameter, max(0.18, rules.min_trace_spacing_mm)
+
+
+def _smd_groups(pads):
+    by_ref = defaultdict(list)
+    for pad in pads:
+        by_ref[pad.ref].append(pad)
+    for group in by_ref.values():
+        if len(group) >= 6 and all(len(p.layers) == 1 for p in group):
+            yield group
+
+
+def _tight_pitch_groups(pads, failed, rules):
+    """Find failed SMD rows whose adjacent exits cannot fit two vias side by side."""
+    _, diameter, spacing = _routing_rules(rules)
+    failed_nets = {net for net, _, _ in failed}
+    return [
+        group
+        for group in _smd_groups(pads)
+        if any(
+            (a.net in failed_nets or b.net in failed_nets)
+            and dist(a.center, b.center) < diameter + spacing
+            for a, b in pairwise(group)
+        )
+    ]
+
+
 def route_board(design, pads=None, grid=0.25, *, ground_plane=True):
     if grid not in (0.25, 0.5):
         raise ValueError("Unsupported routing grid")
     pads = _routing_pads(design, pads)
     route = _route(design, pads, grid, ground_plane)
+    fanout = None
+    if route.unrouted_pairs and not ground_plane:
+        tight = _tight_pitch_groups(pads, route.unrouted_pairs, design.dfm)
+        if tight:
+            # Give adjacent leads opposite exits before earlier nets close off the row.
+            fanout = _route(design, pads, 0.125, False, retry=True, staggered=tight)
+            if not fanout.unrouted_pairs:
+                return fanout
     # Retain the low-via strategy on boards where just changing the net order suffices.
     priority = []
     trial = route
     for _ in range(2):
         if not trial.unrouted_pairs:
             break
-        priority = list(dict.fromkeys([n for n, _, _ in trial.unrouted_pairs] + priority))
+        next_priority = list(dict.fromkeys([n for n, _, _ in trial.unrouted_pairs] + priority))
+        if next_priority == priority:
+            break
+        priority = next_priority
         trial = _route(design, pads, grid, ground_plane, priority=priority)
         route = min(route, trial, key=_score)
     if route.unrouted_pairs:
@@ -297,6 +353,8 @@ def route_board(design, pads=None, grid=0.25, *, ground_plane=True):
             design, pads, route, grid, ground_plane, [p[0] for p in route.unrouted_pairs]
         )
         route = min(route, retry, key=_score)
+        if fanout is not None:
+            route = min(route, fanout, key=_score)
     elif ground_plane and route.via_count * 100 > design.board.width_mm * design.board.height_mm:
         # Keep the alternative low-via ordering for dense but fully routed boards.
         route = min(route, _route(design, pads, grid, ground_plane, dense=True), key=_score)
@@ -318,6 +376,7 @@ def _route(
     priority=(),
     patches=None,
     reserve=False,
+    staggered=(),
 ):
     stitch_radius = 5.8 if dense else 4.8
     board = design.board.bbox()
@@ -356,20 +415,14 @@ def _route(
     grounds = {r.net_name for r in design.power_rails if r.is_ground} | {"GND"}
     if not ground_plane:
         grounds.clear()
-    drill = max(0.3, rules.min_via_drill_mm)
-    diameter = max(0.65, drill + 2 * rules.min_annular_ring_mm)
-    spacing = max(0.18, rules.min_trace_spacing_mm)
-    # Reserve outward escape lanes at fine-pitch rows. Reservations are not copper:
+    drill, diameter, spacing = _routing_rules(rules)
+    # Reserve escape lanes at fine-pitch rows. Reservations are not copper:
     # the owning net can leave on either layer without paying for an unused via.
     reservations = []
-    if reserve:
-        by_ref = defaultdict(list)
-        for pad in pads:
-            by_ref[pad.ref].append(pad)
-        for group in by_ref.values():
-            if len(group) < 6 or any(len(p.layers) > 1 for p in group):
-                continue
-            for pad in group:
+    if reserve or staggered:
+        for group in staggered or _smd_groups(pads):
+            # Count unconnected leads too so a changed signal preserves row parity.
+            for index, pad in enumerate(group):
                 if not pad.net or len(pad.layers) != 1 or pad.net in grounds:
                     continue
                 axis = int(pad.height > pad.width)
@@ -378,12 +431,17 @@ def _route(
                 center = sum(p.center[axis] for p in group) / len(group)
                 end = list(pad.center)
                 direction = 1 if end[axis] > center else -1
+                if staggered and index % 2:
+                    direction *= -1
                 end[axis] += direction * (
                     max(pad.width, pad.height) / 2 + diameter / 2 + spacing + grid
                 )
                 radius = max(0.125, rules.min_trace_width_mm / 2)
                 obstacle(pad.net, pad.layers, pad.center, end, radius, radius)
                 reservations.append(obstacles.pop())
+                if staggered:
+                    obstacle(pad.net, (1, 2), end, end, diameter / 2, diameter / 2)
+                    reservations.append(obstacles.pop())
 
     def route_net(net):
         if len(nets[net]) < 2 and net not in grounds:
@@ -397,22 +455,38 @@ def _route(
 
         # Inflate by half a grid as well: adjacent clear cells imply a clear
         # connecting segment, including the off-grid endpoint fanout.
-        def blocked_cells(radius, include_pads=False):
+        edge = rules.min_copper_to_edge_mm + width / 2
+        xmin, xmax = ceil((board.min_x + edge) / grid), floor((board.max_x - edge) / grid)
+        ymin, ymax = ceil((board.min_y + edge) / grid), floor((board.max_y - edge) / grid)
+
+        def blocked_cells(radius, *, for_vias=False):
             blocked = set()
             margin = spacing + radius + grid / 2
             for owner, layers, left, bottom, right, top in obstacles:
-                if owner == net and not include_pads:
+                if owner == net and not for_vias:
                     continue
-                for x in range(ceil((left - margin) / grid), floor((right + margin) / grid) + 1):
-                    for y in range(
-                        ceil((bottom - margin) / grid), floor((top + margin) / grid) + 1
-                    ):
-                        blocked.update((x, y, l) for l in layers)
+                xs = range(
+                    max(xmin, ceil((left - margin) / grid)),
+                    min(xmax, floor((right + margin) / grid)) + 1,
+                )
+                ys = range(
+                    max(ymin, ceil((bottom - margin) / grid)),
+                    min(ymax, floor((top + margin) / grid)) + 1,
+                )
+                if for_vias:
+                    # A through via needs both layers clear, including same-net pads.
+                    if 1 in layers or 2 in layers:
+                        blocked.update(product(xs, ys))
+                else:
+                    blocked.update(product(xs, ys, layers))
             return blocked
 
         blocked = blocked_cells(width / 2)
-        via_blocked = blocked_cells(diameter / 2, True)
+        via_blocked = blocked_cells(diameter / 2, for_vias=True)
         del obstacles[fixed:]
+        if staggered:
+            # After the owning net is routed only its real tracks and vias need clearance.
+            reservations[:] = [r for r in reservations if r[0] != net]
 
         def inside(x, y, radius):
             edge = rules.min_copper_to_edge_mm + radius
@@ -421,23 +495,19 @@ def _route(
                 and board.min_y + edge <= y <= board.max_y - edge
             )
 
-        edge = rules.min_copper_to_edge_mm + width / 2
-        xmin, xmax = ceil((board.min_x + edge) / grid), floor((board.max_x - edge) / grid)
-        ymin, ymax = ceil((board.min_y + edge) / grid), floor((board.max_y - edge) / grid)
-
         def allowed(cell):
             return cell not in blocked and xmin <= cell[0] <= xmax and ymin <= cell[1] <= ymax
 
         own_vias = [v.center for v in result.vias if v.net == net]
 
         def via_allowed(x, y):
+            if (x, y) in via_blocked:
+                return False
             point = (x * grid, y * grid)
             # Reuse coincident same-net vias, and leave a drill web between distinct holes.
-            if any(1e-8 < dist(center, point) < drill + 0.3 for center in own_vias):
+            if own_vias and any(1e-8 < dist(center, point) < drill + 0.3 for center in own_vias):
                 return False
-            return inside(*point, diameter / 2) and all(
-                (x, y, l) not in via_blocked for l in (1, 2)
-            )
+            return inside(*point, diameter / 2)
 
         def cell(pad):
             return round(pad.center[0] / grid), round(pad.center[1] / grid), pad.layers[0]

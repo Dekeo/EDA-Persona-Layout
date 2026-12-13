@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.23.0"
 description = "Style-aware & physics-guided multi-agent hardware design system for EasyEDA Pro (.eprj3 + CLI)"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Dekeo", email = "2458771152@qq.com" }]
 keywords = ["easyeda", "lceda", "eprj3", "pcb", "eda", "ai-agent", "hardware"]
 
@@ -45,6 +46,12 @@ where = ["src"]
 "eda_persona_layout.extensions" = ["builtin_skills/*/SKILL.md"]
 
 [tool.setuptools.data-files]
+"share/eda-persona-layout/cases/case01_555_breathing_led" = ["cases/case01_555_breathing_led/*.json"]
+"share/eda-persona-layout/cases/case02_stm32_style_transfer" = ["cases/case02_stm32_style_transfer/*.json"]
+"share/eda-persona-layout/cases/case03_buck_control_placement" = ["cases/case03_buck_control_placement/*.json"]
+"share/eda-persona-layout/cases/edge01_small_enclosure_conflict" = ["cases/edge01_small_enclosure_conflict/*.json"]
+"share/eda-persona-layout/cases/edge02_sparse_profile_fallback" = ["cases/edge02_sparse_profile_fallback/*.json"]
+"share/eda-persona-layout/cases/edge03_critic_self_heal" = ["cases/edge03_critic_self_heal/*.json"]
 "share/eda-persona-layout/skills/eda-persona-layout" = ["skills/eda-persona-layout/SKILL.md"]
 "share/eda-persona-layout/skills/eda-persona-layout/references" = ["skills/eda-persona-layout/references/*.md"]
 

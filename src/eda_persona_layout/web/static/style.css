@@ -3256,7 +3256,7 @@ a.btn.disabled {
   pointer-events: none;
 }
 .pane-tabs {
-  /* One row, never wraps: a compact segmented strip that scrolls sideways with edge fades. */
+  /* Retain horizontal scrolling for older engines without container queries. */
   --fade: 22px;
   position: relative;
   flex-shrink: 0;
@@ -5832,14 +5832,16 @@ button.side-eda.offline,
 .preview-pane {
   container: preview / inline-size;
 }
+@container preview (max-width: 640px) {
+  .pane-tabs { flex-wrap: wrap; }
+  .pane-tabs button { flex-basis: 19%; padding-inline: 6px; font-size: 12px; }
+}
 @container preview (max-width: 560px) {
   .pane-tabs { margin-inline: 10px; }
-  .pane-tabs button { padding-inline: 8px; font-size: 12px; }
 }
 @container preview (max-width: 440px) {
   .pane-head { padding-inline: 12px; }
   .pane-tabs { margin: 6px 8px; }
-  .pane-tabs button { padding-inline: 7px; }
   .pane-body { padding: 12px; }
   .delivery-toolbar { top: -12px; }
   .pane-disclaimer { margin-inline-start: 0; }

@@ -91,9 +91,16 @@ def _device(title, symbol, fields):
     return block
 
 
-def _pad_geometry(c, numbers):
+def _pad_geometry(c, numbers, edge_mm):
     w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
     mounting = c.role == "mounting_hole"
+    connector = c.role == "connector"
+    # Edge connectors may sit flush on any side. Fit the entire pad, including
+    # its half-width, inside the inset envelope in footprint coordinates.
+    margin = mm_to_pcb_mil(edge_mm) if connector else 0
+    usable_w, usable_h = w - 2 * margin, h - 2 * margin
+    if connector and min(usable_w, usable_h) <= 0:
+        raise ValueError(f"{c.designator} 的封装尺寸不足以满足板边铜间距")
     header = any(tag in c.package.upper() for tag in ("HEADER", "TH1", "THT", "DIP", "HDR"))
     nums = list(numbers) or (["1"] if mounting else [])
     rows = (len(nums) + 1) // 2
@@ -105,16 +112,23 @@ def _pad_geometry(c, numbers):
             pw = ph = max(drill + 4, min(h, w))
         elif header:
             pitch = w / len(nums)
+            if connector:
+                pitch = min(pitch, usable_w / (len(nums) - 1 + 0.72))
             x, y = (i - (len(nums) - 1) / 2) * pitch, 0
-            pw = ph = min(pitch * 0.72, h * 0.8)
+            pw = ph = min(pitch * 0.72, h * 0.8, usable_h)
             drill = pw * 0.55
         else:
             left = i < rows
             count = rows if left else len(nums) - rows
             row = i if left else len(nums) - 1 - i
-            x = (-1 if left else 1) * w * 0.40
-            y = ((count - 1) / 2 - row) * h / count
-            pw, ph, drill = w * 0.25, h / count * 0.65, 0
+            pitch, pw, offset = h / count, w * 0.25, w * 0.40
+            if connector:
+                pitch = min(pitch, usable_h / (count - 1 + 0.65))
+                pw = min(pw, usable_w * 0.40)
+                offset = (usable_w - pw) / 2
+            x = -offset if left else offset
+            y = ((count - 1) / 2 - row) * pitch
+            ph, drill = pitch * 0.65, 0
         yield num, x, y, pw, ph, drill
 
 
@@ -131,7 +145,7 @@ def offline_routing_pads(design):
         if c.role == "mounting_hole":
             continue
         names = dict.fromkeys([p.number for p in c.pins] + list(nets[c.designator]))
-        for num, x, y, w, h, drill in _pad_geometry(c, names):
+        for num, x, y, w, h, drill in _pad_geometry(c, names, design.dfm.min_copper_to_edge_mm):
             dx, dy = oriented_offset(pcb_mil_to_mm(x), pcb_mil_to_mm(y), c.pcb_rotation, c.layer)
             if c.pcb_rotation in (90, 270):
                 w, h = h, w
@@ -149,7 +163,7 @@ def offline_routing_pads(design):
     return pads
 
 
-def _footprint(c, numbers, prefix):
+def _footprint(c, numbers, prefix, edge_mm):
     block = _document("FOOTPRINT")
     ed = _Editor(block)
     ed.add("META", {"title": c.package, "description": "", "tags": []}, "META")
@@ -160,7 +174,7 @@ def _footprint(c, numbers, prefix):
     )
     mounting = c.role == "mounting_hole"
     w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
-    for i, (num, x, y, pw, ph, drill) in enumerate(_pad_geometry(c, numbers)):
+    for i, (num, x, y, pw, ph, drill) in enumerate(_pad_geometry(c, numbers, edge_mm)):
         ed.add(
             "PAD",
             dict(
@@ -367,10 +381,13 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
             tuple(names.items()),
             prefix,
         )
+        edge_mm = design.dfm.min_copper_to_edge_mm
+        if c.role == "connector":
+            signature += (edge_mm,)
         key = hashlib.sha256(compact(signature).encode()).hexdigest()
         if key not in cache:
             symbol, part = _symbol(c.name, names, prefix)
-            footprint = _footprint(c, names, prefix)
+            footprint = _footprint(c, names, prefix, edge_mm)
             device = _device(
                 c.name,
                 symbol,
@@ -382,7 +399,10 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
             )
             docs["SCH_PAGE"][-1:-1] = [symbol, footprint, device]
             docs["PCB"][-1:-1] = [symbol, footprint, device]
-            dict(device.active("META"))["META"]["metadata"] = {"edaPersonaSignature": key}
+            meta = {"edaPersonaSignature": key}
+            if c.role == "connector":
+                meta["edaPersonaPadInsetMm"] = edge_mm
+            dict(device.active("META"))["META"]["metadata"] = meta
             cache[key] = symbol, part, footprint, device
         symbol, part, footprint, device = cache[key]
         sid, pid = sch_refs[ref], pcb_refs[ref]

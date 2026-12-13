@@ -263,7 +263,8 @@ async function loadStatus() {
   const offline = mode === "OFFLINE";
   const label = { HALF_OFFLINE: "半离线", ONLINE: "在线", OFFLINE: "全离线" }[mode];
   const client = intl ? "EasyEDA Pro 国际版" : "嘉立创EDA 大陆版";
-  const text = ready ? client + " · " + (label || "模式未知") : "离线模式 · 未检测到客户端";
+  const modeText = status?.lceda_offline_only ? "仅离线生成" : label || "模式未知";
+  const text = ready ? client + " · " + modeText : "离线模式 · 未检测到客户端";
   $("side-eda").textContent = text;
   $("side-eda-btn").title = text + "\n当前客户端版本选择：" + editionChoiceLabel(status?.lceda_edition) + "\n点击切换版本";
   $("side-eda-btn").classList.toggle("offline", offline);
@@ -964,7 +965,7 @@ $("pane-close").addEventListener("click", () => setPaneOpen(false));
 $("pane-rev").onchange = () => {
   selectRevision(Number($("pane-rev").value));
 };
-/* Nine tabs share one scrollable row: roving tabindex, arrow/Home/End keys, edge fades. */
+/* Keep keyboard navigation in document order, including when tabs wrap. */
 const paneTabButtons = Array.from(document.querySelectorAll(".pane-tabs [data-pane]"));
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 function syncPaneTabEdges() {

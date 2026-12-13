@@ -3,15 +3,18 @@ from dataclasses import asdict
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
 from eda_persona_layout.agents.orchestrator import HardwareWorkflowOrchestrator
 from eda_persona_layout.agents.schemas import DesignBrief
-from eda_persona_layout.agents.topologies import breathing_light
+from eda_persona_layout.agents.topologies import breathing_light, stm32_fixture
+from eda_persona_layout.cli import app
 from eda_persona_layout.core.models import NetConnection, PinDef
+from eda_persona_layout.core.units import mm_to_pcb_mil, pcb_mil_to_mm
 from eda_persona_layout.critic.electrical_audit import run_electrical_audit
 from eda_persona_layout.eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from eda_persona_layout.eda.eprj3 import Eprj3IO
-from eda_persona_layout.eda.eprj3_stream import parse_document_blocks
+from eda_persona_layout.eda.eprj3_stream import parse_document_blocks, serialize_document_blocks
 from eda_persona_layout.eda.lcsc_resolver import apply_pin_remaps, search_terms, select_candidate
 from eda_persona_layout.eda.library_synth import offline_routing_pads
 from eda_persona_layout.eda.svg_preview import render_pcb_svg
@@ -220,6 +223,179 @@ def test_offline_copper_and_preview(offline_board, tmp_path):
     )
     svg = render_pcb_svg(d, tmp_path / "board.svg").read_text("utf8")
     assert 'data-track="SIG"' in svg and 'data-via="SIG"' in svg
+
+
+@pytest.mark.parametrize("variant", ["old", "new"])
+def test_fine_pitch_fanout_connects_both_firmware_revisions(variant):
+    design = PhysicsEnclosurePlacer.solve(stm32_fixture(variant).to_design()).design
+    pads = offline_routing_pads(design)
+    route = route_board(design, pads, ground_plane=False)
+    assert not route.unrouted_pairs
+    assert set(route.routed_nets) == {p.net for p in pads if p.net}
+    # Check emitted copper at the actual pin locations, including PA5/PA6.
+    for pad in pads:
+        if pad.net:
+            assert any(
+                track.net == pad.net
+                and track.layer in pad.layers
+                and abs(x - pad.center[0]) <= pad.width / 2
+                and abs(y - pad.center[1]) <= pad.height / 2
+                for track in route.tracks
+                for x, y in (track.start, track.end)
+            ), pad
+
+
+@pytest.mark.parametrize(
+    "rotation,layer", [(0, "top"), (90, "top"), (180, "bottom"), (270, "bottom")]
+)
+@pytest.mark.parametrize("package", ["USB-C-6P", "THT-HEADER"])
+def test_connector_copper_stays_in_board_at_all_edges(tmp_path, rotation, layer, package):
+    design = breathing_light("Inset").to_design()
+    design.dfm.min_copper_to_edge_mm = 0.3
+    design.board.origin.x, design.board.origin.y = -8, 3
+    connector = design.get_component("J1")
+    connector.pcb_rotation, connector.layer, connector.package = rotation, layer, package
+    board = design.board.bbox()
+    bbox = connector.pcb_bbox()
+    connector.pcb_pos.x += board.min_x - bbox.min_x
+    connector.pcb_pos.y += board.max_y - bbox.max_y
+    edge = design.dfm.min_copper_to_edge_mm
+    pads = [p for p in offline_routing_pads(design) if p.ref == "J1"]
+    assert len(pads) == 6
+    for pad in pads:
+        x, y = pad.center
+        assert board.min_x + edge - 1e-8 <= x - pad.width / 2
+        assert y + pad.height / 2 <= board.max_y - edge + 1e-8
+    project = Eprj3IO.write(design, tmp_path)
+    blocks = parse_document_blocks(next(project.rglob("*.epcb2")).read_text("utf8"))
+    attrs = [b["attrs"] for _, b in blocks[-1].active("COMPONENT")]
+    footprint = next(a["Footprint"] for a in attrs if a["Designator"] == "J1")
+    stored = next(b for b in blocks if b.uuid == footprint)
+    for _, pad in stored.active("PAD"):
+        half_w = pcb_mil_to_mm(abs(pad["centerX"]) + pad["defaultPad"]["width"] / 2)
+        half_h = pcb_mil_to_mm(abs(pad["centerY"]) + pad["defaultPad"]["height"] / 2)
+        assert half_w <= connector.width_mm / 2 - edge + 1e-8
+        assert half_h <= connector.footprint_depth_mm / 2 - edge + 1e-8
+
+
+def test_reroute_updates_synthesized_inset_and_keeps_old_library(offline_board, tmp_path):
+    design, _ = offline_board
+    connector = design.get_component("R1")
+    connector.role = "connector"
+    connector.width_mm = 4
+    connector.footprint_depth_mm = 2
+
+    def routed_copy(board, folder):
+        board.metadata["routing"] = asdict(
+            route_board(board, offline_routing_pads(board), ground_plane=False)
+        )
+        return Eprj3IO.read(Eprj3IO.write(board, tmp_path / folder))
+
+    def footprint(board):
+        parts = board._eprj3_source.main("PCB").active("COMPONENT")
+        return next(b["attrs"]["Footprint"] for _, b in parts if b["attrs"]["Designator"] == "R1")
+
+    first = routed_copy(design, "initial")
+    original = first._eprj3_source.docs["PCB"][:-1]
+    first.dfm.min_copper_to_edge_mm = 0.45
+    second = routed_copy(first, "inset")
+    assert footprint(first) != footprint(second)
+    blocks = second._eprj3_source.docs["PCB"]
+    assert serialize_document_blocks(blocks[: len(original)]) == serialize_document_blocks(original)
+    new_pads = next(b for b in blocks if b.uuid == footprint(second)).active("PAD")
+    for _, pad in new_pads:
+        outer = pcb_mil_to_mm(abs(pad["centerX"]) + pad["defaultPad"]["width"] / 2)
+        assert outer == pytest.approx(2 - 0.45)
+    Eprj3IO.verify_offline_routing(second)
+    third = routed_copy(second, "again")
+    assert footprint(third) == footprint(second)
+    assert len(third._eprj3_source.docs["PCB"]) == len(blocks)
+
+
+def test_revised_copper_matches_new_route_and_preserves_silkscreen(offline_board, tmp_path):
+    _, root = offline_board
+    path = next(root.rglob("*.epcb2"))
+    blocks = parse_document_blocks(path.read_text("utf8"))
+    silk = dict(next(blocks[-1].active("LINE"))[1], layerId=3, netName="")
+    original = (
+        path.read_bytes() + (f'{{"type":"LINE","id":"silk"}}||{json.dumps(silk)}|\n').encode()
+    )
+    path.write_bytes(original)
+    d = Eprj3IO.read(root)
+    d.get_component("R3").pcb_pos.x += 4
+    route = route_board(d, offline_routing_pads(d), ground_plane=False)
+    d.metadata["routing"] = asdict(route)
+    revised = Eprj3IO.write(d, tmp_path / "rev2")
+    assert path.read_bytes() == original
+    pcb = Eprj3IO.read(revised)._eprj3_source.main("PCB")
+    lines = dict(pcb.active("LINE"))
+    assert lines.pop("silk") == silk
+    for body, track in zip(lines.values(), route.tracks, strict=True):
+        assert (body["netName"], body["layerId"]) == (track.net, track.layer)
+        actual = [body[k] for k in ("startX", "startY", "endX", "endY", "width")]
+        assert actual == [mm_to_pcb_mil(x) for x in (*track.start, *track.end, track.width)]
+    for (_, body), via in zip(pcb.active("VIA"), route.vias, strict=True):
+        assert body["netName"] == via.net
+        actual = [body[k] for k in ("centerX", "centerY", "holeDiameter", "viaDiameter")]
+        assert actual == [mm_to_pcb_mil(x) for x in (*via.center, via.drill, via.diameter)]
+
+    cleared = Eprj3IO.read(revised)
+    cleared.metadata["routing"] = {"tracks": [], "vias": []}
+    empty = Eprj3IO.read(Eprj3IO.write(cleared, tmp_path / "rev3"))._eprj3_source.main("PCB")
+    assert dict(empty.active("LINE")) == {"silk": silk}
+    assert not list(empty.active("VIA"))
+
+
+def test_place_recomputes_existing_offline_route(offline_board, tmp_path):
+    _, root = offline_board
+    out = tmp_path / "placed"
+    result = CliRunner().invoke(app, ["place", str(root), "--out", str(out)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    placed = Eprj3IO.read(out / root.name)
+    expected = route_board(placed, offline_routing_pads(placed), ground_plane=False)
+    assert placed.metadata["routing"] == json.loads(json.dumps(asdict(expected)))
+    Eprj3IO.verify_offline_routing(placed, asdict(expected))
+
+
+@pytest.mark.parametrize("defect", ["stale", "invalid"])
+def test_cli_reports_mismatched_route_without_rendering_stale_preview(
+    offline_board, tmp_path, defect
+):
+    _, root = offline_board
+    index = next(root.glob("*.eprj3"))
+    doc = json.loads(index.read_bytes())
+    route = doc["metadata"]["edaPersonaLayout"]["metadata"]["routing"]
+    if defect == "stale":
+        route["tracks"][0]["start"][0] += 1
+    else:
+        route["vias"] = None
+    index.write_text(json.dumps(doc), encoding="utf8")
+    runner = CliRunner()
+    checked = runner.invoke(app, ["validate", str(index)])
+    assert checked.exit_code == 1 and "FAIL" in checked.output and "布线" in checked.output
+    for command in ("preview", "place"):
+        out = tmp_path / command
+        rejected = runner.invoke(app, [command, str(index), "--out", str(out)])
+        assert rejected.exit_code != 0 and "布线" in rejected.output
+        assert not out.exists()
+
+
+@pytest.mark.parametrize(("kind", "field"), [("LINE", "startX"), ("VIA", "locked")])
+def test_reroute_does_not_overwrite_edited_copper(offline_board, tmp_path, kind, field):
+    _, root = offline_board
+    path = next(root.rglob("*.epcb2"))
+    blocks = parse_document_blocks(path.read_text("utf8"))
+    next(blocks[-1].active(kind))[1][field] = True if field == "locked" else 123.45
+    path.write_text(serialize_document_blocks(blocks), "utf8")
+    source = path.read_bytes()
+    design = Eprj3IO.read(root)
+    design.get_component("R2").value = "47k"
+    unchanged = Eprj3IO.read(Eprj3IO.write(design, tmp_path / "value"))
+    assert list(unchanged._eprj3_source.main("PCB").active(kind)) == list(blocks[-1].active(kind))
+    design.metadata["routing"] = {"tracks": [], "vias": []}
+    with pytest.raises(ValueError, match="布线"):
+        Eprj3IO.write(design, tmp_path / "changed")
+    assert path.read_bytes() == source and not (tmp_path / "changed").exists()
 
 
 @pytest.mark.skipif(

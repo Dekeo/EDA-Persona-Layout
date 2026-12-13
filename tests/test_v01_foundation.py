@@ -17,7 +17,7 @@ from eda_persona_layout.core.units import (
     pcb_mil_to_mm,
     sch_unit_to_mm,
 )
-from eda_persona_layout.eda.cli_bridge import LcedaCliBridge
+from eda_persona_layout.eda.cli_bridge import CliExecResult, LcedaCliBridge
 from eda_persona_layout.eda.eprj3 import Eprj3IO
 from eda_persona_layout.eda.eprj3_stream import (
     Eprj3FormatError,
@@ -358,6 +358,41 @@ def test_cli(tmp_path: Path) -> None:
     assert report.exit_code != 0 and "FAIL" in report.output and "SKIPPED" in report.output
 
 
+def test_full_project_tools_accept_index_and_reject_wrong_file(project, tmp_path):
+    index = project / f"{project.name}.eprj3"
+    assert Eprj3IO.read(index) == Eprj3IO.read(project)
+    runner = CliRunner()
+    assert runner.invoke(app, ["validate", str(index)]).exit_code == 0
+    out = tmp_path / "preview"
+    assert runner.invoke(app, ["preview", str(index), "--out", str(out)]).exit_code == 0
+    assert (out / "sch_preview.svg").is_file() and (out / "pcb_preview.svg").is_file()
+    unrelated = project / "other.eprj3"
+    unrelated.write_text("{}", "utf8")
+    assert not Eprj3IO.validate(unrelated).is_valid
+    assert runner.invoke(app, ["audit", str(unrelated)]).exit_code == 3
+
+
+@pytest.mark.parametrize("open_editor", ["mainland", "international"])
+def test_writer_protects_project_open_in_editor(project, design, monkeypatch, open_editor):
+    index = project / f"{project.name}.eprj3"
+    before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+    monkeypatch.setattr(
+        "eda_persona_layout.eda.cli_bridge.discover_lceda_executable",
+        lambda edition="auto": "mainland" if edition == "auto" else edition,
+    )
+
+    def sessions(self, cmd):
+        assert cmd[1:] == ["session", "list"]
+        active = [{"path": str(index)}] if self.executable == open_editor else []
+        return CliExecResult(True, cmd, 0, "", "", False, {"ok": True, "value": active})
+
+    monkeypatch.setattr(LcedaCliBridge, "run_command", sessions)
+    design.components[1].sch_pos.y += 3.5
+    with pytest.raises(ValueError, match="open"):
+        Eprj3IO.write(design, project.parent)
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
 def test_edited_native_coordinates_override_precision_metadata(
     design: CircuitDesign, tmp_path: Path
 ) -> None:
@@ -388,6 +423,9 @@ def test_failed_rewrite_restores_original_project(
 ) -> None:
     import os
 
+    monkeypatch.setattr(
+        "eda_persona_layout.eda.cli_bridge.discover_lceda_executable", lambda *args: None
+    )
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     replace = os.replace
 

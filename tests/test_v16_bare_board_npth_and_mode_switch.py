@@ -231,12 +231,16 @@ def test_status_switch_selected_client_and_offline_guard(workspace, monkeypatch)
     monkeypatch.setattr(server, "LcedaCliBridge", factory)
     url = "/api/eda/switch-mode"
     with serving(**workspace) as client:
-        assert client.get("/api/status").json()["lceda_run_mode"] is None
+        status = client.get("/api/status").json()
+        assert status["lceda_offline_only"] is True
+        assert status["lceda_run_mode"] is None
         assert client.post(url, json={"target": "offline"}).status_code == 503
         factory.assert_not_called()
         monkeypatch.delenv("EDA_PERSONA_OFFLINE_ONLY")
         bridge.run_mode.side_effect = [TimeoutError(), "OFFLINE"]
-        assert client.get("/api/status").json()["lceda_run_mode"] is None
+        status = client.get("/api/status").json()
+        assert status["lceda_offline_only"] is False
+        assert status["lceda_run_mode"] is None
         assert client.get("/api/status").json()["lceda_run_mode"] == "OFFLINE"
         assert bridge.run_mode.call_args.kwargs["timeout"] <= 3
         assert client.post(url, json={"target": "online"}).status_code == 400

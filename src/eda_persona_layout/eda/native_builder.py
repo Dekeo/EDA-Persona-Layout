@@ -652,8 +652,8 @@ class NativeLcedaBuilder:
         reports = self.bridge.validate_project_official(index.parent)
         for path, report in reports:
             if not report.ok:
-                problems = (report.parsed_json or {}).get("value", {}).get("problems", [])
-                raise ValueError(f"format validate {path.name}: {problems[:4] or report.stderr}")
+                details = report.format_problems[:4] or report.stderr or report.stdout
+                raise ValueError(f"format validate {path.name}: {str(details)[:1200]}")
         _verify_saved(index, fit.design, placement, parts)
         written = Eprj3IO.read(index.parent)
         if errors := written._eprj3_source.errors + written.validate_integrity():

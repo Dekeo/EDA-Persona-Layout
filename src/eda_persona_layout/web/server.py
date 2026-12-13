@@ -28,7 +28,7 @@ from ..eda.cli_bridge import (
     discover_lceda_executable,
 )
 from ..eda.eprj3 import Eprj3IO
-from ..eval.cases import discover_cases
+from ..eval.cases import discover_cases, resolve_cases_dir
 from ..eval.model_matrix import ModelMatrixEvaluator
 from ..extensions import plugins, skills
 from ..extensions.registry import ExtensionExists
@@ -289,6 +289,7 @@ def create_server(
         manager.config_path.with_name("settings.json")
     )
     root = Path(output_root).resolve()
+    cases_dir = resolve_cases_dir(cases_dir)
     previews = {}
     projects = {}
     manufacturing = {}
@@ -649,8 +650,9 @@ def create_server(
                     else:
                         roles[name] = "跟随激活供应商" if name == "architect" else "确定性算法"
                 resolved_eda = resolve_lceda(settings)
+                offline_only = os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
                 run_mode = None
-                if resolved_eda and os.getenv("EDA_PERSONA_OFFLINE_ONLY") != "1":
+                if resolved_eda and not offline_only:
                     try:
                         run_mode = LcedaCliBridge(resolved_eda, dry_run=False).run_mode(timeout=2)
                     except (OSError, ValueError):
@@ -658,6 +660,7 @@ def create_server(
                 return self.send_data(
                     {
                         "version": __version__,
+                        "lceda_offline_only": offline_only,
                         "lceda_run_mode": run_mode,
                         "lceda_available": resolved_eda is not None,
                         "lceda_edition": settings.lceda_edition,

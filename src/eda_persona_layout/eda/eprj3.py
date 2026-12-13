@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -31,6 +31,7 @@ from ..core.units import (
     pcb_mil_to_mm,
     sch_unit_to_mm,
 )
+from .cli_bridge import require_closed_in_editors
 from .eprj3_stream import (
     DocumentBlock,
     Eprj3FormatError,
@@ -169,7 +170,7 @@ def _load(root: Path) -> tuple[_Project, tuple[str, str, str]]:
     if sheet.get("schematic_uuid", cfg_id) != cfg_id:
         raise Eprj3FormatError("Sheet references unknown schematic UUID")
     titles = (_name(cfg["name"]), _name(sheet["title"]), _name(pcb["title"]))
-    source = _Project(index, {})
+    source = _Project(index, {}, root=root)
     expected = {"SCH": cfg_id, "SCH_PAGE": sheet_id, "PCB": pcb_id}
     for kind, rel in _paths(*titles).items():
         try:
@@ -820,6 +821,87 @@ def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
                 )
 
 
+def _routing_records(routing: Body) -> Iterator[tuple[str, Body]]:
+    """Translate an offline route to PCB records, independently of primitive IDs."""
+    for track in routing.get("tracks", []):
+        x1, y1 = map(mm_to_pcb_mil, track["start"])
+        x2, y2 = map(mm_to_pcb_mil, track["end"])
+        yield (
+            "LINE",
+            {
+                "groupId": 0,
+                "locked": False,
+                "zIndex": -1,
+                "layerId": track["layer"],
+                "netName": track["net"],
+                "startX": x1,
+                "startY": y1,
+                "endX": x2,
+                "endY": y2,
+                "width": mm_to_pcb_mil(track["width"]),
+            },
+        )
+    for via in routing.get("vias", []):
+        x, y = map(mm_to_pcb_mil, via["center"])
+        yield (
+            "VIA",
+            {
+                "groupId": 0,
+                "locked": False,
+                "netName": via["net"],
+                "ruleName": "",
+                "centerX": x,
+                "centerY": y,
+                "holeDiameter": mm_to_pcb_mil(via["drill"]),
+                "viaDiameter": mm_to_pcb_mil(via["diameter"]),
+                "viaType": "NORMAL",
+                "topSolderExpansion": None,
+                "bottomSolderExpansion": None,
+            },
+        )
+
+
+def _is_routing(kind: str, uid: str, body: Body) -> bool:
+    return kind == "VIA" or (kind == "LINE" and body.get("layerId") in (1, 2))
+
+
+def _pcb_routing(block: DocumentBlock) -> Iterator[tuple[str, Body]]:
+    for kind in ("LINE", "VIA"):
+        for uid, body in block.active(kind):
+            if _is_routing(kind, uid, body):
+                yield kind, body
+
+
+def _check_routing(block: DocumentBlock, routing: Body) -> None:
+    # An editor may reorder records. Preserve multiplicity and all fields, including locks.
+    def signature(records):
+        return Counter((kind, json.dumps(body, sort_keys=True)) for kind, body in records)
+
+    try:
+        expected = signature(_routing_records(routing))
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise Eprj3FormatError("工程索引中的离线布线记录无效") from exc
+    if signature(_pcb_routing(block)) != expected:
+        raise Eprj3FormatError("PCB 走线或过孔与离线布线记录不一致，请核对源工程和手工修改")
+
+
+def _write_routing(pcb: _Editor, old: CircuitDesign | None, routing: Body | None) -> None:
+    if routing is None:
+        return
+    if old is not None:
+        previous = old.metadata.get("routing", {})
+        if previous == routing:
+            return
+        if pcb.block.records[0].body.get("client") != "eda-persona-layout":
+            raise Eprj3FormatError("无法替换外部工程的原生布线")
+        _check_routing(pcb.block, previous)
+        if list(_routing_records(previous)) == list(_routing_records(routing)):
+            return
+        pcb.remove(_is_routing)
+    for kind, body in _routing_records(routing):
+        pcb.add(kind, body)
+
+
 def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     old = project.baseline
     # Upgrade v0.1-authored main records only. Native library blocks are opaque.
@@ -868,13 +950,14 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         for n in old.nets:
             n.net_name = renames.get(n.net_name, n.net_name)
     generated = {
-        b.uuid
+        b.uuid: m["metadata"]
         for b in project.docs["PCB"]
         if b.doc_type == "DEVICE"
-        and any(m.get("metadata", {}).get("edaPersonaSignature") for _, m in b.active("META"))
+        for _, m in b.active("META")
+        if m.get("metadata", {}).get("edaPersonaSignature")
     }
     authored = {
-        a["Designator"]
+        a["Designator"]: generated[a["Device"]]
         for _, _, a in _parts(pcb.block)
         if a.get("Designator") and a.get("Device") in generated
     }
@@ -898,9 +981,23 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         "pins": {"__all__": {"number", "name"}},
     }
     # Only regenerate previously synthesized libraries when their geometry or identity changes.
+    rerouted = (
+        old is not None
+        and "routing" in design.metadata
+        and design.metadata["routing"] != old.metadata.get("routing")
+    )
     for component in design.components:
         ref = component.designator
-        if ref in authored and component.model_dump(include=fields) != previous[ref].model_dump(
+        if ref not in authored or ref not in previous:
+            continue
+        # Rebind legacy generated connectors on reroute. Keep the original
+        # library blocks and leave existing value-only revisions untouched.
+        new_inset = (
+            rerouted
+            and component.role == "connector"
+            and authored[ref].get("edaPersonaPadInsetMm") != design.dfm.min_copper_to_edge_mm
+        )
+        if new_inset or component.model_dump(include=fields) != previous[ref].model_dump(
             include=fields
         ):
             targets.add(ref)
@@ -993,44 +1090,7 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
                     uid = compact(["PAD_NET", comp_id, pin, pad_ids.get(comp_id, {}).get(pin, "")])
                     body = {}
                 pcb.add("PAD_NET", {**body, "padNet": net.net_name}, uid)
-    if old is None:
-        routing = design.metadata.get("routing", {})
-        for track in routing.get("tracks", []):
-            x1, y1 = map(mm_to_pcb_mil, track["start"])
-            x2, y2 = map(mm_to_pcb_mil, track["end"])
-            pcb.add(
-                "LINE",
-                {
-                    "groupId": 0,
-                    "locked": False,
-                    "zIndex": -1,
-                    "layerId": track["layer"],
-                    "netName": track["net"],
-                    "startX": x1,
-                    "startY": y1,
-                    "endX": x2,
-                    "endY": y2,
-                    "width": mm_to_pcb_mil(track["width"]),
-                },
-            )
-        for via in routing.get("vias", []):
-            x, y = map(mm_to_pcb_mil, via["center"])
-            pcb.add(
-                "VIA",
-                {
-                    "groupId": 0,
-                    "locked": False,
-                    "netName": via["net"],
-                    "ruleName": "",
-                    "centerX": x,
-                    "centerY": y,
-                    "holeDiameter": mm_to_pcb_mil(via["drill"]),
-                    "viaDiameter": mm_to_pcb_mil(via["diameter"]),
-                    "viaType": "NORMAL",
-                    "topSolderExpansion": None,
-                    "bottomSolderExpansion": None,
-                },
-            )
+    _write_routing(pcb, old, design.metadata.get("routing"))
     files = dict(project.extras)
     for kind, rel in paths.items():
         files[rel] = serialize_document_blocks(project.docs[kind]).encode("utf-8")
@@ -1191,6 +1251,42 @@ def _encode_sheet(design, project):
 
 class Eprj3IO:
     @staticmethod
+    def project_root(path: Path) -> Path:
+        """Resolve a complete folder project or its matching <folder>.eprj3 index."""
+        path = Path(path).resolve()
+        if path.is_file():
+            if path != path.parent / f"{path.parent.name}.eprj3":
+                raise Eprj3FormatError("Specify a project directory or its matching .eprj3 index")
+            return path.parent
+        return path
+
+    @staticmethod
+    def verify_offline_routing(written: CircuitDesign, routing: Body | None = None) -> None:
+        """Compare saved copper with the generated route, or with its saved index by default."""
+        if routing is None:
+            if not Eprj3IO.has_offline_routing(written):
+                return
+            routing = written._eprj3_source.baseline.metadata["routing"]
+        _check_routing(written._eprj3_source.main("PCB"), routing)
+
+    @staticmethod
+    def has_pcb_routing(design: CircuitDesign) -> bool:
+        return any(_pcb_routing(design._eprj3_source.main("PCB")))
+
+    @staticmethod
+    def has_offline_routing(design: CircuitDesign) -> bool:
+        """Only the local writer's two-layer routes can be rebuilt from synthesized pads."""
+        source = getattr(design, "_eprj3_source", None)
+        return bool(
+            source
+            and source.baseline
+            and not source.sheet_path
+            and not source.index.get("metadata", {}).get("nativeParts")
+            and "routing" in source.baseline.metadata
+            and source.main("PCB").records[0].body.get("client") == "eda-persona-layout"
+        )
+
+    @staticmethod
     def prepare_generated_revision(design: CircuitDesign) -> None:
         """Keep embedded libraries when switching a generated board's assembly mode."""
         source = getattr(design, "_eprj3_source", None)
@@ -1202,6 +1298,7 @@ class Eprj3IO:
         )
         if EXT not in meta or not (changed or meta.get("nativeParts")):
             return
+        Eprj3IO.verify_offline_routing(design)
         # Standalone NPTH pads, hole annotations, pours and wire attributes belong
         # to the old layout. A fallback needs new offline symbols and matching pins.
         revision = _fresh(design)
@@ -1261,12 +1358,15 @@ class Eprj3IO:
                 raise ValueError(f"Destination already exists: {root}")
             publish_files(root, _encode_sheet(design, project))
         else:
-            publish_files(root, _encode(design, project))
+            files = _encode(design, project)
+            if any(root.glob("*.eprj3")):
+                require_closed_in_editors(root)
+            publish_files(root, files)
         return root
 
     @staticmethod
     def read(project_dir: Path) -> CircuitDesign:
-        root = Path(project_dir).resolve()
+        root = Eprj3IO.project_root(project_dir)
         try:
             source, titles = _load(root)
             design = _design(root, source, titles)
@@ -1289,6 +1389,10 @@ class Eprj3IO:
         else:
             source = design._eprj3_source
             errors.extend(f"Integrity: {e}" for e in source.errors + design.validate_integrity())
+            try:
+                Eprj3IO.verify_offline_routing(design)
+            except Eprj3FormatError as exc:
+                errors.append(f"Integrity: {exc}")
             warnings.extend(source.warnings)
             overlaps = design.find_pcb_overlaps()
             stats.update(
