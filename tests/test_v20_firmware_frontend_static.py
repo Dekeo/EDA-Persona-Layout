@@ -22,6 +22,7 @@ def test_firmware_tab_and_revision_requests():
         "files",
         "diff",
         "firmware",
+        "simulation",
     ]
     assert tabs.count('id="pane-tab-firmware">固件</button>') == 1
     assert 'if (paneTab === "firmware") return [firmwareContent(rev)]' in JS

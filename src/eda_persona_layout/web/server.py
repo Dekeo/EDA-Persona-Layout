@@ -46,8 +46,18 @@ from ..persona.profile import (
 )
 from ..persona.profiler import extract_personal
 from ..persona.schematic_restyler import restyle_project
+from ..simulation.optimizer import SimulationRequest
+from ..simulation.workflow import (
+    artifact,
+    curve_bytes,
+    job_view,
+    list_jobs,
+    run_simulation,
+    saved_result,
+)
 from .progress import live_summary, track_progress
 from .review import ReviewError, ReviewSession, next_revision
+from .simulation import apply_simulation
 from .workspace import (
     SessionEdit,
     _restore_revision,
@@ -434,7 +444,9 @@ def create_server(
             try:
                 url = urlsplit(self.path)
                 if self.command == "GET":
-                    if url.path.startswith("/api/runs/") and url.path.endswith("/firmware"):
+                    if url.path.startswith("/api/runs/") and url.path.endswith(
+                        ("/firmware", "/simulation")
+                    ):
                         return self.session_action(
                             url.path, {}, parse_qs(url.query, keep_blank_values=True)
                         )
@@ -919,6 +931,55 @@ def create_server(
                 return self.send_data(report.model_dump(mode="json"))
             return self.send_data({"error": "未找到"}, status=404)
 
+        def simulation(self, entry, action, body, query):
+            review = ReviewSession(entry["folder"], entry["payload"])
+            rid = review.root.name
+            if action == "simulation":
+                values = query.get("rev", [])
+                if (
+                    len(values) != 1
+                    or not values[0].isascii()
+                    or not values[0].isdigit()
+                    or len(values[0]) > 10
+                    or any(len(v) != 1 for v in query.values())
+                ):
+                    raise RevisionError("invalid_revision", "请指定单一整数版本号。")
+                rev = int(values[0])
+                review.get(rev)
+                folder = review.folder(rev)
+                if query.keys() == {"rev", "file", "job_id"}:
+                    name = query["file"][0]
+                    job_id = query["job_id"][0]
+                    if name == "result.json":
+                        return self.send_data(
+                            artifact(folder, job_id, name).read_bytes(), filename=name
+                        )
+                    data = curve_bytes(folder, saved_result(folder, job_id), name)
+                    return self.send_data(data, "text/csv", filename=name)
+                if query.keys() != {"rev"}:
+                    raise RevisionError("invalid_query", "不支持的仿真参数。")
+                return self.send_data(list_jobs(folder, rev, rid))
+            if query:
+                raise RevisionError("invalid_query", "仿真操作只接收 JSON 参数。")
+            if action == "apply":
+                result = apply_simulation(review, body)
+                if result.get("cancelled"):
+                    return self.send_data(result)
+                return self.review_action(entry, [rid, "simulation", "apply"], body, tuning=result)
+            rev = body.pop("rev")
+            review.get(rev)
+            folder = review.folder(rev)
+            try:
+                request = SimulationRequest.model_validate(body)
+            except ValidationError as exc:
+                raise RevisionError(
+                    "invalid_parameters", "请核对所选位号、候选值、容差及扫描范围。"
+                ) from exc
+            result = run_simulation(folder, request, rev=rev)
+            with lock:
+                entry["payload"] = review.attach(entry["payload"])
+            return self.send_data(job_view(folder, result, rid, result["input_hash"]))
+
         def firmware(self, entry, action, body, query):
             generate = action == "generate"
             observation = None
@@ -984,6 +1045,11 @@ def create_server(
                     or not published_file(folder / "workflow_trace.json")
                 ):
                     return self.send_data({"error": "会话目录已变更"}, status=403)
+                if (self.command == "GET" and parts[1:] == ["simulation"]) or (
+                    self.command == "POST"
+                    and parts[1:] in (["simulation", "run"], ["simulation", "apply"])
+                ):
+                    return self.simulation(entry, parts[-1], body, query)
                 if (self.command == "GET" and parts[1:] == ["firmware"]) or (
                     self.command == "POST"
                     and parts[1:] in (["firmware", "generate"], ["firmware", "observation"])
@@ -1040,16 +1106,16 @@ def create_server(
                     return self.send_data({"ok": True, "deleted_files": flag == ["1"]})
             return self.send_data({"error": "未找到"}, status=404)
 
-        def review_action(self, entry, parts, body):
+        def review_action(self, entry, parts, body, *, tuning=None):
             folder, prior = entry["folder"], entry["payload"]
             review = ReviewSession(folder, prior)
             action = parts[-1]
             payload = prior
             summary = entry["summary"].copy()
             files, download = {}, None
-            if action == "rollback":
-                rev = review.rollback(body)
-                target = review.get(body["target_rev"])
+            if action == "rollback" or tuning:
+                rev = tuning["rev"] if tuning else review.rollback(body)
+                target = review.get(tuning["base_rev"] if tuning else body["target_rev"])
                 restored, files = _restore_revision(folder, rev, target, summary)
                 view = revision_view(restored, rev)
                 project = Path(view["project_dir"])
@@ -1083,6 +1149,8 @@ def create_server(
                 if download:
                     projects[folder.name, rev] = download
                 previews.update(files)
+            if tuning:
+                return self.send_data({**payload, **tuning})
             if action == "recheck":
                 view = next(r for r in payload["revisions"] if r["rev"] == rev)
                 return self.send_data(

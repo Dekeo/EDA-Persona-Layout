@@ -636,6 +636,17 @@ def _update_components(
                 if attr["key"] in native:
                     attr["value"] = native[attr["key"]]
         else:
+            if before and before.value != c.value:
+                values = [a for a in attrs[uid] if a["key"] == "Value"]
+                for attr in values:
+                    attr["value"] = c.value
+                if "Value" in (body.get("attrs") or {}):
+                    body["attrs"]["Value"] = c.value
+                elif not values:
+                    editor.add(
+                        "ATTR",
+                        {"key": "Value", "parentId": uid, "value": c.value, "valueVisible": False},
+                    )
             if before and c.sch_pos == before.sch_pos and c.sch_rotation == before.sch_rotation:
                 continue
             pos = _xy(c.sch_pos, mm_to_sch_unit)
@@ -941,12 +952,11 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
             )
         )
         _write_wires(sch, design, keep_ports, project.docs["SCH_PAGE"])
-    # A PCB placement pass must not regenerate the schematic's style primitives.
+    # Value-only edits are already stamped by _update_components. Keep unrelated
+    # style primitive IDs stable for placement and parameter-only revisions.
     style_fields = {
         "metadata": {"style_profile", "module_boxes", "module_notes", "sch_pin_layout"},
-        "components": {
-            "__all__": {"designator", "name", "value", "sch_pos", "sch_rotation", "pins"}
-        },
+        "components": {"__all__": {"designator", "name", "sch_pos", "sch_rotation", "pins"}},
     }
     if design.metadata.get("style_profile") and (
         old is None

@@ -62,10 +62,54 @@ from .placement.enclosure_handoff import (
 from .placement.extractor import ConstraintExtractor
 from .placement.metrics import compare_layouts, evaluate_layout
 from .placement.solver import PhysicsEnclosurePlacer, generate_baseline_layout
+from .simulation.optimizer import SimulationRequest
+from .simulation.workflow import run_simulation
 from .skill_install import install_skill
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
+
+
+@app.command("simulate-rc")
+def simulate_rc(
+    rev_dir: Path,
+    refs: Annotated[str, typer.Option("--refs")],
+    input_net: Annotated[str, typer.Option("--input")],
+    output_net: Annotated[str, typer.Option("--output")],
+    ground: str = "GND",
+    target_hz: float | None = None,
+    candidates: str = "",
+    capacitor_candidates: str = "",
+    lock: str = "",
+    load_confirmed: bool = False,
+    load_ohm: float | None = None,
+    out: Path | None = None,
+):
+    """Measure a selected RC branch with local ngspice. Values are comma-separated."""
+
+    def split(values):
+        return [item.strip() for item in values.split(",") if item.strip()]
+
+    try:
+        request = SimulationRequest(
+            refs=split(refs),
+            input_net=input_net,
+            output_net=output_net,
+            ground_net=ground,
+            target_hz=target_hz,
+            candidates=split(candidates),
+            capacitor_candidates=split(capacitor_candidates),
+            locked_refs=split(lock),
+            load_confirmed=load_confirmed,
+            load_ohm=load_ohm,
+        )
+        result = run_simulation(rev_dir, request, out=out)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    result["job_dir"] = str(((out or rev_dir / "simulation") / result["job_id"]).resolve())
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["status"] != "ok":
+        raise typer.Exit(1)
 
 
 @app.command("firmware-check")

@@ -98,6 +98,25 @@ class _Circuit:
         )
 
 
+def rc_low_pass(name="RC-Low-Pass"):
+    """A two-terminal input header feeds an unloaded, single-pole filter."""
+    c = _Circuit()
+    module = "RC"
+    c.part(
+        "J1",
+        "Input header",
+        "HDR-1x2",
+        "connector",
+        module,
+        (5.08, 2.54, 8.5),
+        "1=IN 2=GND",
+        edge_preference="any",
+    )
+    c.resistor("R1", "10k", "IN", "OUT", module)
+    c.cap("C1", "100nF", "OUT", "GND", module)
+    return c.build(name or "RC-Low-Pass")
+
+
 def breathing_light(name):
     c = _Circuit()
     charge, timer, panel = "Charge", "Timer", "Panel"

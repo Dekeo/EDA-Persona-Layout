@@ -18,7 +18,7 @@ from ..persona.profile import StyleProfile
 from ..placement.constraints import EnclosureProfile
 from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
-from .topologies import breathing_light, controller
+from .topologies import breathing_light, controller, rc_low_pass
 
 
 class ArchitectureContractError(LLMResponseFormatError):
@@ -284,6 +284,8 @@ class ArchitectAgent:
             wish = brief.wish_text.lower()
             if current_design is not None:
                 plan = _mock_revision(current_design, instruction, brief.change_plan)
+            elif re.search(r"rc[\s-]*(?:低通|low[\s-]*pass)", wish):
+                plan = rc_low_pass(brief.project_name)
             elif any(term in wish for term in ("555", "呼吸灯", "充电")):
                 plan = breathing_light(brief.project_name)
             elif any(term in wish for term in ("stm32", "esp32", "最小系统")) and not any(

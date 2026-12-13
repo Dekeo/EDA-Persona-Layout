@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.20 — local console.
+/* EDA Persona Studio v0.21 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -33,6 +33,10 @@ const TEMPLATES = [
   [
     "24V 转 5V Buck 电源控制板",
     "设计一块 24V 输入转 5V/2A 的 Buck 降压电源控制板，带输入防反接、保险丝、输出滤波电容、电源指示灯和接线端子。",
+  ],
+  [
+    "单极点 RC 低通",
+    "设计单极点 RC 低通，J1 接 IN 与 GND，R1 为 10k 串接 IN 和 OUT，C1 为 100nF 接 OUT 与 GND，输出空载。",
   ],
 ];
 const STAGES = ["Style Profiler", "Architect", "Schematic", "Placement", "Critic"];
@@ -1067,6 +1071,8 @@ function renderPane() {
   $("pane-foot").title = rev?.output_dir || "";
   if (rev && paneTab === "firmware")
     $("pane-foot").textContent = "v" + rev.rev + " · 仅在本地生成和编译，不烧录、不占用串口";
+  if (rev && paneTab === "simulation")
+    $("pane-foot").textContent = "v" + rev.rev + " · 仅验证所选 RC 子电路，不能推断整板稳定性或 EMC。";
 }
 const PANE_IMAGES = {
   sch: ["sch_preview", "原理图"],
@@ -1077,6 +1083,7 @@ function paneContent(rev) {
   if (!rev) return [el("p", "该会话暂无可预览的工程版本。", "pane-empty")];
   if (paneTab === "diff") return [diffContent()];
   if (paneTab === "firmware") return [firmwareContent(rev)];
+  if (paneTab === "simulation") return [simulationContent(rev)];
   if (paneTab === "enclosure" && rev.delivery?.include_enclosure === false)
     return [el("p", "当前为裸板 Demo 模式（未启用外壳装配约束）", "pane-note")];
   if (paneTab in PANE_IMAGES) {
@@ -2498,6 +2505,383 @@ async function submitWish() {
   }
 }
 
+/* v0.21 • selected RC branch, local measurements only */
+function simulationContent(rev) {
+  const root = el("section", undefined, "simulation-view");
+  root.setAttribute("aria-labelledby", "pane-tab-simulation");
+  const url = "/api/runs/" + encodeURIComponent(session.id) + "/simulation";
+  const head = el("div", undefined, "sim-bar");
+  const history = el("select", undefined, "pane-rev");
+  history.setAttribute("aria-label", "本版仿真任务");
+  head.append(el("strong", "单极点 RC 低通"), history);
+  const setup = el("details", undefined, "sim-setup");
+  const output = el("div", undefined, "sim-output");
+  output.setAttribute("aria-live", "polite");
+  root.append(head, setup, output);
+  output.append(el("p", "正在读取本版任务…", "pane-note"));
+  const jobs = [];
+  const form = el("form", undefined, "sim-form");
+  const fields = {};
+  function field(name, title, value, numeric = false) {
+    const label = el("label", title);
+    const input = el("input");
+    input.name = name;
+    if (numeric) Object.assign(input, { type: "number", step: "any", min: "0" });
+    input.value = value;
+    fields[name] = input;
+    label.append(input);
+    form.append(label);
+    return input;
+  }
+  const branches = el("select");
+  branches.setAttribute("aria-label", "选择 RC 支路");
+  const peers = el("div", undefined, "sim-peers");
+  form.append(branches, peers);
+  field("refs", "所选位号", "R1, C1");
+  field("locked_refs", "锁定位号", "C1");
+  field("input_net", "输入网", "IN");
+  field("output_net", "输出网", "OUT");
+  field("ground_net", "参考地", "GND");
+  field("load_ohm", "纯阻负载 (Ω)", "", true).placeholder = "留空为空载";
+  field("target_hz", "目标频率 (Hz)", 100, true).placeholder = "留空仅测量";
+  field("nominal_pct", "标称要求 (±%)", 1, true);
+  field("candidates", "电阻候选 (E24)", "15k, 16k, 18k");
+  field("capacitor_candidates", "电容候选 (E24)", "").placeholder = "留空保持原值";
+  field("r_tol_pct", "R 容差 (±%)", 1, true);
+  field("c_tol_pct", "C 容差 (±%)", 5, true);
+  field("tolerance_pct", "全容差要求 (±%)", 3, true);
+  field("stop_hz", "扫频上限 (Hz)", 100000, true);
+  const confirm = check("load_confirmed", "yes", "已确认输出空载或上述等效纯阻负载", false);
+  const load = confirm.querySelector("input");
+  load.required = true;
+  const run = btn("运行仿真", "btn primary sm");
+  run.type = "submit";
+  const actions = el("div", undefined, "sim-bar");
+  actions.append(confirm, run);
+  form.append(actions);
+  const summary = el("summary", "子电路与参数");
+  setup.append(summary, form);
+  let options = [];
+  function selectBranch() {
+    const b = options[branches.selectedIndex];
+    if (!b) return;
+    fields.refs.value = b.r_ref + ", " + b.c_ref;
+    fields.locked_refs.value = b.c_ref;
+    for (const k of ["input_net", "output_net", "ground_net"]) fields[k].value = b[k];
+    fields.load_ohm.value = "";
+    const terminals = nodes => nodes.map(pair => pair.join(".")).join("、");
+    peers.textContent = "输入端 " + (terminals(b.external_input) || b.input_net) +
+      " · 输出外接 " + (terminals(b.external_load) || "无") + " · 请核对负载";
+    load.checked = false;
+  }
+  branches.addEventListener("change", selectBranch);
+  for (const key of ["refs", "input_net", "output_net", "ground_net", "load_ohm"]) {
+    fields[key].addEventListener("input", () => {
+      load.checked = false;
+      peers.textContent = "已手动调整边界，请重新确认输出负载。";
+    });
+  }
+  const statuses = { ok: "已完成", not_run: "未运行", timeout: "运行超时", failed: "失败",
+    out_of_range: "量程不足", stale: "已失效" };
+  function show(job) {
+    output.replaceChildren();
+    if (!job) return;
+    const request = job.request;
+    if (request) {
+      const idx = options.findIndex(o => request.refs.includes(o.r_ref) && request.refs.includes(o.c_ref));
+      branches.selectedIndex = idx;
+      if (idx >= 0) selectBranch();
+      for (const [key, input] of Object.entries(fields)) {
+        const v = key === "stop_hz" ? request.sweep.stop_hz : request[key];
+        input.value = Array.isArray(v) ? v.join(", ") : v ?? "";
+      }
+      load.checked = false;
+    }
+    setup.open = job.status !== "ok";
+    summary.textContent = "子电路与参数" + (job.spec ? " · " + job.spec.r_ref + " / " + job.spec.c_ref : "");
+    const status = el("div", undefined, "sim-bar");
+    status.append(badge(statuses[job.status] || "未知", job.status === "ok" ? "ok" : "bad"),
+      el("span", job.engine_info?.version?.split(" : ")[0] || "ngspice"));
+    if (job.result_url) status.append(simDownload("结果 JSON", job.result_url));
+    output.append(status);
+    if (job.status !== "ok") {
+      output.append(el("p", job.error || "任务没有可用数据。", "review-note bad"));
+      setup.before(output);
+      return;
+    }
+    setup.after(output);
+    const m = job.metrics, b = job.spec;
+    const line = el("div", undefined, "sim-reading");
+    line.append(el("strong", b.input_net + " → " + b.output_net),
+      el("span", b.r_ref + " " + simValue(b.r_ohm, "Ω") + " · " + b.c_ref + " " + simValue(b.c_f, "F")),
+      el("span", b.load_ohm === null ? "空载" : "负载 " + simValue(b.load_ohm, "Ω")));
+    output.append(line);
+    if (job.assessment) {
+      const a = job.assessment;
+      const verdict = el("div", undefined, "sim-bar");
+      verdict.append(el("span", "目标 " + request.target_hz + " Hz"), simPass("标称", a.nominal_pass),
+        simPass("全容差", a.tolerance_pass), el("span", simRange(a)));
+      output.append(verdict);
+    }
+    output.append(simChart(job.ac_curve, m, true, job.csv_links.ac_curve),
+      simChart(job.tran_curve, m, false, job.csv_links.tran_curve));
+    if (job.candidates.length) output.append(simCandidates(job, rev));
+    for (const row of job.excluded || []) {
+      output.append(el("p", "已剔除 " + simValue(row.r_ohm, "Ω") + " / " + simValue(row.c_f, "F") +
+        " · " + row.reason, "pane-note"));
+    }
+    if (job.message) output.append(el("p", job.message, "review-note warn"));
+  }
+  function refresh() {
+    history.hidden = !jobs.length;
+    history.replaceChildren(...jobs.map((job, i) => {
+      const date = new Date(Number(job.job_id.slice(0, 13)));
+      return new Option(date.toLocaleString() + " · " + statuses[job.status], String(i));
+    }));
+    show(jobs[0]);
+  }
+  history.addEventListener("change", () => show(jobs[history.selectedIndex]));
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const body = { rev: rev.rev, load_confirmed: load.checked };
+    for (const [k, input] of Object.entries(fields)) {
+      const value = input.value.trim();
+      if (["refs", "locked_refs", "candidates", "capacitor_candidates"].includes(k))
+        body[k] = value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+      else body[k] = input.type === "number" ? (value ? Number(value) : null) : value;
+    }
+    if (body.target_hz === null) {
+      body.candidates = [];
+      body.capacitor_candidates = [];
+    }
+    body.sweep = { stop_hz: body.stop_hz };
+    delete body.stop_hz;
+    history.disabled = run.disabled = true;
+    history.selectedIndex = -1;
+    paneStatus("");
+    setup.before(output);
+    output.replaceChildren(el("p", "正在运行本地 ngspice…", "review-note"));
+    try {
+      const job = await api(url + "/run", "POST", body);
+      if (!root.isConnected || job.rev !== rev.rev) return;
+      jobs.unshift(job);
+      refresh();
+      root.scrollIntoView({ block: "start" });
+    } catch (err) {
+      output.replaceChildren(el("p", err.message, "review-note bad"));
+    } finally {
+      history.disabled = run.disabled = false;
+    }
+  });
+  async function loadJobs() {
+    try {
+      const data = await api(url + "?rev=" + rev.rev);
+      if (!root.isConnected || data.rev !== rev.rev) return;
+      options = data.subcircuits;
+      branches.append(...options.map((b, i) => new Option(b.input_net + " → " + b.r_ref + " → " +
+        b.output_net + " → " + b.c_ref + " → " + b.ground_net, String(i))));
+      branches.hidden = !options.length;
+      if (options.length) selectBranch();
+      else peers.textContent = "未发现匹配支路。请手动指定，或用离线示例生成「RC 低通」。";
+      jobs.push(...data.jobs);
+      setup.open = !jobs.length;
+      refresh();
+    } catch (err) {
+      output.replaceChildren(el("p", err.message, "review-note bad"));
+    }
+  }
+  void loadJobs();
+  return root;
+}
+
+function simDownload(text, href) {
+  const link = el("a", text, "btn sm ghost");
+  link.href = href;
+  link.download = "";
+  return link;
+}
+function simValue(value, unit) {
+  const scales = unit === "Ω" ? [[1e6, "M"], [1e3, "k"], [1, ""]] :
+    [[1, ""], [1e-3, "m"], [1e-6, "µ"], [1e-9, "n"], [1e-12, "p"]];
+  const [scale, prefix] = scales.find(([s]) => value >= s) || scales.at(-1);
+  return Number((value / scale).toPrecision(5)) + " " + prefix + unit;
+}
+function simPass(label, ok) {
+  return badge(label + (ok ? "通过" : "未通过"), ok ? "ok" : "bad");
+}
+function simRange(a) {
+  return a.min_hz.toFixed(2) + "–" + a.max_hz.toFixed(2) + " Hz";
+}
+
+function simCandidates(job, rev) {
+  const panel = el("section", undefined, "sim-candidates");
+  const request = job.request;
+  panel.append(el("strong", "标准阻容筛选 · " + request.target_hz + " Hz"),
+    el("p", "标称 ±" + request.nominal_pct + "% · 全容差 ±" + request.tolerance_pct +
+      "%（R ±" + request.r_tol_pct + "%，C ±" + request.c_tol_pct + "%）", "pane-note"));
+  const table = el("table", undefined, "sim-table");
+  const header = table.createTHead().insertRow();
+  for (const column of ["候选值", "截止频率", "绝对 / 相对误差", "标称通过", "全容差范围与通过", "选择依据"])
+    header.append(el("th", column));
+  const body = table.createTBody();
+  const apply = btn("确认并创建改板候选 (v0.19)", "btn sm primary");
+  const cancel = btn("取消", "btn sm");
+  const note = el("p", undefined, "pane-note");
+  const current = session.accepted_revision === rev.rev;
+  let selected = null;
+  function select(index) {
+    selected = index;
+    for (const [i, row] of Array.from(body.rows).entries()) {
+      row.classList.toggle("selected", index === i);
+      row.querySelector("input").checked = index === i;
+    }
+    apply.disabled = cancel.disabled = index === null;
+    if (!current) note.textContent = "仅正式基准可创建调参候选。";
+    else if (index === null) note.textContent = "请选择一项单器件改动。";
+    else {
+      const row = job.candidates[index];
+      note.textContent = "仅改 " + Object.keys(row.changes)[0] + "，其余器件锁定。截止频率 " +
+        row.before.cutoff_hz.toFixed(2) + " → " + row.after.cutoff_hz.toFixed(2) + " Hz";
+    }
+  }
+  job.candidates.forEach((row, index) => {
+    const tr = body.insertRow();
+    const radio = el("input");
+    radio.type = "radio";
+    radio.name = "simulation-candidate";
+    const name = simValue(row.r_ohm, "Ω") + " / " + simValue(row.c_f, "F");
+    radio.setAttribute("aria-label", name);
+    radio.disabled = !current || Object.keys(row.changes).length !== 1;
+    radio.addEventListener("change", () => select(index));
+    const label = el("label");
+    label.append(radio, name);
+    tr.insertCell().append(label);
+    tr.insertCell().textContent = row.cutoff_hz.toFixed(2) + " Hz";
+    tr.insertCell().textContent = row.abs_error_hz.toFixed(2) + " Hz / " + row.rel_error_pct.toFixed(2) + "%";
+    tr.insertCell().append(simPass("标称", row.nominal_pass));
+    tr.insertCell().append(el("div", simRange(row)), simPass("全容差", row.tolerance_pass));
+    tr.insertCell().textContent = row.recommended ? "标称首选" : row.reason;
+    if (row.recommended && !radio.disabled) selected = index;
+  });
+  select(selected);
+  cancel.addEventListener("click", () => {
+    select(null);
+    note.textContent = "已取消调参，原版未变化。";
+  });
+  apply.addEventListener("click", async () => {
+    if (selected === null || deciding || pending) return;
+    const index = selected, row = job.candidates[index];
+    const ok = await confirmDialog("创建调参候选", note.textContent +
+      "。标称" + (row.nominal_pass ? "通过" : "未通过") + "，全容差" +
+      (row.tolerance_pass ? "通过" : "未通过") + "。保留原版，在新候选上复验。", "确认创建");
+    if (!ok || !panel.isConnected) return;
+    apply.disabled = true;
+    try {
+      await reviewAction("/simulation/apply", { rev: rev.rev, job_id: job.job_id,
+        candidate_index: index, confirmed: true }, null, "已创建改板候选并复验，请查看改版对照。");
+    } finally {
+      apply.disabled = selected === null;
+    }
+  });
+  const actions = el("div", undefined, "sim-actions");
+  actions.append(cancel, apply);
+  panel.append(table, note, actions);
+  return panel;
+}
+
+function simChart(rows, m, ac, link) {
+  const figure = el("figure", undefined, "sim-chart");
+  const head = el("figcaption", undefined, "sim-bar");
+  const title = ac ? "幅频特性" : "阶跃响应";
+  const label = ac ? "−3 dB · " + m.cutoff_hz.toFixed(2) + " Hz" : "63.2% · τ " +
+    (m.tau_s * 1000).toFixed(3) + " ms";
+  head.append(el("strong", title), el("span", label),
+    simDownload(ac ? "下载 AC CSV" : "下载瞬态 CSV", link));
+  const readout = el("output");
+  const hint = ac ? "对数频率轴 · 移动指针或按左右键读数" :
+    "虚线输入 · 实线输出 · 1 ms 时 " + m.v_at_1ms.toFixed(4) + " V";
+  readout.textContent = hint;
+  function shape(tag, attrs, text) {
+    const node = document.createElementNS(SVGNS, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  const svg = shape("svg", { viewBox: "0 0 460 209", tabindex: 0, role: "img",
+    "aria-label": title + "，" + label + "。左右键查看采样值。" });
+  const xValue = r => ac ? Math.log10(r.freq_hz) : r.time_s * 1000;
+  const yValue = r => ac ? r.mag_db : r.v_out_v;
+  const x0 = ac ? xValue(rows[0]) : 0, x1 = xValue(rows.at(-1));
+  const y0 = ac ? Math.floor(Math.min(...rows.map(yValue)) / 10) * 10 : 0;
+  const y1 = ac ? Math.ceil(Math.max(...rows.map(yValue)) / 10) * 10 :
+    Math.max(...rows.map(r => Math.max(r.v_in_v, r.v_out_v)));
+  const x = v => 51 + (v - x0) / (x1 - x0) * 389;
+  const y = v => 23 + (y1 - v) / (y1 - y0) * 149;
+  const compact = v => String(Number(v.toPrecision(3)));
+  const ticks = ac ? Math.min(5, Math.ceil(x1 - x0)) : 5;
+  for (let i = 0; i <= ticks; i++) {
+    const v = x0 + (x1 - x0) * (i / ticks);
+    const f = ac ? 10 ** v : v;
+    svg.append(shape("line", { x1: x(v), x2: x(v), y1: 23, y2: 172 }),
+      shape("text", { x: x(v), y: 189, "text-anchor": "middle" },
+        f >= 1000 ? compact(f / 1000) + "k" : compact(f)));
+  }
+  for (let i = 0; i <= 4; i++) {
+    const v = y0 + (y1 - y0) * i / 4;
+    svg.append(shape("line", { x1: 51, x2: 440, y1: y(v), y2: y(v) }),
+      shape("text", { x: 43, y: y(v) + 4, "text-anchor": "end" }, compact(v)));
+  }
+  svg.append(shape("text", { x: 4, y: 13 }, ac ? "增益 dB" : "电压 V"),
+    shape("text", { x: 245, y: 206, "text-anchor": "middle" }, ac ? "频率 Hz" : "时间 ms"));
+  function trace(value, cls) {
+    const points = rows.map(r => x(xValue(r)).toFixed(3) + "," + y(value(r)).toFixed(3));
+    svg.append(shape("polyline", { class: cls, points: points.join(" "), fill: "none" }));
+  }
+  if (!ac) trace(r => r.v_in_v, "sim-input");
+  trace(yValue, "sim-trace");
+  const cx = x(ac ? Math.log10(m.cutoff_hz) : (m.step_start_s + m.tau_s) * 1000);
+  const cy = y(ac ? m.cutoff_db : m.tau_v);
+  svg.append(shape("line", { x1: cx, x2: cx, y1: cy, y2: 172, "stroke-dasharray": "4 3", class: "sim-mark" }),
+    shape("circle", { cx, cy, r: 4.5, class: "sim-point" }),
+    shape("text", { x: cx + (cx > 170 ? -9 : 9), y: cy + (cx > 170 && !ac && cy > 54 ? -12 : 25),
+      class: "sim-label", "text-anchor": cx > 170 ? "end" : "start" }, label));
+  const cursor = shape("circle", { r: 4, visibility: "hidden" });
+  svg.append(cursor);
+  let index = rows.findIndex(r => x(xValue(r)) >= cx);
+  function inspect(i) {
+    index = Math.max(0, Math.min(i, rows.length - 1));
+    const r = rows[index];
+    cursor.setAttribute("cx", x(xValue(r)));
+    cursor.setAttribute("cy", y(yValue(r)));
+    cursor.setAttribute("visibility", "visible");
+    readout.textContent = ac ? compact(r.freq_hz) + " Hz · " + r.mag_db.toFixed(3) + " dB · " +
+      r.phase_deg.toFixed(2) + "°" : (r.time_s * 1000).toFixed(4) + " ms · 输入 " +
+      r.v_in_v.toFixed(3) + " V · 输出 " + r.v_out_v.toFixed(4) + " V";
+  }
+  svg.addEventListener("pointermove", e => {
+    const px = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse()).x;
+    let lo = 0, hi = rows.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (x(xValue(rows[mid])) < px) lo = mid + 1;
+      else hi = mid;
+    }
+    inspect(lo && px - x(xValue(rows[lo-1])) < x(xValue(rows[lo])) - px ? lo - 1 : lo);
+  });
+  svg.addEventListener("keydown", e => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      inspect(index + (e.key === "ArrowLeft" ? -1 : 1));
+    }
+  });
+  svg.addEventListener("pointerleave", () => {
+    cursor.setAttribute("visibility", "hidden");
+    readout.textContent = hint;
+  });
+  figure.append(head, svg, readout);
+  return figure;
+}
+
 /* v0.20 • read-only preview until an explicit generation or build request. */
 function firmwareContent(rev) {
   const root = el("section", undefined, "firmware-view");
@@ -2931,7 +3315,11 @@ async function reviewAction(path, body, rev, message) {
     paneRev = rev ?? updated.revision;
     if (path === "/rollback") paneTab = "pcb";
     syncChrome();
-    paneStatus(message, "ok");
+    if (path === "/simulation/apply" && updated.simulation?.status !== "ok") {
+      paneStatus(updated.simulation?.error || "候选未通过范围核对，请查看改版对照。", "bad");
+    } else {
+      paneStatus(message, "ok");
+    }
     void loadRuns();
   } catch (err) {
     if (sessionId !== sid) return;
@@ -3040,12 +3428,13 @@ function reviewPanel(diff) {
   }
   recheck.addEventListener("click", () => recheckWith(policy.value));
   policyLine.append(el("span", "策略重核"), policy, recheck);
-  if (!stale) box.append(policyLine);
+  const valueOnly = rev.change_plan.rules.some(r => r.kind === "set_passive_value");
+  if (!stale && !valueOnly) box.append(policyLine);
   const actions = el("div", undefined, "review-line plan-actions");
   const reject = btn("拒绝此候选", "btn sm ghost");
   reject.addEventListener("click", () => reviewAction(prefix + "/reject", {}, rev.rev, "已拒绝候选 v" + rev.rev + "，基准未变。"));
   actions.append(reject);
-  if (!stale && policy.value === "strict_lock") {
+  if (!stale && !valueOnly && policy.value === "strict_lock") {
     const relax = btn("放宽锁定并重核", "btn sm");
     relax.addEventListener("click", () => recheckWith("notify_on_move"));
     actions.append(relax);

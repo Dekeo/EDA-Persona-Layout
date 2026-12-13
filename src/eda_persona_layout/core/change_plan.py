@@ -375,6 +375,55 @@ def draft_change_plan(
     )
 
 
+def value_change_plan(base: RevisionInputs, ref: str, value: str, *, companion: str) -> ChangePlan:
+    """The scope is structured and cannot be expanded by words in a part name or value."""
+    old = base.design.get_component(ref).value
+    instruction = f"仅将 {ref} 标称值从 {old} 改为 {value}"
+    rules = [
+        ChangeRule(
+            rule_id="value",
+            category="must_do",
+            severity="hard",
+            kind="set_passive_value",
+            target=ref,
+            params={"old": old, "new": value},
+        ),
+        ChangeRule(
+            rule_id="companion",
+            category="must_not_change",
+            severity="hard",
+            kind="lock_component_pose",
+            target=companion,
+            params=pose(base.design.get_component(companion)),
+        ),
+        *[
+            ChangeRule(rule_id=k, category="must_not_change", severity="hard", kind=k, target="*")
+            for k in (
+                "no_added_components",
+                "no_removed_components",
+                "preserve_endpoints",
+                "preserve_board_size",
+            )
+        ],
+        ChangeRule(
+            rule_id="poses",
+            category="must_not_change",
+            severity="hard",
+            kind="other_components_policy",
+            target="*",
+            params={"policy": "strict_lock"},
+        ),
+    ]
+    return ChangePlan(
+        base_rev=base.rev,
+        base_hash=base.input_hash,
+        instruction=instruction,
+        plan_id=digest([base.input_hash, base.rev, instruction, [r.model_dump() for r in rules]]),
+        other_parts_policy="strict_lock",
+        rules=rules,
+    )
+
+
 def _angle_delta(a, b):
     return round(abs((a - b + 180) % 360 - 180), 12)
 
@@ -430,6 +479,20 @@ def _cutout_check(part, design, enclosure, edge):
 def _evaluate(rule, plan, diff, design, base, enclosure):
     params, ref, kind = rule.params, rule.target, rule.kind
     part = design.get_component(ref)
+    if kind == "set_passive_value":
+        expected = base.model_copy(deep=True)
+        expected.get_component(ref).value = params["new"]
+        modified = diff.components["modified"]
+        ok = (
+            modified == [{"ref": ref, "changes": {"value": params}}]
+            and expected.model_dump() == design.model_dump()
+        )
+        return (
+            ok,
+            f"仅改标称值 {params['old']} → {params['new']}，锁定其余器件",
+            "仅目标值变化" if ok else "有额外变化或标称值不符",
+            {"modified": modified},
+        )
     if kind in ("no_added_components", "no_removed_components"):
         added = kind == "no_added_components"
         refs = diff.added if added else diff.removed
@@ -677,7 +740,9 @@ def check_plan(
         hard_failures=failures,
         soft_warnings=warnings,
         evaluations=evaluations,
-        routing_disclosure="本次已整板重布，未锁定其他区域铜线，请复核走线和 DRC。",
+        routing_disclosure="仅调整标称值，未重布。请复核物料型号和 DRC。"
+        if any(r.kind == "set_passive_value" for r in plan.rules)
+        else "本次已整板重布，未锁定其他区域铜线，请复核走线和 DRC。",
         native_reverified=native_delivery is not None,
     )
 

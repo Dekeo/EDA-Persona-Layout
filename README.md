@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.20.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.21.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -24,6 +24,23 @@
 所以 **EDA-Persona & Layout** 换了一个思路：**把大模型擅长的语义规划、习惯抽象与交叉审查，和立创真实器件库 + 确定性 Python 几何/物理求解器拆开**。你既可以从一句话“许愿”并在多轮对话里持续改板，生成带真实 LCSC 料号的原理图、物理与结构友好 PCB 布局及结构接口清单，也可以把已有的 `.eprj3` 工程丢进来按自己的习惯重构原理图、优化 PCB 布局或做电气与结构排查。
 
 ---
+
+## v0.21 单极点 RC 仿真
+
+启动工作台前，将本机 ngspice 控制台程序加入 `PATH`，或将 `NGSPICE_PATH` 设为可执行文件的完整路径。Windows 发行包若同时提供两个程序，优先使用 `ngspice_con.exe`。仿真只运行固定的理想阻容和电压源模板，不接受自定义脚本。仅验证选定支路，不能由此判断整板稳定性或 EMC。
+
+1. 在工作台用离线 Mock 生成「单极点 RC 低通」，打开预览中的「仿真」。确认输入、输出、参考地与输出负载。留空表示空载，纯阻负载以 Ω 填写。
+2. 锁定 C1，目标设为 100 Hz，运行 15k、16k、18k 三个候选。图上可移动指针或用左右键逐点读数。留空目标频率可只测量原支路。
+3. 16 kΩ 配 100 nF 的标称截止频率约为 99.47 Hz，符合 ±1% 要求。R ±1%、C ±5% 的四个极限组合约覆盖 93.80–105.76 Hz，**不满足全容差 ±3%**。两项判定分别显示。
+4. 从正式基准确认一项单器件改动会创建待审版本并重新测量。在「改版对照」核对差异后再决定是否接受。原有布局和布线保持不变，若器件已绑定料号，交付前还须核对实际料号和 DRC。
+
+命令行可用仓库中的快照独立试跑。默认写入版本目录下的 `simulation/<job_id>/`，指定 `--out` 后写入该目录下的独立任务文件夹。
+
+```powershell
+.\.venv\Scripts\eda-persona.exe simulate-rc tests/fixtures/v21 --refs R1,C1 --input IN --output OUT --lock C1 --target-hz 100 --candidates 15k,16k,18k --out outputs/rc
+```
+
+候选为 E24 标准值，电容使用 `--capacitor-candidates 150nF,160nF,180nF`。存在外接负载时需要 `--load-confirmed` 确认，可同时给出 `--load-ohm`。每个任务单独保存参数、网表、原始日志和测量结果。缺引擎、超时、数据无效或量程不足时，查看本次 `result.json` 的诊断并重新运行。
 
 ## v0.20 固件核对
 

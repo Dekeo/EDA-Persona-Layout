@@ -332,7 +332,16 @@ class ReviewSession:
         else:
             self.save()
 
+    def publish_candidate(self, plan, report):
+        """Publish a checked candidate without changing the accepted baseline."""
+        self.index.latest_revision = report.target_rev
+        self.update_meta(plan.base_rev, status="accepted")
+        self.append_report(plan, report)
+
     def publish(self, rev, result, plan, *, legacy=False):
+        if result.ok and plan and not legacy:
+            self.publish_candidate(plan, result.plan_check)
+            return
         self.index.latest_revision = rev
         if plan and not legacy:
             self.update_meta(plan.base_rev, status="accepted")
@@ -392,6 +401,17 @@ class ReviewSession:
             self.record(rev, "rejected", reason=reason, plan=plan, report=last)
             return
         base = self.base(body)
+        if (
+            action == "recheck"
+            and any(r.kind == "set_passive_value" for r in plan.rules)
+            and (
+                body.get("rebase")
+                or body.get("other_parts_policy", "strict_lock") != "strict_lock"
+                or "change_plan" in body
+                or "rules" in body
+            )
+        ):
+            raise ReviewError("plan_conflict", "仿真调参范围已锁定，基准变化后请重新仿真。")
         if action == "recheck" and body.get("rebase") is True:
             plan = self.preview(
                 {
