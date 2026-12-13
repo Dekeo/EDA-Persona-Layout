@@ -6,7 +6,7 @@ v0.23.0 · Python 3.11+ · [MIT](LICENSE) · #嘉立创EDA AI生态热身赛
 
 从一句话生成 `.eprj3` 工程，或从旧工程提取连线、命名和封装偏好。你可以让不同模型分工规划和审查电路，由本地算法计算器件位置、布线与间距，再对照两个版本决定是否接受改动。
 
-[快速开始](#快速开始) · [生成示例](#生成一块-555-呼吸灯板) · [已有工程](#按自己的习惯重排) · [六个验收案例](#运行验收案例) · [进阶指南](docs/workflows.md)
+[快速开始](#快速开始) · [生成示例](#生成一块-555-呼吸灯板) · [已有工程](#按自己的习惯重排) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
 
 ## 快速开始
 
@@ -117,24 +117,7 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 
 要尝试原生建图，先停止工作台，在当前 PowerShell 执行 `Remove-Item Env:EDA_PERSONA_OFFLINE_ONLY -ErrorAction SilentlyContinue` 后重新启动。客户端处于全离线模式时，原生建图会尝试切到半离线。**这个切换影响该客户端的全部窗口，重启后仍生效。** 如需复用本地器件库，见[客户端与模型配置](docs/workflows.md#客户端与模型配置)。
 
-## 运行验收案例
-
-```powershell
-& $eda run-cases --provider mock --out .\outputs\cases
-```
-
-预期输出 `6/6 passed`。在 `outputs/cases/suite_report.json` 查看逐案指标。检测到客户端时还会校验官方格式，未安装或加 `--skip-official-validate` 时该列显示 `SKIP`。只跑一案可加 `--case case01_555_breathing_led`。
-
-| 案例 ID | 通过条件摘要 |
-| --- | --- |
-| `case01_555_breathing_led` | 生成 555 充电板和结构清单，无重叠、无标题栏侵入 |
-| `case02_stm32_style_transfer` | 两种原理图风格可辨识，重排前后网表等价 |
-| `case03_buck_control_placement` | 控制板飞线长度降低至少 25%，接口聚合在至多两条边 |
-| `edge01_small_enclosure_conflict` | 过小板框触发预期阻断码 `2`，允许双面回退的样例无重叠。案例本身通过时返回 `0` |
-| `edge02_sparse_profile_fallback` | 残缺风格和工程能回退，报告列出警告与回退字段 |
-| `edge03_critic_self_heal` | 发现注入的电气和布局问题，修复后回读复检 |
-
-### 开发检查
+## 开发检查
 
 ```powershell
 .\.venv\Scripts\pytest.exe -q
