@@ -1,6 +1,7 @@
 """Command-line entry points for offline EasyEDA Pro projects."""
 
 import os
+import re
 import subprocess
 import sys
 import webbrowser
@@ -27,6 +28,7 @@ from .core.models import (
     Role,
     WireSegment,
 )
+from .core.revision_diff import compare_revisions, load_revision_inputs
 from .critic.critic import CriticReport, DesignCritic
 from .eda.cli_bridge import LcedaCliBridge
 from .eda.eprj3 import Eprj3IO
@@ -62,6 +64,36 @@ from .skill_install import install_skill
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
+
+
+@app.command("diff-revisions")
+def diff_revisions(
+    base_dir: Path,
+    target_dir: Path,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+) -> None:
+    """Compare two revision directories without editing either. Print JSON or write --out."""
+
+    def inputs(folder, other, default):
+        # A legacy session root is v1 even when it is the second CLI argument.
+        match = re.match(r"rev_?([1-9][0-9]*)(?:_|$)", folder.name)
+        rev = int(match[1]) if match else (1 if other.parent == folder else default)
+        return load_revision_inputs(folder, rev, direct=True)
+
+    try:
+        base, target = base_dir.resolve(), target_dir.resolve()
+        report = compare_revisions(inputs(base, target, 1), inputs(target, base, 2))
+        if out is None:
+            typer.echo(report.model_dump_json(indent=2))
+            return
+        if any(out.resolve().is_relative_to(p) for p in (base, target)) or (
+            out.exists() and out.stat().st_nlink > 1
+        ):
+            raise ValueError("--out must be separate from both revision directories")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("export-mfg")

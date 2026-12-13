@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.16 — local console.
+/* EDA Persona Studio v0.18 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -914,6 +914,7 @@ function paneShown() {
 }
 function setPaneOpen(open) {
   paneOpen = open;
+  if (!open) resetDiffState();
   if (!narrowPane()) {
     panePref = open;
     try {
@@ -988,6 +989,7 @@ function deliveryWarning(rev) {
 }
 
 function renderPane() {
+  syncDiffSession();
   const revs = session?.revisions || [];
   if (!revs.some((r) => r.rev === paneRev)) paneRev = revs.at(-1)?.rev ?? null;
   const sel = $("pane-rev");
@@ -1005,6 +1007,7 @@ function renderPane() {
   );
   sel.value = String(paneRev);
   sel.disabled = revs.length < 2;
+  syncCompareButton();
   const rev = revisionOf(paneRev);
   const warning = deliveryWarning(rev);
   $("pane-warning").textContent = warning;
@@ -1030,11 +1033,20 @@ function renderPane() {
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on));
   });
-  $("pane-body").replaceChildren(...paneContent(rev));
-  $("pane-body").scrollTop = 0;
-  $("pane-foot").textContent = rev
-    ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
-    : "";
+  const nodes = paneContent(rev);
+  const body = $("pane-body");
+  // The diff view is a persistent subtree: keep it (and its scroll position) across re-renders.
+  if (body.childNodes.length !== nodes.length || nodes.some((n, i) => body.childNodes[i] !== n)) {
+    body.replaceChildren(...nodes);
+    body.scrollTop = 0;
+  }
+  if (paneTab !== "diff") $("preview-pane").classList.remove("diff-wide");
+  $("pane-foot").textContent =
+    paneTab === "diff" && diffState.base != null
+      ? "只读对照 v" + diffState.base + " → v" + diffState.target + " · 不会改动或接受任何版本"
+      : rev
+        ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
+        : "";
   $("pane-foot").title = rev?.output_dir || "";
 }
 const PANE_IMAGES = {
@@ -1044,6 +1056,7 @@ const PANE_IMAGES = {
 };
 function paneContent(rev) {
   if (!rev) return [el("p", "该会话暂无可预览的工程版本。", "pane-empty")];
+  if (paneTab === "diff") return [diffContent()];
   if (paneTab === "enclosure" && rev.delivery?.include_enclosure === false)
     return [el("p", "当前为裸板 Demo 模式（未启用外壳装配约束）", "pane-note")];
   if (paneTab in PANE_IMAGES) {
@@ -1200,6 +1213,948 @@ function filesContent(rev) {
   return nodes;
 }
 
+/* ------------------------------------------------------------------ v0.18 revision diff (read-only) */
+// Read-only by design: nothing here writes, accepts or rolls back a revision.
+const DIFF_VIEWS = [
+  ["pcb", "pcb_preview", "PCB 布局"],
+  ["sch", "sch_preview", "原理图"],
+  ["enclosure", "enclosure_preview", "结构约束"],
+];
+const DIFF_REF_ATTRS = ["data-designator", "data-cutout", "data-window", "data-boss"];
+const DIFF_REF_SELECTOR = DIFF_REF_ATTRS.map((a) => "[" + a + "]").join(",");
+const RECHECK_LABELS = {
+  netlist_erc: "网表/ERC",
+  schematic_review: "原理图复核",
+  pcb_layout_drc: "PCB 布局/DRC",
+  enclosure_cutouts: "侧孔开孔",
+  gerber_pnp: "Gerber/贴片",
+  bom_cost: "BOM/成本",
+};
+const STRUCTURE_LABELS = { side_cutouts: "侧孔", top_windows: "顶窗", mounting_bosses: "孔柱" };
+const STRUCTURE_STATUS = {
+  compared: ["已比对", "ok"],
+  not_applicable: ["裸板不适用", "muted"],
+  mode_changed: ["装配模式变化", "warn"],
+  missing_input: ["缺结构清单未核对", "warn"],
+};
+const FIELD_LABELS = {
+  lcsc_part: "料号",
+  lcsc_status: "料号状态",
+  value: "取值",
+  package: "封装",
+  role: "角色",
+  name: "名称",
+  assembly: "装配",
+  edge: "板边",
+  kind: "类型",
+};
+const SVG_DROP = new Set([
+  "script",
+  "foreignobject",
+  "iframe",
+  "embed",
+  "object",
+  "audio",
+  "video",
+  "canvas",
+  "set",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "handler",
+  "listener",
+]);
+
+let diffSeq = 0;
+function freshDiffState(sessionKey = null) {
+  return {
+    sessionKey,
+    base: null,
+    target: null,
+    key: "",
+    data: null,
+    error: null,
+    loading: false,
+    view: "pcb",
+    selectedDiffRef: null,
+    wide: false,
+    svgCache: new Map(),
+    figSeq: 0,
+    figs: [],
+    rows: [],
+    refs: new Set(),
+    root: null,
+    ui: null,
+  };
+}
+let diffState = freshDiffState();
+function resetDiffState() {
+  diffSeq++;
+  $("preview-pane").classList.remove("diff-wide");
+  diffState = freshDiffState();
+}
+function syncDiffSession() {
+  const key = session?.id ?? null;
+  if (diffState.sessionKey !== key) {
+    resetDiffState();
+    diffState.sessionKey = key;
+  }
+}
+function sortedRevs() {
+  return (session?.revisions || []).slice().sort((a, b) => a.rev - b.rev);
+}
+function previousRevision(rev) {
+  const earlier = sortedRevs().filter((r) => r.rev < rev);
+  return (earlier.filter((r) => r.ok).at(-1) || earlier.at(-1))?.rev ?? null;
+}
+function ensureDiffSelection() {
+  const revs = sortedRevs().map((r) => r.rev);
+  const has = (v) => revs.includes(v);
+  if (has(diffState.base) && has(diffState.target)) return true;
+  if (revs.length < 2) return false;
+  let target = has(paneRev) ? paneRev : revs.at(-1);
+  let base = previousRevision(target);
+  if (base == null) {
+    target = revs.at(-1);
+    base = previousRevision(target);
+  }
+  diffState.base = base;
+  diffState.target = target;
+  diffState.key = "";
+  return base != null;
+}
+function setDiffPair(base, target) {
+  if (diffState.base === base && diffState.target === target) return;
+  diffState.base = base;
+  diffState.target = target;
+  diffState.key = "";
+}
+function syncCompareButton() {
+  const b = $("pane-compare-prev");
+  const enough = (session?.revisions || []).length >= 2;
+  const prev = enough && paneRev != null ? previousRevision(paneRev) : null;
+  b.disabled = prev == null;
+  b.title = !enough
+    ? "需至少 2 个版本才可对比"
+    : prev == null
+      ? "v" + paneRev + " 之前没有可对比的版本"
+      : "对比 v" + prev + " → v" + paneRev + "（只读）";
+}
+$("pane-compare-prev").onclick = () => {
+  const base = paneRev == null ? null : previousRevision(paneRev);
+  if (base == null) return;
+  setDiffPair(base, paneRev);
+  paneTab = "diff";
+  renderPane();
+};
+const diffWideAllowed = () => window.innerWidth > 1200 && !narrowPane();
+function syncDiffWide() {
+  const allowed = diffWideAllowed();
+  const on = paneShown() && paneTab === "diff" && diffState.wide && allowed;
+  $("preview-pane").classList.toggle("diff-wide", on);
+  const b = diffState.ui?.wide;
+  if (!b) return;
+  b.hidden = !allowed;
+  b.textContent = on ? "收窄" : "宽屏对照";
+  b.setAttribute("aria-pressed", String(on));
+  b.title = on ? "恢复拖拽设定的面板宽度" : "临时拉宽预览面板，便于左右双图对照";
+}
+
+/* number / text formatting */
+function fmtNum(v, digits = 1) {
+  const n = Number(v);
+  return v == null || !Number.isFinite(n) ? "—" : n.toFixed(digits);
+}
+function fmtSigned(v, digits = 1) {
+  const n = Number(v);
+  if (v == null || !Number.isFinite(n)) return "—";
+  const s = n.toFixed(digits);
+  if (Number(s) === 0) return (0).toFixed(digits);
+  return n > 0 ? "+" + s : s;
+}
+function fmtValue(v) {
+  if (v == null) return "—";
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : String(Math.round(v * 1000) / 1000);
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+function revLabel(r) {
+  return "v" + r.rev + " · " + (r.rev === session?.revision ? "最新" : r.ok ? "成功" : "未通过");
+}
+function fillRevSelect(sel, value) {
+  sel.replaceChildren(
+    ...sortedRevs()
+      .reverse()
+      .map((r) => new Option(revLabel(r), String(r.rev))),
+  );
+  if (value != null) sel.value = String(value);
+}
+
+/* ---- shell: built once per session, kept across renderPane() calls */
+function buildDiffRoot() {
+  const root = el("section", undefined, "diff-view");
+  root.setAttribute("aria-label", "改版对照（只读）");
+  const head = el("div", undefined, "diff-head");
+  const baseSel = el("select", undefined, "pane-rev");
+  baseSel.setAttribute("aria-label", "基准版");
+  const targetSel = el("select", undefined, "pane-rev");
+  targetSel.setAttribute("aria-label", "候选版");
+  const baseLab = el("label", undefined, "diff-pick");
+  baseLab.append(el("span", "基准版"), baseSel);
+  const targetLab = el("label", undefined, "diff-pick");
+  targetLab.append(el("span", "候选版"), targetSel);
+  const swap = btn("⇄ 调换", "btn xs");
+  swap.title = "调换基准版与候选版";
+  const wide = btn("宽屏对照", "btn xs ghost");
+  const exportLink = el("a", undefined, "btn xs disabled");
+  exportLink.append(icon("download"), document.createTextNode("导出 JSON"));
+  exportLink.setAttribute("aria-disabled", "true");
+  head.append(baseLab, swap, targetLab, el("span", undefined, "spacer"), wide, exportLink);
+  const body = el("div", undefined, "diff-main");
+  root.append(head, body);
+
+  baseSel.onchange = () => {
+    setDiffPair(Number(baseSel.value), diffState.target);
+    renderPane();
+  };
+  targetSel.onchange = () => {
+    setDiffPair(diffState.base, Number(targetSel.value));
+    renderPane();
+  };
+  swap.onclick = () => {
+    setDiffPair(diffState.target, diffState.base);
+    renderPane();
+  };
+  wide.onclick = () => {
+    diffState.wide = !$("preview-pane").classList.contains("diff-wide");
+    syncDiffWide();
+  };
+  diffState.root = root;
+  diffState.ui = { baseSel, targetSel, swap, wide, exportLink, body };
+}
+function diffContent() {
+  if (!diffState.root) buildDiffRoot();
+  const ui = diffState.ui;
+  const ready = ensureDiffSelection();
+  fillRevSelect(ui.baseSel, diffState.base);
+  fillRevSelect(ui.targetSel, diffState.target);
+  ui.baseSel.disabled = ui.targetSel.disabled = ui.swap.disabled = !ready;
+  syncDiffWide();
+  if (!ready) {
+    diffState.key = "";
+    setDiffExport(null);
+    ui.body.replaceChildren(
+      el("p", "需至少 2 个版本才可对比。继续对话改板生成新版本后，可在这里只读查看两版差异。", "pane-empty"),
+    );
+    return diffState.root;
+  }
+  if (diffState.key !== diffState.base + ":" + diffState.target) loadDiff();
+  return diffState.root;
+}
+function setDiffExport(data, base, target) {
+  const a = diffState.ui.exportLink;
+  if (data?.download_url) {
+    a.href = data.download_url;
+    a.download = "revision_diff_v" + base + "_to_v" + target + ".json";
+    a.title = "下载只读对照报告 JSON";
+    a.classList.remove("disabled");
+    a.removeAttribute("aria-disabled");
+  } else {
+    a.removeAttribute("href");
+    a.removeAttribute("download");
+    a.title = "对照结果就绪后可导出";
+    a.classList.add("disabled");
+    a.setAttribute("aria-disabled", "true");
+  }
+}
+async function loadDiff() {
+  const state = diffState;
+  const seq = ++diffSeq;
+  const { base, target } = state;
+  state.key = base + ":" + target;
+  state.loading = true;
+  state.error = null;
+  state.data = null;
+  renderDiffBody();
+  let data = null,
+    error = null;
+  try {
+    data = await api(
+      "/api/runs/" +
+        encodeURIComponent(session.id) +
+        "/diff?base=" +
+        encodeURIComponent(base) +
+        "&target=" +
+        encodeURIComponent(target),
+    );
+    if (!data || typeof data.diff !== "object" || data.diff === null) throw Error("对照接口返回格式异常");
+  } catch (e) {
+    error = e.message || "对照请求失败";
+  }
+  // A newer request (or another session) superseded this one: drop the stale response.
+  if (seq !== diffSeq || state !== diffState) return;
+  state.loading = false;
+  state.data = data;
+  state.error = error;
+  renderDiffBody();
+}
+function retryDiff() {
+  diffState.key = "";
+  renderPane();
+}
+
+/* ---- body */
+function renderDiffBody() {
+  const s = diffState,
+    ui = s.ui;
+  s.rows = [];
+  s.refs = new Set();
+  s.figs = [];
+  s.figSeq++;
+  if (s.loading) {
+    setDiffExport(null);
+    const p = el("p", "正在比对 v" + s.base + " → v" + s.target + " …", "pane-empty diff-loading");
+    p.setAttribute("role", "status");
+    ui.body.replaceChildren(p);
+    return;
+  }
+  if (s.error) {
+    setDiffExport(null);
+    ui.body.replaceChildren(diffErrorBox(s.error));
+    return;
+  }
+  const d = s.data.diff;
+  setDiffExport(s.data, d.base_rev, d.target_rev);
+  const nodes = [diffAlerts(d), diffKpis(d), diffRechecks(d), diffViewer(), diffDetails(d)];
+  ui.body.replaceChildren(...nodes.filter(Boolean));
+  syncDiffRows();
+  loadDiffFigures();
+}
+function diffErrorBox(message) {
+  const box = el("div", undefined, "diff-alert bad");
+  box.setAttribute("role", "alert");
+  const text = el("div", undefined, "diff-alert-text");
+  text.append(el("strong", "对照失败"), el("p", message));
+  const retry = btn("重试", "btn xs");
+  retry.onclick = retryDiff;
+  box.append(text, retry);
+  return box;
+}
+function diffAlerts(d) {
+  const missing = d.missing_inputs || [];
+  const warnings = d.integrity_warnings || [];
+  if (!missing.length && !warnings.length) return null;
+  const stale = warnings.filter((w) => /^cached_diff_invalidated|diff_cache_unwritable/.test(w));
+  const bad = stale.length > 0;
+  const box = el("div", undefined, "diff-alert " + (bad ? "bad" : "warn"));
+  box.setAttribute("role", "status");
+  const text = el("div", undefined, "diff-alert-text");
+  const parts = [];
+  if (missing.length) parts.push("缺少 " + missing.length + " 项输入，相关维度未核对");
+  if (stale.length) parts.push("缓存对照已失效并按当前文件重算");
+  if (warnings.length > stale.length) parts.push(warnings.length - stale.length + " 条完整性提示");
+  text.append(el("strong", parts.join(" · ")));
+  const more = el("details", undefined, "diff-alert-more");
+  more.append(el("summary", "查看原因"));
+  const list = el("ul", undefined, "mono");
+  for (const m of missing) list.append(el("li", "missing_input: " + m));
+  for (const w of warnings) list.append(el("li", w));
+  more.append(list);
+  text.append(more);
+  const retry = btn("重试", "btn xs");
+  retry.onclick = retryDiff;
+  box.append(text, retry);
+  return box;
+}
+function diffKpi(label, value, sub, tone) {
+  const card = el("div", undefined, "diff-kpi" + (tone ? " " + tone : ""));
+  card.append(el("div", label, "kpi-label"), el("div", value, "diff-kpi-value mono"));
+  if (sub) card.append(el("div", sub, "diff-kpi-sub"));
+  return card;
+}
+function diffKpis(d) {
+  const c = d.summary_counts || {};
+  const comp = c.added + c.removed + c.modified;
+  const ends = c.endpoints_added + c.endpoints_removed;
+  const st = d.structure || {};
+  const lay = d.layout || {};
+  const box = el("div", undefined, "diff-kpis");
+  box.append(
+    diffKpi(
+      "器件变化",
+      "+" + c.added + " / -" + c.removed + " / ~" + c.modified,
+      comp ? "新增 / 移除 / 属性" : "器件清单一致",
+      comp ? "warn" : "",
+    ),
+    diffKpi(
+      "电气端点",
+      "+" + c.endpoints_added + " / -" + c.endpoints_removed,
+      "网络数 " + (d.electrical?.base_net_count ?? "—") + " → " + (d.electrical?.target_net_count ?? "—"),
+      ends ? "warn" : "",
+    ),
+    diffKpi("位姿移动", d.moved_count + " 项", d.moved_count ? "需确认（不判违规）" : "位姿一致", d.moved_count ? "accent" : ""),
+  );
+  let structValue, structSub;
+  if (st.status === "compared") {
+    const sideAdded = c.side_cutouts_added || 0;
+    const sideRemoved = c.side_cutouts_removed || 0;
+    structValue = "侧孔 +" + sideAdded + (sideRemoved ? " / -" + sideRemoved : "") + " / 换边 " + (c.edge_changes || 0);
+  } else {
+    structValue = (STRUCTURE_STATUS[st.status] || [st.status || "—"])[0];
+  }
+  const boardSame = !lay.delta_width_mm && !lay.delta_height_mm && !lay.origin_shift;
+  structSub = boardSame ? "板框未变" : "板框 " + fmtSigned(lay.delta_width_mm) + " × " + fmtSigned(lay.delta_height_mm) + " mm";
+  const structTone =
+    !boardSame || c.edge_changes || st.status === "mode_changed" || st.status === "missing_input" ? "warn" : "";
+  box.append(diffKpi("板框与结构", structValue, structSub, structTone));
+  return box;
+}
+function diffRechecks(d) {
+  const row = el("div", undefined, "diff-rechecks");
+  row.append(el("span", "建议重做的检查：", "diff-rechecks-label"));
+  const checks = d.recommended_rechecks || [];
+  if (!checks.length) row.append(el("span", "无（两版证据一致）", "muted small"));
+  for (const item of checks) {
+    const chip = el("span", RECHECK_LABELS[item.check] || item.check, "diff-chip");
+    chip.title = item.reason || "";
+    row.append(chip);
+  }
+  return row;
+}
+
+/* ---- side-by-side figures */
+function diffViewer() {
+  const s = diffState;
+  const d = s.data.diff;
+  const wrap = el("div", undefined, "diff-viewer");
+  const bar = el("div", undefined, "diff-viewbar");
+  const seg = el("div", undefined, "diff-seg");
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", "对照视图");
+  for (const [view, key, title] of DIFF_VIEWS) {
+    const b = btn(title, "diff-seg-btn");
+    b.dataset.view = view;
+    const has = s.data.base_previews?.[key] || s.data.target_previews?.[key];
+    if (!has) b.title = "两版均无该视图预览";
+    b.onclick = () => {
+      if (s.view === view) return;
+      s.view = view;
+      seg.querySelectorAll("button").forEach((x) => {
+        x.classList.toggle("on", x.dataset.view === view);
+        x.setAttribute("aria-pressed", String(x.dataset.view === view));
+      });
+      loadDiffFigures();
+    };
+    b.classList.toggle("on", s.view === view);
+    b.setAttribute("aria-pressed", String(s.view === view));
+    seg.append(b);
+  }
+  const cur = el("div", undefined, "diff-current");
+  cur.append(el("span", "当前高亮：", "muted small"));
+  const chip = el("span", "未选择", "diff-ref-chip mono empty");
+  const clear = btn("清除高亮", "btn xs ghost");
+  clear.onclick = () => selectDiffRef(null);
+  cur.append(chip, clear);
+  bar.append(seg, cur);
+  const figs = el("div", undefined, "diff-figs");
+  const sides = [
+    ["base", "原图", "Base", d.base_rev],
+    ["target", "候选图", "Target", d.target_rev],
+  ];
+  for (const [side, label, en, rev] of sides) {
+    const fig = el("figure", undefined, "diff-fig");
+    const cap = el("figcaption", undefined, "diff-fig-head");
+    cap.append(el("span", label + " · v" + rev + " (" + en + ")"));
+    const zoom = btn("放大", "btn xs ghost");
+    zoom.disabled = true;
+    cap.append(zoom);
+    const host = el("div", undefined, "diff-svg-host");
+    const miss = el("p", "", "diff-miss");
+    miss.hidden = true;
+    miss.setAttribute("role", "status");
+    fig.append(cap, host, miss);
+    figs.append(fig);
+    const entry = { side, label, rev, host, miss, zoom, svg: null, url: null };
+    host.addEventListener("click", (e) => onDiffSvgClick(entry, e));
+    s.figs.push(entry);
+  }
+  const hint = el("p", "", "diff-hint");
+  hint.hidden = true;
+  s.ui.chip = chip;
+  s.ui.clear = clear;
+  s.ui.hint = hint;
+  wrap.append(bar, figs, hint);
+  return wrap;
+}
+function fetchDiffSvg(url) {
+  const cache = diffState.svgCache;
+  let p = cache.get(url);
+  if (!p) {
+    p = fetch(url).then((r) => {
+      if (!r.ok) throw Error("HTTP " + r.status);
+      return r.text();
+    });
+    p.catch(() => cache.delete(url));
+    cache.set(url, p);
+  }
+  return p;
+}
+function loadDiffFigures() {
+  const s = diffState;
+  const token = ++s.figSeq;
+  const [, key, title] = DIFF_VIEWS.find((v) => v[0] === s.view) || DIFF_VIEWS[0];
+  for (const fig of s.figs) {
+    const url = (fig.side === "base" ? s.data.base_previews : s.data.target_previews)?.[key] || null;
+    fig.svg = null;
+    fig.url = url;
+    fig.miss.hidden = true;
+    fig.zoom.disabled = !url;
+    fig.zoom.onclick = url ? () => openLightbox(title + " · " + fig.label + " v" + fig.rev, url) : null;
+    if (!url) {
+      fig.host.replaceChildren(
+        el("p", "v" + fig.rev + " 没有" + title + "预览（裸板模式或审查阶段中止）", "pane-empty"),
+      );
+      continue;
+    }
+    fig.host.replaceChildren(el("p", "加载" + title + "…", "pane-empty diff-loading"));
+    fetchDiffSvg(url).then(
+      (text) => {
+        if (token !== s.figSeq || s !== diffState) return;
+        const svg = safeSvg(text, "dv" + token + fig.side);
+        if (!svg) {
+          // Unparseable SVG: fall back to a passive image (no highlighting).
+          const img = el("img");
+          img.src = url;
+          img.alt = title + " · v" + fig.rev;
+          fig.host.replaceChildren(img);
+          return;
+        }
+        fig.host.replaceChildren(svg);
+        applyCssomStyles(svg);
+        fig.svg = svg;
+        applyDiffHighlight();
+      },
+      (e) => {
+        if (token !== s.figSeq || s !== diffState) return;
+        fig.host.replaceChildren(el("p", title + "加载失败：" + e.message, "pane-empty"));
+      },
+    );
+  }
+  applyDiffHighlight();
+}
+
+/* ---- CSP-safe SVG mounting: DOMParser -> scrub -> importNode, styles via CSSOM only */
+function safeSvg(text, prefix) {
+  let doc;
+  try {
+    doc = new DOMParser().parseFromString(text, "image/svg+xml");
+  } catch {
+    return null;
+  }
+  const root = doc.documentElement;
+  if (
+    !root ||
+    root.localName !== "svg" ||
+    root.namespaceURI !== SVGNS ||
+    doc.getElementsByTagName("parsererror").length
+  )
+    return null;
+  scrubSvg(root, prefix);
+  const svg = document.importNode(root, true);
+  if (!svg.getAttribute("viewBox")) {
+    const w = parseFloat(svg.getAttribute("width")),
+      h = parseFloat(svg.getAttribute("height"));
+    if (w > 0 && h > 0) svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+  }
+  svg.removeAttribute("width");
+  svg.removeAttribute("height");
+  svg.setAttribute("class", ((svg.getAttribute("class") || "") + " diff-svg").trim());
+  svg.setAttribute("role", "img");
+  return svg;
+}
+function scrubSvg(root, prefix) {
+  // 1. Drop active content recursively (descendants go with their parent).
+  for (const n of [...root.querySelectorAll("*")])
+    if (SVG_DROP.has(n.localName.toLowerCase()) && n.parentNode) n.remove();
+  // 2. Inline <style> sheets are resolved into per-element declarations, never inserted as markup.
+  const pending = new Map();
+  const queue = (node, css) => {
+    if (css) pending.set(node, (pending.get(node) || "") + css + ";");
+  };
+  for (const styleEl of [...root.querySelectorAll("style")]) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(styleEl.textContent || "");
+      for (const rule of sheet.cssRules) {
+        if (!rule.selectorText) continue;
+        try {
+          root.querySelectorAll(rule.selectorText).forEach((n) => queue(n, rule.style.cssText));
+        } catch {
+          /* unsupported selector */
+        }
+      }
+    } catch {
+      /* constructable sheets unavailable: the SVG keeps its presentation attributes */
+    }
+    styleEl.remove();
+  }
+  // 3. Attribute scrub + per-instance id prefixing (two SVGs share one document).
+  const ids = new Map();
+  for (const n of root.querySelectorAll("[id]")) {
+    const id = n.getAttribute("id");
+    ids.set(id, prefix + "-" + id);
+  }
+  const remapUrl = (value) =>
+    value.replace(/url\(\s*(['"]?)#([^'")\s]+)\1\s*\)/g, (m, q, id) => (ids.has(id) ? "url(#" + ids.get(id) + ")" : m));
+  for (const n of [root, ...root.querySelectorAll("*")]) {
+    for (const attr of [...n.attributes]) {
+      const name = attr.name.toLowerCase();
+      const value = attr.value;
+      if (name.startsWith("on") || /javascript:/i.test(value)) {
+        n.removeAttributeNode(attr);
+      } else if (name === "style") {
+        queue(n, value);
+        n.removeAttributeNode(attr);
+      } else if (name === "href" || name === "xlink:href" || attr.localName === "href") {
+        if (!value.startsWith("#")) n.removeAttributeNode(attr);
+        else if (ids.has(value.slice(1))) n.setAttributeNS(attr.namespaceURI, attr.name, "#" + ids.get(value.slice(1)));
+      } else if (name === "id") {
+        n.setAttribute("id", ids.get(value) || value);
+      } else if (value.includes("url(")) {
+        n.setAttributeNS(attr.namespaceURI, attr.name, remapUrl(value));
+      }
+    }
+  }
+  for (const [node, css] of pending) node.setAttribute("data-diff-style", remapUrl(css));
+}
+function applyCssomStyles(svg) {
+  // CSSOM writes are not inline-markup styles, so the strict CSP stays intact.
+  for (const n of svg.querySelectorAll("[data-diff-style]")) {
+    n.style.cssText = n.getAttribute("data-diff-style");
+    n.removeAttribute("data-diff-style");
+  }
+}
+
+/* ---- highlight */
+function findRefNodes(svg, ref) {
+  const hits = [];
+  for (const n of svg.querySelectorAll(DIFF_REF_SELECTOR))
+    if (DIFF_REF_ATTRS.some((a) => n.getAttribute(a) === ref)) hits.push(n);
+  if (hits.length || svg.querySelector("[data-designator]")) return { hits, fallback: false };
+  // Native EasyEDA exports carry no data-designator: match the designator text exactly.
+  for (const t of svg.querySelectorAll("text"))
+    if (t.textContent.trim() === ref) hits.push(t);
+  return { hits, fallback: hits.length > 0 };
+}
+function addRing(node) {
+  let box;
+  try {
+    box = node.getBBox();
+  } catch {
+    return;
+  }
+  if (!box || (!box.width && !box.height)) return;
+  const pad = Math.max(box.width, box.height) * 0.12 + 1.5;
+  const ring = document.createElementNS(SVGNS, "rect");
+  ring.setAttribute("x", box.x - pad);
+  ring.setAttribute("y", box.y - pad);
+  ring.setAttribute("width", box.width + 2 * pad);
+  ring.setAttribute("height", box.height + 2 * pad);
+  ring.setAttribute("rx", pad);
+  ring.setAttribute("class", "diff-svg-ring");
+  ring.setAttribute("aria-hidden", "true");
+  if (node.localName === "g") node.append(ring);
+  else {
+    const t = node.getAttribute("transform");
+    if (t) ring.setAttribute("transform", t);
+    node.after(ring);
+  }
+}
+function applyDiffHighlight() {
+  const s = diffState;
+  const ref = s.selectedDiffRef;
+  let fallback = false;
+  for (const fig of s.figs) {
+    fig.miss.hidden = true;
+    const svg = fig.svg;
+    if (!svg) continue;
+    svg.querySelectorAll(".diff-svg-ring").forEach((n) => n.remove());
+    svg.querySelectorAll(".diff-svg-hit, .diff-svg-dim, .is-hl").forEach((n) =>
+      n.classList.remove("diff-svg-hit", "diff-svg-dim", "is-hl"),
+    );
+    svg.classList.toggle("diff-has-hl", !!ref);
+    if (!ref) continue;
+    const found = findRefNodes(svg, ref);
+    fallback ||= found.fallback;
+    const hitSet = new Set(found.hits);
+    if (!found.fallback)
+      for (const n of svg.querySelectorAll(DIFF_REF_SELECTOR))
+        n.classList.toggle("diff-svg-dim", !hitSet.has(n) && ![...hitSet].some((h) => h.contains(n) || n.contains(h)));
+    for (const n of found.hits) {
+      n.classList.toggle("diff-svg-hit", true);
+      n.classList.toggle("is-hl", true);
+      addRing(n);
+    }
+    if (!found.hits.length) {
+      fig.miss.textContent = fig.label + " (v" + fig.rev + ") 中无 " + ref;
+      fig.miss.hidden = false;
+    }
+  }
+  if (s.ui?.hint) {
+    s.ui.hint.textContent = fallback
+      ? "该原理图为嘉立创EDA原生导出、未带位号属性，已按位号文字精确匹配高亮。"
+      : "";
+    s.ui.hint.hidden = !fallback;
+  }
+}
+function syncDiffRows() {
+  const s = diffState;
+  const ref = s.selectedDiffRef;
+  for (const row of s.rows) {
+    const on = ref != null && row.dataset.ref === ref;
+    row.classList.toggle("on", on);
+    row.setAttribute("aria-pressed", String(on));
+  }
+  if (s.ui?.chip) {
+    s.ui.chip.textContent = ref ?? "未选择";
+    s.ui.chip.classList.toggle("empty", ref == null);
+    s.ui.clear.disabled = ref == null;
+  }
+}
+function selectDiffRef(ref, reveal = false) {
+  diffState.selectedDiffRef = ref || null;
+  syncDiffRows();
+  applyDiffHighlight();
+  if (!reveal || !ref) return;
+  const row = diffState.rows.find((r) => r.dataset.ref === ref);
+  if (!row) return;
+  for (let p = row.parentElement; p; p = p.parentElement) if (p.localName === "details") p.open = true;
+  row.scrollIntoView({ block: "nearest" });
+}
+function onDiffSvgClick(fig, e) {
+  if (!fig.svg || !(e.target instanceof Element)) return;
+  const node = e.target.closest(DIFF_REF_SELECTOR);
+  let ref = null;
+  if (node && fig.svg.contains(node)) ref = DIFF_REF_ATTRS.map((a) => node.getAttribute(a)).find(Boolean);
+  else {
+    const t = e.target.closest("text");
+    const text = t?.textContent.trim();
+    if (text && diffState.refs.has(text)) ref = text;
+  }
+  if (ref) selectDiffRef(ref, true);
+}
+
+/* ---- read-only change list */
+function diffRow(ref, tag, tone, text, extra) {
+  const row = btn("", "diff-row");
+  row.dataset.ref = ref;
+  row.setAttribute("aria-pressed", "false");
+  row.title = "在左右双图中高亮 " + ref;
+  row.append(el("span", tag, "diff-tag " + tone), el("span", text, "diff-row-text mono"));
+  if (extra) row.append(extra);
+  row.onclick = () => selectDiffRef(diffState.selectedDiffRef === ref ? null : ref);
+  diffState.rows.push(row);
+  diffState.refs.add(ref);
+  return row;
+}
+function diffLine(text, cls = "") {
+  return el("p", text, "diff-line" + (cls ? " " + cls : ""));
+}
+function diffSection(title, count, body, open = true) {
+  const sec = el("details", undefined, "diff-sec");
+  sec.open = open;
+  const sum = el("summary");
+  sum.append(el("span", title, "diff-sec-title"));
+  if (count) sum.append(el("span", count, "diff-sec-count"));
+  sec.append(sum, ...body);
+  return sec;
+}
+function pinText(pins) {
+  const list = (pins || [])
+    .slice()
+    .sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true }))
+    .map((p) => p.number + "(" + p.net + ")");
+  return list.length ? "pin: " + list.join(", ") : "无引脚连接";
+}
+function partText(p) {
+  return [
+    p.ref,
+    p.package || "—",
+    p.value || null,
+    p.lcsc_part ? "料号 " + p.lcsc_part : "料号缺失",
+    pinText(p.pins),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+function changesText(changes) {
+  return Object.entries(changes || {})
+    .map(([k, v]) => (FIELD_LABELS[k] || k) + " " + fmtValue(v?.old) + " → " + fmtValue(v?.new))
+    .join(" · ");
+}
+function diffDetails(d) {
+  const wrap = el("div", undefined, "diff-details");
+  wrap.append(
+    el("h3", "变更明细（只读 · 点击任意位号/条目同步高亮左右双图）", "diff-details-title"),
+    componentsSection(d),
+    electricalSection(d),
+    layoutSection(d),
+    structureSection(d),
+  );
+  return wrap;
+}
+function componentsSection(d) {
+  const c = d.components || {};
+  const body = [];
+  for (const p of c.added_details || []) body.push(diffRow(p.ref, "新增", "ok", partText(p)));
+  for (const p of c.removed_details || []) body.push(diffRow(p.ref, "移除", "bad", partText(p)));
+  for (const m of c.modified || []) body.push(diffRow(m.ref, "属性", "warn", m.ref + " · " + changesText(m.changes)));
+  for (const h of c.possible_renames || []) {
+    const hint = el("div", undefined, "diff-hint-row");
+    hint.append(el("span", "疑似改名（未合并）：", "small"));
+    const from = btn(h.from, "diff-ref-link mono");
+    from.onclick = () => selectDiffRef(h.from);
+    const to = btn(h.to, "diff-ref-link mono");
+    to.onclick = () => selectDiffRef(h.to);
+    hint.append(from, el("span", " → "), to, el("span", " · 封装、取值与引脚网络一致", "muted small"));
+    body.push(hint);
+  }
+  const missing = c.lcsc_missing?.target || [];
+  if (missing.length) body.push(diffLine("候选版料号缺失：" + missing.join(", "), "muted mono"));
+  const n = (c.added || []).length + (c.removed || []).length + (c.modified || []).length;
+  if (!n && !body.length) body.push(diffLine("器件清单与属性一致。", "muted"));
+  return diffSection("器件与属性变化", "(" + n + ")", body);
+}
+function electricalSection(d) {
+  const e = d.electrical || {};
+  const body = [];
+  for (const [net, ref, pin] of e.endpoints_added || []) body.push(diffRow(ref, "+端点", "ok", net + " · " + ref + "." + pin));
+  for (const [net, ref, pin] of e.endpoints_removed || [])
+    body.push(diffRow(ref, "-端点", "bad", net + " · " + ref + "." + pin));
+  for (const [from, to] of Object.entries(e.net_rename_hints || {}))
+    body.push(diffLine("疑似纯改网名（未合并）：" + from + " → " + to, "hint mono"));
+  const n = (e.endpoints_added || []).length + (e.endpoints_removed || []).length;
+  if (!body.length) body.push(diffLine("所有电气端点一致。", "muted"));
+  const count = "(" + n + ") · 两版网络数：" + (e.base_net_count ?? "—") + " → " + (e.target_net_count ?? "—") + "（按端点逐项比对）";
+  return diffSection("电气端点变化", count, body);
+}
+function layoutSection(d) {
+  const lay = d.layout || {};
+  const body = [];
+  const bb = lay.base_board || {},
+    tb = lay.target_board || {};
+  const boardParts = [];
+  if (lay.delta_width_mm) boardParts.push("宽度 " + fmtSigned(lay.delta_width_mm) + " mm");
+  if (lay.delta_height_mm) boardParts.push("高度 " + fmtSigned(lay.delta_height_mm) + " mm");
+  else if (boardParts.length) boardParts.push("高度不变");
+  if (lay.origin_shift)
+    boardParts.push(
+      "原点平移 Δx " + fmtSigned(lay.origin_shift.dx_mm, 2) + " / Δy " + fmtSigned(lay.origin_shift.dy_mm, 2) + " mm",
+    );
+  body.push(
+    diffLine(
+      "板框：" +
+        (boardParts.length ? boardParts.join(" / ") : "未变") +
+        "（" +
+        fmtNum(bb.width_mm) +
+        "×" +
+        fmtNum(bb.height_mm) +
+        " → " +
+        fmtNum(tb.width_mm) +
+        "×" +
+        fmtNum(tb.height_mm) +
+        " mm）",
+      "mono",
+    ),
+  );
+  for (const x of lay.edge_changes || []) body.push(diffRow(x.ref, "换边", "accent", "板边 " + x.ref + " " + x.from + " → " + x.to));
+  for (const x of lay.layer_flips || []) body.push(diffRow(x.ref, "换层", "warn", x.ref + " " + x.from + " → " + x.to));
+  for (const x of lay.edge_preference_changes || [])
+    body.push(diffRow(x.ref, "偏好", "muted", x.ref + " 板边偏好 " + x.from + " → " + x.to));
+  const moved = lay.moved || [];
+  if (moved.length) {
+    const more = el("details", undefined, "diff-moved");
+    more.append(el("summary", "展开全部 " + moved.length + " 项位姿明细"));
+    const grid = el("div", undefined, "diff-moved-list");
+    for (const m of moved) {
+      const extra = el("span", undefined, "diff-moved-cols mono");
+      extra.append(
+        el("span", "Δx " + fmtSigned(m.dx_mm) + "mm"),
+        el("span", "Δy " + fmtSigned(m.dy_mm) + "mm"),
+        el("span", "Δθ " + fmtNum(m.d_rot_deg) + "°"),
+      );
+      if (m.layer_changed) extra.append(el("span", m.old?.layer + "→" + m.new?.layer));
+      grid.append(diffRow(m.ref, "需确认", "accent", m.ref, extra));
+    }
+    more.append(grid);
+    body.push(more);
+  } else body.push(diffLine("没有器件发生位姿移动。", "muted"));
+  return diffSection("位姿与板框变化", "(" + (lay.moved_count ?? moved.length) + " 项 · 仅标需确认，不判违规)", body);
+}
+function structureItemText(group, item) {
+  const label = STRUCTURE_LABELS[group] || group;
+  if (group === "side_cutouts") return item.designator + " " + (item.edge || "") + " 侧开孔";
+  if (group === "top_windows") return item.designator + " 顶窗" + (item.kind ? "（" + item.kind + "）" : "");
+  return item.designator + " " + label;
+}
+function structureSection(d) {
+  const st = d.structure || {};
+  const body = [];
+  const [label, tone] = STRUCTURE_STATUS[st.status] || [st.status || "未知", "muted"];
+  const head = el("div", undefined, "diff-line");
+  head.append(el("span", "结构状态：", ""), el("span", label, "diff-tag " + tone));
+  body.push(head);
+  if (st.status === "compared") {
+    let any = false;
+    for (const group of Object.keys(STRUCTURE_LABELS)) {
+      const g = st[group] || {};
+      for (const item of g.added || []) {
+        any = true;
+        body.push(diffRow(item.designator, "新增", "ok", structureItemText(group, item)));
+      }
+      for (const item of g.removed || []) {
+        any = true;
+        body.push(diffRow(item.designator, "移除", "bad", structureItemText(group, item)));
+      }
+      for (const m of g.modified || []) {
+        any = true;
+        const changes = { ...(m.changes || {}) };
+        if (group === "side_cutouts" && changes.edge) {
+          body.push(
+            diffRow(m.designator, "换边", "accent", m.designator + " 侧孔 " + changes.edge.old + " → " + changes.edge.new),
+          );
+          delete changes.edge;
+        }
+        if (Object.keys(changes).length)
+          body.push(
+            diffRow(m.designator, "变更", "warn", m.designator + " " + STRUCTURE_LABELS[group] + " · " + changesText(changes)),
+          );
+      }
+    }
+    if (!any) body.push(diffLine("侧孔、顶窗与孔柱均一致。", "muted"));
+  }
+  const r = d.routing || {};
+  const names = [
+    ["track_segments", "线段"],
+    ["via_count", "过孔"],
+    ["unrouted_pairs", "未布通"],
+  ];
+  const routeText = names
+    .map(([k, n]) => n + " " + fmtValue(r.base?.[k]) + " → " + fmtValue(r.target?.[k]))
+    .join(" · ");
+  body.push(diffLine("走线统计：" + routeText, "mono"));
+  const pairs = (list) => (list || []).map((p) => (Array.isArray(p) ? p.join("–") : String(p))).join(", ");
+  if (r.unrouted_pairs_added?.length) body.push(diffLine("新增未布通：" + pairs(r.unrouted_pairs_added), "mono warn"));
+  if (r.unrouted_pairs_removed?.length) body.push(diffLine("已布通：" + pairs(r.unrouted_pairs_removed), "mono"));
+  body.push(
+    diffLine(
+      (r.status === "unverified" ? "部分走线统计缺失，未核对。" : "") + "注：段数一致不证铜线相同。",
+      "muted small",
+    ),
+  );
+  return diffSection("结构与走线核对", "", body);
+}
+
 /* drag-to-resize divider */
 (() => {
   const bar = $("pane-resizer");
@@ -1211,6 +2166,10 @@ function filesContent(rev) {
     return w;
   };
   bar.addEventListener("pointerdown", (e) => {
+    if (diffState.wide) {
+      diffState.wide = false;
+      syncDiffWide();
+    }
     dragging = true;
     bar.setPointerCapture(e.pointerId);
     bar.classList.add("dragging");
@@ -1644,6 +2603,7 @@ async function openSession(id) {
     const r = await api("/api/runs/" + encodeURIComponent(id));
     if (sessionId !== id) return;
     session = r;
+    resetDiffState();
     paneRev = r.revision;
     paneTab = r.ok ? "sch" : "metrics";
     paneOpen = narrowPane() ? false : panePref;

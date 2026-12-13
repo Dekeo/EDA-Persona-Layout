@@ -1,0 +1,104 @@
+{
+  "enclosure_name": "compact_handheld_box",
+  "coordinate_system": "mm; XY from lower-left PCB corner, Z from outer floor",
+  "board_size_mm": [
+    70.0,
+    48.0
+  ],
+  "inner_size_mm": [
+    70.4,
+    48.4,
+    9.799999999999999
+  ],
+  "outer_size_mm": [
+    74.4,
+    52.4,
+    13.799999999999999
+  ],
+  "wall_thickness_mm": 2.0,
+  "board_thickness_mm": 1.6,
+  "standoff_height_mm": 2.0,
+  "xy_fit_per_side_mm": 0.2,
+  "max_component_height_mm": 6.0,
+  "max_bottom_height_mm": 0.0,
+  "side_cutouts": [
+    {
+      "designator": "J1",
+      "edge": "right",
+      "center_along_edge_mm": 17.053333333333335,
+      "width_mm": 7.799999999999999,
+      "height_mm": 3.6,
+      "z_bottom_mm": 5.3999999999999995,
+      "tolerance_mm": 0.4
+    },
+    {
+      "designator": "J_TEST",
+      "edge": "right",
+      "center_along_edge_mm": 35.376666666666665,
+      "width_mm": 2.940000000000006,
+      "height_mm": 1.9,
+      "z_bottom_mm": 5.3999999999999995,
+      "tolerance_mm": 0.4
+    }
+  ],
+  "top_windows": [
+    {
+      "designator": "D1",
+      "center_x_mm": 29.85,
+      "center_y_mm": 45.5,
+      "width_mm": 2.4,
+      "height_mm": 1.65,
+      "kind": "led"
+    },
+    {
+      "designator": "D2",
+      "center_x_mm": 34.85,
+      "center_y_mm": 45.5,
+      "width_mm": 2.4,
+      "height_mm": 1.65,
+      "kind": "led"
+    },
+    {
+      "designator": "S1",
+      "center_x_mm": 40.150000000000006,
+      "center_y_mm": 45.5,
+      "width_mm": 5.4,
+      "height_mm": 3.4,
+      "kind": "button"
+    }
+  ],
+  "mounting_bosses": [
+    {
+      "designator": "H1",
+      "x_mm": 3.2,
+      "y_mm": 3.2,
+      "hole_diameter_mm": 3.2,
+      "boss_outer_diameter_mm": 6.4,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H2",
+      "x_mm": 66.8,
+      "y_mm": 3.2,
+      "hole_diameter_mm": 3.2,
+      "boss_outer_diameter_mm": 6.4,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H3",
+      "x_mm": 3.2,
+      "y_mm": 44.8,
+      "hole_diameter_mm": 3.2,
+      "boss_outer_diameter_mm": 6.4,
+      "keepout_radius_mm": 3.2
+    },
+    {
+      "designator": "H4",
+      "x_mm": 66.8,
+      "y_mm": 44.8,
+      "hole_diameter_mm": 3.2,
+      "boss_outer_diameter_mm": 6.4,
+      "keepout_radius_mm": 3.2
+    }
+  ]
+}

@@ -10,6 +10,7 @@ from threading import Thread
 from time import perf_counter
 
 from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
+from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta
 from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import Eprj3IO, publish_files
@@ -158,9 +159,15 @@ class HardwareWorkflowOrchestrator:
         return cfg.redact(f"{cfg.name or cfg.vendor} / {cfg.model}")
 
     def run_wish(
-        self, brief: DesignBrief, output_dir: Path, *, on_trace=None, on_event=None
+        self,
+        brief: DesignBrief,
+        output_dir: Path,
+        *,
+        on_trace=None,
+        on_event=None,
+        revision: RevisionContext | None = None,
     ) -> WorkflowResult:
-        return self._run(brief, Path(output_dir), None, on_trace, on_event)
+        return self._run(brief, Path(output_dir), None, on_trace, on_event, revision=revision)
 
     def run_revision(
         self,
@@ -172,6 +179,7 @@ class HardwareWorkflowOrchestrator:
         history=None,
         on_trace=None,
         on_event=None,
+        revision: RevisionContext | None = None,
     ) -> WorkflowResult:
         return self._run(
             brief,
@@ -182,6 +190,7 @@ class HardwareWorkflowOrchestrator:
             current_design=current_design,
             instruction=instruction,
             history=history,
+            revision=revision,
         )
 
     def run_upgrade(
@@ -220,6 +229,7 @@ class HardwareWorkflowOrchestrator:
         current_design=None,
         instruction=None,
         history=None,
+        revision=None,
     ):
         out = output_dir.resolve()
         cfg = self.primary_client.config
@@ -568,7 +578,7 @@ class HardwareWorkflowOrchestrator:
                 else "正在生成立创EDA裸板工程…",
             )
             collect_notes()
-            self._deliver(result, brief=brief, on_event=on_event)
+            self._deliver(result, brief=brief, on_event=on_event, revision=revision)
             return result
         except _Halt as exc:
             result.critic_report = exc.report
@@ -585,7 +595,7 @@ class HardwareWorkflowOrchestrator:
         collect_notes()
         if may_publish:
             try:
-                self._deliver(result)
+                self._deliver(result, revision=revision)
             except (OSError, ValueError) as exc:
                 result.exit_code = 3
                 result.critic_report = CriticReport.failure(3, str(exc))
@@ -668,7 +678,7 @@ class HardwareWorkflowOrchestrator:
             progress(warning)
         return project
 
-    def _deliver(self, result, *, brief=None, on_event=None):
+    def _deliver(self, result, *, brief=None, on_event=None, revision=None):
         out = result.output_dir
         artifacts = {}
         with TemporaryDirectory() as tmp:
@@ -738,6 +748,15 @@ class HardwareWorkflowOrchestrator:
                 json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             files = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+            if revision is not None and out.exists():
+                raise ValueError("Revision destination already exists")
+            if result.mode != "upgrade":
+                context = revision or RevisionContext(
+                    run_id=out.name, rev=1, parent_rev=None, generation_mode=result.mode
+                )
+                # publish_files writes this marker last, then renames the complete directory.
+                meta = build_revision_meta(context, files)
+                files[Path(META_FILE)] = meta.model_dump_json(indent=2).encode()
             if result.ok and Path(artifacts["eprj3"]).exists():
                 executable = self.lceda_path or discover_lceda_executable()
                 if executable:
@@ -747,5 +766,7 @@ class HardwareWorkflowOrchestrator:
             publish_files(out, files)
             if result.ok:
                 result.project_files = [out / rel for rel in files if rel.parts[0] == project.name]
-            artifacts.update({p.stem: str(out / p) for p in files if len(p.parts) == 1})
+            artifacts.update(
+                {p.stem: str(out / p) for p in files if len(p.parts) == 1 and p.name != META_FILE}
+            )
             result.artifacts = artifacts

@@ -19,6 +19,7 @@ from ..agents.architect import design_context
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
 from ..core.models import CircuitDesign
+from ..core.revision_meta import RevisionContext, RevisionError
 from ..eda.cli_bridge import (
     LcedaCliBridge,
     client_edition,
@@ -46,8 +47,10 @@ from ..persona.schematic_restyler import restyle_project
 from .progress import live_summary, track_progress
 from .workspace import (
     SessionEdit,
+    cached_revision_diff,
     collaboration_summary,
     delivery_summary,
+    diff_selection,
     output_directory,
     preview_links,
     project_download,
@@ -391,7 +394,9 @@ def create_server(
                 data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", media if filename else media + "; charset=utf-8")
-            if filename:
+            if filename and media == "application/json":
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            elif filename:
                 self.send_header(
                     "Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename)
                 )
@@ -420,6 +425,9 @@ def create_server(
             try:
                 url = urlsplit(self.path)
                 if self.command == "GET":
+                    if url.path.startswith("/api/runs/") and url.path.endswith("/diff"):
+                        rid = unquote(url.path.removeprefix("/api/runs/").removesuffix("/diff"))
+                        return self.run_diff(rid, parse_qs(url.query, keep_blank_values=True))
                     return self.get(url.path, parse_qs(url.query))
                 body = {}
                 if self.command in {"POST", "PATCH", "PUT"}:
@@ -438,6 +446,54 @@ def create_server(
                 return self.send_data({"error": "本机文件读写失败"}, status=500)
 
         do_GET = do_POST = do_PATCH = do_DELETE = do_PUT = dispatch
+
+        def run_diff(self, rid, query):
+            if not rid or rid in {".", ".."} or any(c in rid for c in "/\\:\x00"):
+                return self.send_data(
+                    {"code": "invalid_run_id", "error": "无效会话 ID"}, status=400
+                )
+            with lock:
+                entry = runs.get(rid)
+            if not entry:
+                return self.send_data(
+                    {"code": "run_not_found", "error": "未找到该会话"}, status=404
+                )
+            try:
+                with entry["lock"]:
+                    with lock:
+                        if runs.get(rid) is not entry:
+                            raise RevisionError("run_not_found", "会话已移除")
+                    folder = entry["folder"]
+                    if folder.name != rid or not published_file(folder / "workflow_trace.json"):
+                        raise RevisionError("run_not_found", "会话目录已变更")
+                    base, target = diff_selection(entry["payload"]["revisions"], query)
+                    a, b = base["rev"], target["rev"]
+                    report = cached_revision_diff(folder, a, b).model_dump(mode="json")
+                    if query.get("download") == ["1"]:
+                        return self.send_data(report, filename=f"revision_diff_v{a}_to_v{b}.json")
+
+                    def images(revision):
+                        return {
+                            name: link
+                            for name, link in revision["previews"].items()
+                            if name in {"sch_preview", "pcb_preview", "enclosure_preview"}
+                        }
+
+                    return self.send_data(
+                        {
+                            "diff": report,
+                            "base_previews": images(base),
+                            "target_previews": images(target),
+                            "download_url": f"/api/runs/{quote(rid)}/diff?base={a}&target={b}&download=1",
+                        }
+                    )
+            except RevisionError as exc:
+                status = 404 if exc.code in {"run_not_found", "revision_not_found"} else 400
+                return self.send_data({"code": exc.code, "error": str(exc)}, status=status)
+            except (OSError, RuntimeError, ValueError):
+                return self.send_data(
+                    {"code": "unreadable_revision", "error": "版本文件无法读取或校验"}, status=400
+                )
 
         def get(self, path, query):
             if path == "/api/style/personal":
@@ -968,7 +1024,12 @@ def create_server(
                         while run_dir.exists():
                             rev += 1
                             run_dir = folder / f"rev_{rev}"
-                        run_dir.mkdir()
+                    revision = RevisionContext(
+                        run_id=folder.name,
+                        rev=rev,
+                        parent_rev=base.get("rev") or (prior.get("revision") if entry else None),
+                        generation_mode=mode,
+                    )
                     brief = DesignBrief(
                         wish_text=message,
                         include_enclosure=include_enclosure,
@@ -983,6 +1044,7 @@ def create_server(
                             brief,
                             run_dir,
                             history=messages,
+                            revision=revision,
                             on_trace=on_trace,
                             on_event=on_event,
                         )
@@ -992,7 +1054,7 @@ def create_server(
                                 [f"{m['role']}: {m['content']}" for m in messages] + [message]
                             )
                         result = workflow.run_wish(
-                            brief, run_dir, on_trace=on_trace, on_event=on_event
+                            brief, run_dir, on_trace=on_trace, on_event=on_event, revision=revision
                         )
                     data, files, download = collect_delivery(result, folder, settings)
                     title = result.design.project_name if result.design else message[:28]

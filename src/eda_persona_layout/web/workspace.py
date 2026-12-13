@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated
@@ -10,6 +11,9 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ..agents.schemas import AgentStepTrace
+from ..core.revision_diff import RevisionDiffReport, compare_revisions
+from ..core.revision_inputs import read_revision_files
+from ..core.revision_meta import META_FILE, RevisionError, read_revision_meta
 from ..critic.critic import CriticReport
 
 PREVIEW_NAMES = (
@@ -101,9 +105,86 @@ def sort_key(summary):
     return summary["pinned"], summary["updated_at"], summary["created_at"]
 
 
+def diff_selection(revisions, query):
+    """Only published versions of this session are eligible, even if other folders exist."""
+    if query.keys() - {"base", "target", "download"} or query.get("download", ["0"]) not in (
+        ["0"],
+        ["1"],
+    ):
+        raise RevisionError("invalid_query", "仅支持当前会话的 base、target 和 download=0/1")
+    published = {r["rev"]: r for r in revisions}
+
+    def number(key, default):
+        if key not in query:
+            return default
+        values = query[key]
+        if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", values[0]):
+            raise RevisionError("invalid_revision", f"{key} 必须是正整数版本号")
+        value = int(values[0])
+        if value not in published:
+            raise RevisionError("revision_not_found", f"当前会话没有 {key} 版本 v{value}")
+        return value
+
+    target = number("target", max(published))
+    earlier = [v for v in published if v < target]
+    previous = max((v for v in earlier if published[v]["ok"]), default=max(earlier, default=None))
+    base = number("base", previous)
+    if base is None:
+        raise RevisionError("revision_not_found", f"v{target} 之前没有可比较版本")
+    return published[base], published[target]
+
+
+def cached_revision_diff(session: Path, base: int, target: int) -> RevisionDiffReport:
+    """Caller holds the session lock for the two reads and atomic cache replacement."""
+    left = read_revision_files(session, base)
+    right = read_revision_files(session, target)
+    cache = session / "diffs" / f"diff_v{base}_to_v{target}.json"
+    if cache.resolve() != cache:
+        raise RevisionError("unsafe_path", "对照缓存不能指向其他目录")
+    warnings = []
+    if cache.is_file():
+        try:
+            previous = RevisionDiffReport.model_validate_json(cache.read_bytes())
+        except ValueError:
+            warnings.append("cached_diff_invalidated: invalid report")
+        else:
+            if (previous.base_rev, previous.target_rev) != (base, target):
+                warnings.append("cached_diff_invalidated: revision mismatch")
+            if previous.base_hash != left.input_hash:
+                warnings.append("cached_diff_invalidated: base_rev input hash changed")
+            if previous.target_hash != right.input_hash:
+                warnings.append("cached_diff_invalidated: target_rev input hash changed")
+            if not warnings:
+                return previous
+    report = compare_revisions(left.load(), right.load())
+    report.integrity_warnings = sorted(set(report.integrity_warnings + warnings))
+    try:
+        cache.parent.mkdir(exist_ok=True)
+        write_json(cache, report.model_dump(mode="json"))
+    except OSError:
+        # Read-only archives are still comparable.
+        report.integrity_warnings.append("diff_cache_unwritable")
+    return report
+
+
 def revision_view(data, rev):
+    meta = (
+        read_revision_meta(Path(data["output_dir"]), run_id=data.get("run_id"), rev=rev)
+        if data.get("output_dir")
+        else None
+    )
     return {
         "rev": rev,
+        "parent_rev": meta.parent_rev if meta else None,
+        "status": meta.status if meta else None,
+        "exit_code": meta.exit_code if meta else data.get("exit_code"),
+        "created_at": meta.created_at if meta else None,
+        "generation_mode": meta.generation_mode if meta else None,
+        "snapshot_hash": meta.raw_hashes.get("design_snapshot.json") if meta else None,
+        "include_enclosure": meta.include_enclosure
+        if meta
+        else data.get("delivery", {}).get("include_enclosure"),
+        "checks": meta.model_dump()["checks"] if meta else {},
         "delivery": {
             key: value
             for key, value in data.get("delivery", {}).items()
@@ -288,11 +369,31 @@ def recent_runs(root):
                 for m in messages
                 if m["role"] == "assistant" and m["mode"] != "ask"
             }
+            # A complete directory may have landed just before a crash updating UI history.
+            # Unreferenced directories without a publication marker are never adopted.
+            marked = {
+                int(p.name[4:])
+                for p in folder.glob("rev_*")
+                if re.fullmatch(r"rev_[1-9][0-9]*", p.name) and published_file(p / META_FILE)
+            }
             revisions, files = [], {}
-            for rev in sorted({1, latest, *assistants}):
-                data, version_files = _restore_revision(folder, rev, assistants.get(rev, {}), meta)
-                revisions.append(revision_view(data, rev))
+            for rev in sorted({1, latest, *assistants, *marked}):
+                if rev != 1 and not published_file(folder / f"rev_{rev}" / "workflow_trace.json"):
+                    continue
+                try:
+                    restored, version_files = _restore_revision(
+                        folder, rev, assistants.get(rev, {}), meta
+                    )
+                    view = revision_view(restored, rev)
+                except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                    if rev == 1:
+                        raise
+                    # A damaged or foreign candidate cannot hide the earlier good versions.
+                    continue
+                data = restored
+                revisions.append(view)
                 files.update(version_files)
+            latest = revisions[-1]["rev"]
             wish = meta.get(
                 "wish_text", data["wish_text"] or (messages[0]["content"] if messages else "")
             )
@@ -318,20 +419,12 @@ def recent_runs(root):
             summary.update(
                 {k: meta[k] for k in summary if k in meta and k not in {"title", "wish_text"}}
             )
-            summary.update(id=folder.name, ok=data["ok"])
+            summary.update(id=folder.name, ok=data["ok"], latest_revision=latest)
             if not messages:
                 answer = delivery_summary(data, title, summary["components"], 1)
                 messages = turn_messages(
                     "wish", wish or title, answer, 1, summary["created_at"], timestamp, data, 0
                 )
-            # Upgrade older workspaces in place; read-only archives can still be listed.
-            try:
-                if not (folder / "chat_history.json").exists():
-                    write_json(folder / "chat_history.json", {"messages": messages})
-                if summary.keys() - meta.keys() or meta.get("title") != title:
-                    write_json(folder / "ui_summary.json", meta | summary)
-            except OSError:
-                pass
             data.update(
                 summary,
                 revisions=revisions,

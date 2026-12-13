@@ -140,7 +140,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.17.0</span>
+                <span class="ver-badge">v0.18.0</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -606,6 +606,7 @@
           <div class="pane-title">
             <strong>工程预览</strong>
             <select id="pane-rev" class="pane-rev" aria-label="选择版本"></select>
+            <button type="button" class="btn xs ghost" id="pane-compare-prev" title="需至少 2 个版本才可对比" disabled>对比上一版</button>
             <span class="spacer"></span>
             <button type="button" class="icon-btn sm" id="pane-close" aria-label="隐藏预览面板" title="隐藏预览面板">
               <svg class="ic"><use href="#i-x" /></svg>
@@ -625,6 +626,7 @@
           <button type="button" role="tab" data-pane="enclosure">结构约束</button>
           <button type="button" role="tab" data-pane="metrics">指标与审查</button>
           <button type="button" role="tab" data-pane="files">产物文件</button>
+          <button type="button" role="tab" data-pane="diff" id="pane-tab-diff">改版对照</button>
         </div>
         <div id="pane-body" class="pane-body"></div>
         <p id="pane-foot" class="pane-foot"></p>
