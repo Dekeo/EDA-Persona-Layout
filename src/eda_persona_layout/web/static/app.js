@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.21 — local console.
+/* EDA Persona Studio v0.22 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -940,7 +940,7 @@ function setPaneOpen(open) {
   }
   syncPane();
 }
-function syncPane() {
+function syncPane(resizing = false) {
   const shown = paneShown();
   $("preview-pane").hidden = !shown;
   $("pane-resizer").hidden = !shown || narrowPane();
@@ -949,7 +949,8 @@ function syncPane() {
   $("pane-toggle").setAttribute("aria-pressed", String(shown));
   const width = Number(localStorage.getItem("eda.paneWidth")) || 0;
   $("preview-pane").style.width = shown && width && !narrowPane() ? width + "px" : "";
-  if (shown) renderPane();
+  // Preserve an unsent quote or a running delivery check while the viewport changes.
+  if (shown && !(resizing && paneTab === "delivery" && $("pane-body").querySelector(".delivery-view"))) renderPane();
 }
 $("pane-toggle").onclick = () => setPaneOpen(!paneShown());
 $("pane-close").onclick = () => setPaneOpen(false);
@@ -1073,6 +1074,8 @@ function renderPane() {
     $("pane-foot").textContent = "v" + rev.rev + " · 仅在本地生成和编译，不烧录、不占用串口";
   if (rev && paneTab === "simulation")
     $("pane-foot").textContent = "v" + rev.rev + " · 仅验证所选 RC 子电路，不能推断整板稳定性或 EMC。";
+  if (rev && paneTab === "delivery")
+    $("pane-foot").textContent = "v" + rev.rev + " · 报价仅用于估算，流程止于导出，不自动下单。";
 }
 const PANE_IMAGES = {
   sch: ["sch_preview", "原理图"],
@@ -1084,6 +1087,7 @@ function paneContent(rev) {
   if (paneTab === "diff") return [diffContent()];
   if (paneTab === "firmware") return [firmwareContent(rev)];
   if (paneTab === "simulation") return [simulationContent(rev)];
+  if (paneTab === "delivery") return [deliveryContent(rev)];
   if (paneTab === "enclosure" && rev.delivery?.include_enclosure === false)
     return [el("p", "当前为裸板 Demo 模式（未启用外壳装配约束）", "pane-note")];
   if (paneTab in PANE_IMAGES) {
@@ -2233,7 +2237,7 @@ function structureSection(d) {
     }
   });
 })();
-window.addEventListener("resize", () => syncPane());
+window.addEventListener("resize", () => syncPane(true));
 // Overlay drawer mode: a click on the chat column closes the drawer.
 $("main-col").addEventListener("click", (e) => {
   if (narrowPane() && paneShown() && !$("pane-toggle").contains(e.target)) setPaneOpen(false);
@@ -2503,6 +2507,418 @@ async function submitWish() {
   } finally {
     setSending(false);
   }
+}
+
+
+/* v0.22 • revision-bound delivery, closed pose and purchasing estimate */
+const deliveryScopes = { pcb_only: "PCB 制板", pcba: "加做贴片", full_assembly: "带壳整机" };
+const deliveryStates = {
+  passed: "通过", blocked: "阻断", failed: "未通过", missing: "缺失", not_run: "未核查",
+  needs_manual_review: "需人工复核", not_applicable: "不适用", expired: "已过期",
+  version_mismatch: "版本不符", tampered: "文件已篡改", export_failed: "导出失败",
+};
+function deliveryBadge(state) {
+  const kind = state === "passed" ? "ok" : ["not_run", "not_applicable"].includes(state) ? "" :
+    state === "needs_manual_review" ? "warn" : "bad";
+  return el("span", deliveryStates[state] || state, "review-badge " + kind);
+}
+function deliveryCard(title, status) {
+  const card = el("section", undefined, "delivery-card");
+  const bar = el("div", undefined, "delivery-line");
+  bar.append(el("h3", title));
+  if (status) bar.append(deliveryBadge(status));
+  card.append(bar);
+  return card;
+}
+function deliveryContent(rev) {
+  const root = el("section", undefined, "delivery-view");
+  root.setAttribute("aria-labelledby", "pane-tab-delivery");
+  const url = "/api/runs/" + encodeURIComponent(session.id) + "/delivery-check";
+  const query = "?rev=" + rev.rev;
+  const message = el("p", "正在读取本版交付记录…", "pane-note");
+  message.setAttribute("role", "status");
+  root.append(message);
+  async function load(params) {
+    try {
+      const data = params ? await api(url + "/run", "POST", { ...params, rev: rev.rev }) : await api(url + query);
+      if (!root.isConnected || data.rev !== rev.rev) return;
+      if (params) toast("已完成 v" + rev.rev + " 核查 · " + deliveryStates[data.scope_status[data.scope]]);
+      draw(data);
+    } catch (err) {
+      if (root.isConnected) {
+        message.className = "review-note bad";
+        message.textContent = err.message;
+      }
+    }
+  }
+  function draw(data) {
+    const form = el("form", undefined, "delivery-form");
+    const bar = el("div", undefined, "delivery-line delivery-toolbar");
+    const scope = el("select", undefined, "pane-rev");
+    scope.setAttribute("aria-label", "交付范围");
+    for (const [key, name] of Object.entries(deliveryScopes)) scope.append(new Option(name, key));
+    scope.value = data.scope;
+    const run = btn("核查交付并计价", "btn primary sm");
+    run.type = "submit";
+    bar.append(scope, run);
+    message.className = data.candidate || data.stale ? "review-note warn" : "delivery-hint";
+    message.textContent = data.notice + (data.stale ? " · 来源已更新，请重新核查" : "");
+    const outputs = data.integrity?.ok === false || data.stale ? null : url + query;
+    const costing = deliveryCost(data, outputs);
+    const release = deliveryManifest(data, outputs);
+    const dirty = el("p", "参数已调整，请重新核查后导出。", "review-note warn");
+    dirty.hidden = true;
+    form.append(bar, message, dirty, deliveryAssembly(data, rev), costing.card, release);
+    root.replaceChildren(form);
+    form.addEventListener("input", (event) => {
+      if (!costing.card.contains(event.target) && event.target !== scope) return;
+      dirty.hidden = false;
+      costing.result.hidden = true;
+      release.hidden = true;
+    });
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (run.disabled) return;
+      const inputs = Array.from(form.querySelectorAll("input,textarea,select,button")).filter(node => !node.disabled);
+      try {
+        const params = costing.read();
+        inputs.forEach(node => { node.disabled = true; });
+        run.textContent = "核查中…";
+        await load({ ...params, scope: scope.value });
+      } catch (err) {
+        message.className = "review-note bad";
+        message.textContent = err.message;
+      } finally {
+        inputs.forEach(node => { node.disabled = false; });
+        run.textContent = "核查交付并计价";
+      }
+    });
+  }
+  load();
+  return root;
+}
+
+function deliveryAssembly(data, rev) {
+  const report = data.assembly_report;
+  const bare = data.include_enclosure === false;
+  const card = deliveryCard("装配核查", bare ? "not_applicable" : report?.status || "not_run");
+  const controls = el("div", undefined, "delivery-actions");
+  const board = btn("裸板", "btn sm"), closed = btn("带壳", "btn sm");
+  closed.disabled = bare;
+  controls.append(board, closed);
+  const figure = el("div", undefined, "delivery-figure");
+  const detail = el("div", undefined, "delivery-readout");
+  const ports = el("div", undefined, "delivery-actions");
+  const findings = el("div", undefined, "delivery-findings");
+  const mm = xyz => xyz ? xyz.map(n => Number(n).toFixed(2)).join(", ") + " mm" : "未测得";
+  const names = { floor: "底壳", lid: "上盖", top: "上侧壁", bottom: "下侧壁", left: "左侧壁", right: "右侧壁", enclosure: "外壳" };
+  function pair(problem) {
+    return problem.objects.map(key => Object.hasOwn(names, key) ? names[key] :
+      key.replace(/^plug:/, "插头 ").replace(/^cutout:/, "侧孔 ").replace(/^boss:/, "支柱 ")).join(" ↔ ");
+  }
+  function show(withShell, selected, problem) {
+    board.setAttribute("aria-pressed", String(!withShell));
+    closed.setAttribute("aria-pressed", String(withShell));
+    ports.hidden = findings.hidden = !withShell;
+    figure.replaceChildren();
+    detail.replaceChildren();
+    if (withShell && report?.transform) {
+      const objects = problem?.objects || (selected ? [selected.ref, "cutout:" + selected.ref] : []);
+      figure.append(deliveryDrawing(report, objects, problem, port => show(true, port)));
+      ports.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.textContent === selected?.ref)));
+      if (problem) {
+        detail.append(el("strong", pair(problem), "delivery-error"),
+          el("span", "问题位置 " + mm(problem.position_mm)));
+        if (problem.intersection_volume_mm3 > 0)
+          detail.append(el("span", "穿透 " + problem.intersection_volume_mm3.toFixed(3) + " mm³"));
+        if (problem.min_clearance_mm != null)
+          detail.append(el("span", "间隙 " + problem.min_clearance_mm.toFixed(3) + " mm"));
+      }
+      if (selected) {
+        detail.append(el("strong", selected.ref + " · " + edges[selected.edge] + "接口"),
+          el("span", "开孔中心 " + mm(selected.cutout_center_mm)),
+          el("span", "插入方向 [" + selected.insertion_direction.join(", ") + "]"),
+          el("span", "孔边最小间隙 " + (selected.min_clearance_mm == null ? "未测得" : selected.min_clearance_mm.toFixed(3) + " mm")),
+          el("span", selected.plug_clearance_verified ? "插拔最小间隙 " + selected.plug_min_clearance_mm.toFixed(3) + " mm" : "插拔空间未验证"));
+      }
+      detail.append(el("span", report.registration.residuals_mm.length ?
+        "三点残差 " + report.registration.residuals_mm.map(n => n.toFixed(3)).join(" / ") + " mm" : "基准点无效"));
+    } else {
+      const src = rev.previews?.[withShell ? "enclosure_preview" : "pcb_preview"];
+      if (src) {
+        const image = el("img");
+        image.src = src;
+        image.alt = withShell ? "外壳约束预览" : "本版 PCB 布局";
+        figure.append(image);
+      }
+      detail.append(el("span", bare ? "裸板模式，外壳核查不适用" : withShell ?
+        "核查后可点选接口，查看开孔位置和插拔空间。" : "PCB 布局预览，切换视图不会修改装配要求。"));
+    }
+  }
+  for (const port of report?.interfaces || []) {
+    const button = btn(port.ref, "btn sm");
+    button.addEventListener("click", () => show(true, port));
+    ports.append(button);
+  }
+  if (report && !bare) {
+    const coverage = report.coverage;
+    findings.append(el("p", report.reason, "delivery-hint"));
+    if (coverage.missing_models.length)
+      findings.append(el("p", "缺少 STEP 模型 · " + coverage.missing_models.join("、"), "review-note warn"));
+    for (const problem of report.issues) {
+      const row = el("div", undefined, "delivery-problem");
+      const labels = { penetration: "穿透", cutout_edge_mismatch: "侧孔错边", cutout_margin: "孔边距不足",
+        missing_cutout: "缺少侧孔", insufficient_clearance: "间隙不足", registration_failed: "配准失败",
+        boss_mismatch: "支柱与安装孔错位" };
+      const locate = btn(pair(problem) + " · " +
+        (labels[problem.status] || problem.reason || "需复核"), "delivery-locate");
+      locate.addEventListener("click", () => {
+        show(true, null, problem);
+        figure.scrollIntoView({ block: "nearest" });
+      });
+      row.append(locate);
+      if (problem.instruction) {
+        const revise = btn("从该问题发起改板", "btn sm");
+        revise.disabled = data.candidate || data.stale === true;
+        revise.addEventListener("click", async () => {
+          if (pending || rev.rev !== session.accepted_revision) return;
+          if (chatText.value.trim() && !await confirmDialog("替换当前改板草稿？", problem.instruction)) return;
+          if (!card.isConnected || rev.rev !== session.accepted_revision) return;
+          document.querySelector('[data-chat-mode="revise"]').click();
+          setEnclosure(true);
+          chatText.value = problem.instruction;
+          syncChatComposer();
+          if (matchMedia("(max-width: 1023px)").matches) setPaneOpen(false);
+          await previewPlan();
+        });
+        row.append(revise);
+      }
+      findings.append(row);
+    }
+  }
+  board.addEventListener("click", () => show(false));
+  closed.addEventListener("click", () => show(true, report?.interfaces[0]));
+  card.append(controls, figure, ports, detail, findings);
+  show(!bare, report?.interfaces[0]);
+  return card;
+}
+
+function deliveryDrawing(report, selected, issue, onPort) {
+  const [width, height] = report.outer_size_mm;
+  const [ox, oy] = report.transform.board_origin_mm;
+  const [w, h] = report.board_size_mm;
+  const wall = report.wall_thickness_mm || ox;
+  const svg = document.createElementNS(SVGNS, "svg");
+  svg.setAttribute("viewBox", [-1, -1, width + 2, height + 2].join(" "));
+  svg.setAttribute("aria-label", "闭合装配俯视图，左下角为板框原点");
+  function rect(ref, x, y, dx, dy, cls) {
+    const shape = document.createElementNS(SVGNS, "rect");
+    const hit = selected.includes(ref) || selected.includes("plug:" + ref);
+    const attributes = { x, y: height - y - dy, width: dx, height: dy,
+      class: cls + (hit ? (issue ? " problem" : " selected") : "") };
+    for (const [name, value] of Object.entries(attributes)) shape.setAttribute(name, value);
+    const title = document.createElementNS(SVGNS, "title");
+    title.textContent = ref;
+    shape.append(title);
+    svg.append(shape);
+    return shape;
+  }
+  rect("enclosure", 0, 0, width, height, "shell");
+  rect("PCB", ox, oy, w, h, "pcb");
+  for (const [ref, x, y, dx, dy] of [["left", 0, 0, wall, height], ["right", width - wall, 0, wall, height],
+    ["top", 0, height - wall, width, wall], ["bottom", 0, 0, width, wall], ["lid", 0, 0, width, height],
+    ["floor", 0, 0, width, height]]) {
+    if (selected.includes(ref)) rect(ref, x, y, dx, dy, "panel");
+  }
+  for (const boss of report.bosses || []) {
+    const [x, y] = boss.center_mm;
+    for (const d of [boss.diameter_mm, boss.hole_mm])
+      rect(boss.ref, x - d / 2, y - d / 2, d, d, d === boss.hole_mm ? "hole" : "boss").setAttribute("rx", d / 2);
+  }
+  for (const box of report.boxes) {
+    const [x, y] = box.low, [right, top] = box.high;
+    const port = report.interfaces.find(p => p.ref === box.ref);
+    const shape = rect(box.ref, x, y, right - x, top - y, port ? "port" : "part " + box.layer);
+    if (port) {
+      shape.addEventListener("click", () => onPort(port));
+      if (port.cutout_center_mm) {
+        const [cx, cy] = port.cutout_center_mm;
+        const span = port.cutout_width_mm || 1.6;
+        const [dx, dy] = ["left", "right"].includes(port.cutout_edge) ? [wall, span] : [span, wall];
+        rect("cutout:" + port.ref, cx - dx / 2, cy - dy / 2, dx, dy, "slot");
+      }
+      if (port.sweep_bounds_mm && (selected.includes(box.ref) || selected.includes("plug:" + box.ref))) {
+        const [[ax, ay], [bx, by]] = port.sweep_bounds_mm;
+        const left = Math.min(ax, 0), upper = Math.max(by, height);
+        svg.setAttribute("viewBox", [left - 1, height - upper - 1,
+          Math.max(width, bx) - left + 2, upper - Math.min(ay, 0) + 2].join(" "));
+        rect("plug:" + box.ref, ax, ay, bx - ax, by - ay, "sweep");
+      }
+    }
+  }
+  if (issue?.position_mm) {
+    const [x, y] = issue.position_mm;
+    rect("问题位置", x - .65, y - .65, 1.3, 1.3, "marker");
+  }
+  return svg;
+}
+
+function deliveryLink(url, name, label) {
+  const link = el("a", label, "btn sm");
+  link.download = name;
+  link.href = url + "&file=" + name;
+  return link;
+}
+
+function deliveryCost(data, outputs) {
+  const cost = data.cost;
+  const settings = cost?.inputs || {};
+  const card = deliveryCard("批次成本核算");
+  const grid = el("div", undefined, "delivery-fields");
+  const inputs = {};
+  const amounts = { pcb_unit_cost: "制板 · 元/板", setup_cost: "开机 · 元/批", smt_point_cost: "贴片 · 元/点" };
+  for (const [name, text] of Object.entries({ board_count: "板数", spare_ratio: "备料率（0.1 为 10%）", ...amounts })) {
+    const label = el("label", text);
+    const input = el("input");
+    const count = name === "board_count";
+    Object.assign(input, { type: "number", name, step: count ? 1 : "any", min: count ? 1 : 0,
+      required: count || name === "spare_ratio", placeholder: "待补价",
+      value: settings[name] ?? (count ? 10 : name === "spare_ratio" ? "0.10" : "") });
+    inputs[name] = input;
+    label.append(input);
+    grid.append(label);
+  }
+  const components = el("details");
+  const refs = el("div", undefined, "delivery-actions");
+  for (const part of data.components) {
+    if (part.status === "mounting_hole") continue;
+    const fixed = part.status === "dnp";
+    const row = check("dnp_refs", part.ref, part.ref + (part.status === "manual" ? " 手插" : ""),
+      fixed || settings.dnp_refs?.includes(part.ref));
+    row.querySelector("input").disabled = fixed;
+    refs.append(row);
+  }
+  components.append(el("summary", "未装件 DNP · 勾选后不计用量和贴装点"), refs);
+  const quotes = el("details");
+  const editor = el("textarea");
+  editor.rows = 5;
+  editor.spellcheck = false;
+  editor.setAttribute("aria-label", "阶梯价格表 JSON");
+  editor.placeholder = JSON.stringify([{lcsc_part: "C100", source: "供应商报价", currency: "CNY",
+    valid_until: "2026-12-31", tiers: [[1, "0.12"], [30, "0.08"]], moq: 25, pack_multiple: 10}], null, 2);
+  if (settings.price_table?.length) editor.value = JSON.stringify(settings.price_table, null, 2);
+  const file = el("input");
+  Object.assign(file, { type: "file", accept: ".json,application/json" });
+  file.setAttribute("aria-label", "加载本地报价文件");
+  file.addEventListener("change", async () => {
+    if (file.files[0]) {
+      editor.value = await file.files[0].text();
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  quotes.append(el("summary", "导入或粘贴阶梯报价"), file, el("p", "人民币报价数组，金额建议用十进制字符串。", "delivery-hint"), editor);
+  const result = el("div", undefined, "delivery-results");
+  if (cost) {
+    const total = el("div", undefined, "delivery-line");
+    if (cost.complete && cost.grand_total != null) {
+      total.append(el("strong", "整批 ¥" + cost.grand_total), el("span", "¥" + cost.per_board + " / 板"));
+    } else {
+      total.append(el("strong", "已知小计 ¥" + cost.known_subtotal), el("span", "报价不完整", "review-badge warn"));
+    }
+    result.append(total, el("p", cost.as_of_date + " · " + cost.board_count + " 块板 · " +
+      cost.smt_points + " 个贴装点", "delivery-hint"));
+    const lines = cost.lines.map(line => {
+      const label = el("span", line.lcsc_part);
+      label.append(el("small", line.refs.join("、")));
+      const price = line.unit_price != null ? el("span", "¥" + line.unit_price) : line.status === "dnp" ?
+        "DNP" : deliveryBadge(line.price_status === "expired" ? "expired" : "missing");
+      if (line.unit_price != null) price.append(el("small", "≥ " + line.tier_min_qty + " 只"));
+      return [label, line.with_spare, line.purchase_qty ?? "—", price, line.subtotal ?? "—"];
+    });
+    result.append(table(["料号 / 位号", "含备料", "采购", "阶梯价", "小计"], lines));
+    if (cost.missing_or_expired_parts.length || cost.missing_fees.length) {
+      const warning = el("div", undefined, "review-note warn");
+      for (const action of new Set(cost.lines.map(line => line.action).filter(Boolean))) {
+        const names = cost.lines.filter(line => line.action === action).flatMap(line => line.refs);
+        warning.append(el("p", names.join("、") + " · " + action));
+      }
+      if (cost.missing_fees.length) warning.append(el("p", "请补充 " + cost.missing_fees.map(k => amounts[k]).join("、")));
+      result.append(warning);
+    }
+    result.append(el("p", cost.note, "delivery-hint"));
+    if (outputs) result.append(deliveryLink(outputs, "cost.json", "导出 cost.json"));
+  }
+  card.append(grid, components, quotes, result);
+  function read() {
+    const params = { dnp_refs: Array.from(refs.querySelectorAll("input:checked"), n => n.value) };
+    for (const [key, input] of Object.entries(inputs)) {
+      if (input.value !== "") params[key] = key === "board_count" ? Number(input.value) : input.value;
+    }
+    try {
+      params.price_table = JSON.parse(editor.value.trim() || "[]");
+      if (!Array.isArray(params.price_table)) throw Error();
+    } catch {
+      throw Error("请提供有效的 JSON 报价数组，检查括号、引号和逗号。");
+    }
+    return params;
+  }
+  return { card, result, read };
+}
+
+function deliveryManifest(data, outputs) {
+  const card = deliveryCard("制造包校验与交付清单");
+  const manifest = data.delivery_manifest;
+  const summary = el("div", undefined, "delivery-scopes");
+  for (const [key, label] of Object.entries(deliveryScopes)) {
+    const item = el("div", label);
+    item.append(deliveryBadge(data.scope_status[key]));
+    if (key === data.scope) item.classList.add("current");
+    summary.append(item);
+  }
+  card.append(summary);
+  if (data.integrity?.ok === false)
+    card.append(el("p", "篡改或文件丢失 · " + data.integrity.tampered_files.join("、") + "，已停用下载。", "review-note bad"));
+  if (!manifest) {
+    card.append(el("p", "在「产物文件」页导出原生制造包，再核查当前版本。缺少文件仍可单独估算成本。", "delivery-hint"));
+    return card;
+  }
+  const labels = {
+    version_mismatch: "版本或哈希不符", missing_file: "缺少文件", missing_drill: "缺少钻孔文件",
+    corrupt_zip: "压缩包损坏", bottom_mirror: "底层坐标镜像", missing_bom: "BOM 漏件",
+    missing_placement: "漏贴", duplicate_ref: "重复位号", wrong_part: "错料", missing_readback: "无 PCB 回读",
+    format_unverified: "缺少零错误格式校验证据", netlist_unverified: "网表未确认一致", electrical_unverified: "电气核查未通过",
+    routing_unverified: "布线或 DRC 未通过", incomplete_step: "装配 STEP 覆盖不足",
+    assembly_unverified: "整机装配未通过", candidate_not_accepted: "候选未接受",
+    position_mismatch: "贴装坐标不符", angle_mismatch: "贴装角度不符", wrong_layer: "板面不符",
+    invalid_pnp_frame: "贴装坐标系无效", board_only: "仅含板体", unverified: "未确认模型覆盖",
+    missing_top_copper: "缺少顶层铜", missing_bottom_copper: "缺少底层铜",
+    missing_top_mask: "缺少顶层阻焊", missing_bottom_mask: "缺少底层阻焊",
+    unexpected_placement: "存在不应贴装的位号", unexpected_ref: "多余位号", unreadable_table: "无法解析清单",
+    outline_size_mismatch: "板框尺寸不符", missing_outline: "缺少板框",
+  };
+  for (const issue of manifest.issues) {
+    const row = [deliveryScopes[issue.scope], issue.filename, issue.ref, labels[issue.code] ||
+      deliveryStates[issue.code] || issue.code, labels[issue.detail] || deliveryStates[issue.detail] || issue.detail].filter(Boolean);
+    card.append(el("p", row.join(" · "), "delivery-alert"));
+  }
+  const rows = manifest.files.map(file => {
+    const label = el("span", file.filename);
+    label.append(el("small", (file.required_for_scope ? "必需" : "附加") + (file.source_rev ? " · v" + file.source_rev : "")));
+    const hash = el("details", undefined, "delivery-hash");
+    if (file.sha256) hash.append(el("summary", file.sha256.slice(0, 10) + "…"), el("code", file.sha256));
+    return [label, file.sha256 ? hash : "—", deliveryBadge(file.status)];
+  });
+  card.append(table(["文件", "SHA-256", "状态"], rows));
+  if (manifest.placement.checks?.length) {
+    const detail = el("details");
+    const modes = { dnp: "未装", manual: "手插", mounting_hole: "安装孔", fitted: "贴片" };
+    const checks = manifest.placement.checks.map(item => [item.ref, modes[item.assembly],
+      item.deviation_mm?.toFixed(3) ?? "—", item.angle_error_deg?.toFixed(2) ?? "—"]);
+    detail.append(el("summary", "逐位号核查与豁免"), table(["位号", "装配", "偏差 mm", "角差 °"], checks));
+    card.append(detail);
+  }
+  if (outputs) card.append(deliveryLink(outputs, "delivery_manifest.json", "下载 delivery_manifest.json"));
+  return card;
 }
 
 /* v0.21 • selected RC branch, local measurements only */

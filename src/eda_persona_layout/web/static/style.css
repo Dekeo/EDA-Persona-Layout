@@ -4874,7 +4874,7 @@ button.side-eda.offline,
 @media (max-width: 540px) {
   .pane-title { flex-wrap: wrap; }
   .pane-title > strong { display: none; }
-  .preview-pane .pane-tabs { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .preview-pane .pane-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .preview-pane .pane-tabs button { padding-inline: 4px; }
   .pane-head .pane-actions .btn { padding-inline: 7px; }
   .plan-rule-row { grid-template-columns: 1fr; gap: 4px; }
@@ -5555,4 +5555,119 @@ button.side-eda.offline,
   .sim-table td:last-child { grid-area: 3 / 2; }
   .sim-chart .sim-bar { gap: 5px; font-size: 12px; }
   .sim-chart .btn { padding-inline: 4px; }
+}
+
+/* v0.22 • delivery and batch costs */
+.delivery-view, .delivery-form, .delivery-card, .delivery-results, .delivery-findings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  min-width: 0;
+  gap: 10px;
+}
+.delivery-view {
+  flex: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.delivery-card {
+  border: 1px solid var(--border-composer);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--bg-canvas);
+}
+.delivery-line, .delivery-actions, .delivery-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.delivery-line h3 { font-size: 15px; }
+.delivery-toolbar {
+  position: sticky;
+  z-index: 1;
+  top: -14px;
+  background: var(--bg-canvas);
+  padding-block: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.delivery-view :is(button, input, select, summary, .delivery-figure) { scroll-margin-top: 50px; }
+.delivery-actions { justify-content: flex-start; gap: 6px 8px; }
+.delivery-actions:empty, .delivery-results:empty, .delivery-figure:empty { display: none; }
+.delivery-actions .check { font-size: 12px; gap: 4px; }
+.delivery-actions [aria-pressed="true"] {
+  color: var(--accent-hover);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.delivery-hint, .delivery-view small, .delivery-readout, .delivery-fields label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.delivery-figure {
+  padding: 12px;
+  background: var(--surface-subtle);
+  border-radius: 8px;
+}
+.delivery-figure img, .delivery-figure svg { display: block; width: 100%; height: 174px; object-fit: contain; }
+.delivery-figure rect { stroke: var(--text-secondary); stroke-width: 1; vector-effect: non-scaling-stroke; fill: var(--border-composer); }
+.delivery-figure .pcb { fill: var(--bg-canvas); }
+.delivery-figure .bottom { stroke-dasharray: 3 2; }
+.delivery-figure .hole { fill: var(--bg-canvas); }
+.delivery-figure .sweep { fill-opacity: .3; stroke: var(--accent); stroke-dasharray: 4 2; pointer-events: none; }
+.delivery-figure .slot, .delivery-figure .port { fill: var(--accent-soft); stroke: var(--accent); }
+.delivery-figure .port { cursor: pointer; }
+.delivery-figure .selected, .delivery-figure .port:hover { fill: var(--accent); stroke: var(--accent-hover); }
+.delivery-figure .problem { fill: var(--bad-soft); stroke: var(--bad); stroke-width: 2; }
+.delivery-figure .marker { fill: var(--bad); stroke: var(--bg-canvas); pointer-events: none; }
+.delivery-readout { display: grid; gap: 3px; }
+@container pane (min-width: 480px) {
+  .delivery-card:has(.delivery-figure) { grid-template-columns: minmax(0, 1fr) minmax(184px, .9fr); }
+  .delivery-card:has(.delivery-figure) > :is(.delivery-line, .delivery-actions, .delivery-findings) { grid-column: 1 / -1; }
+  .delivery-figure { grid-area: 3 / 1 / 4 / 2; }
+  .delivery-readout { grid-area: 3 / 2 / 4 / 3; align-self: center; gap: 6px; }
+}
+.delivery-readout strong { color: var(--text-primary); }
+.delivery-problem { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
+.delivery-locate { padding: 4px 0; background: transparent; border: none; text-align: left; }
+.delivery-locate:hover { text-decoration: underline; }
+.delivery-locate, .delivery-readout .delivery-error { color: var(--bad); font-weight: 600; }
+.delivery-fields { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); }
+.delivery-fields label { display: grid; gap: 4px; }
+.delivery-fields input, .delivery-view textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-composer);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+.delivery-view textarea { resize: vertical; font: 12px/1.5 var(--font-mono); }
+.delivery-view input[type="file"] { width: 100%; font-size: 12px; }
+.delivery-view summary { color: var(--accent-hover); cursor: pointer; }
+.delivery-view details[open] > * + * { margin-top: 7px; }
+.delivery-results strong { font-size: 16px; }
+.delivery-view a.btn { justify-self: start; white-space: normal; }
+.delivery-scopes { display: grid; grid-template-columns: repeat(3, 1fr); font-size: 12px; }
+.delivery-scopes > div { display: grid; justify-items: start; gap: 6px; padding-block: 8px; border-top: 2px solid var(--border-composer); }
+.delivery-scopes .current { border-color: var(--accent); font-weight: 600; }
+.delivery-view .review-badge { padding: 2px 6px; font-size: 11px; }
+.delivery-view .delivery-alert { border-left: 3px solid var(--warn); padding-left: 8px; font-size: 12px; }
+.delivery-view .delivery-alert + .delivery-alert { margin-top: -5px; }
+.delivery-view .tablewrap { border-radius: 6px; }
+.delivery-view th, .delivery-view td { padding: 7px 6px; font-size: 12px; color: var(--text-secondary); }
+.delivery-view td:first-child { color: var(--text-primary); }
+.delivery-view small { display: block; margin-top: 2px; font-size: 11px; }
+.delivery-results td:not(:first-child), .delivery-results th:not(:first-child) { text-align: right; white-space: nowrap; }
+.delivery-hash { font: 11px/1.6 var(--font-mono); min-width: 92px; }
+.delivery-hash code { word-break: break-all; }
+.delivery-view :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@container pane (max-width: 380px) {
+  .delivery-card { padding: 10px; }
+  .delivery-figure img, .delivery-figure svg { height: 138px; }
+  .delivery-view th, .delivery-view td { padding-inline: 4px; }
+  .delivery-view select { max-width: 100%; }
 }

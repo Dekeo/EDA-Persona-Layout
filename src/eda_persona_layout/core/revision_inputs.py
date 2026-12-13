@@ -49,7 +49,7 @@ def index_parts(design: CircuitDesign, rev: int) -> dict[str, ComponentSpec]:
     return result
 
 
-def _readback(project: Path, rev: int):
+def _readback(project: Path, rev: int, *, strict=False):
     from ..eda.eprj3 import Eprj3IO, _parts
 
     # Eprj3IO converts SCH and PCB coordinates to mm and validates document identities.
@@ -60,6 +60,8 @@ def _readback(project: Path, rev: int):
     for error in source.errors:
         if error.startswith("Duplicate schematic designator:"):
             raise RevisionError("duplicate_designator", f"v{rev} {error}")
+        if strict:
+            raise RevisionError("readback_error", f"v{rev} {error}")
     offsets = source.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
     # Read angles before the placement model's 90-degree rounding. TMPcbComponent.angle
     # is already CCW. Schematic rotation uses the same inverse as Eprj3IO.read.
@@ -99,6 +101,10 @@ class RevisionFiles:
     project: Path | None
     data: dict[str, bytes]
     hashes: dict[str, str]
+
+    def pcb_readback(self):
+        """Independently read saved poses even when a design snapshot exists."""
+        return _readback(self.project, self.rev, strict=True) if self.project else None
 
     @property
     def input_hash(self) -> str:

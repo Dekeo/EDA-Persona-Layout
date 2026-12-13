@@ -14,6 +14,7 @@ from uuid import uuid4
 from zipfile import ZipFile, is_zipfile
 
 from ..core.models import NetLabel, Point2D, WireSegment
+from ..core.revision_meta import read_revision_meta, sha256
 from ..core.units import (
     mm_to_pcb_mil,
     mm_to_sch_unit,
@@ -816,6 +817,9 @@ def _verify_saved(index, design, placement, parts):
 
 
 def export_mfg(index: Path, executable=None) -> Path:
+    from ..manufacturing.placement import parse_bom
+    from ..manufacturing.validate import project_hash
+
     index = index.resolve(strict=True)
     executable = executable or discover_lceda_executable()
     if not executable:
@@ -825,10 +829,14 @@ def export_mfg(index: Path, executable=None) -> Path:
     if not resolved or not manifest.get("metadata", {}).get("nativeParts"):
         raise ValueError("该工程缺少已验证的原生 LCSC 封装")
     bridge = LcedaCliBridge(executable, dry_run=False)
+    revision = read_revision_meta(index.parent.parent)
     with TemporaryDirectory() as tmp:
         # Read a private snapshot, including when the user has the delivered board open.
-        snapshot = Path(tmp) / "project" / index.parent.name
+        # Windows TEMP can use an 8.3 alias. Canonicalise the private root before
+        # checking each file for junctions and symlinks.
+        snapshot = Path(tmp).resolve(strict=True) / "project" / index.parent.name
         shutil.copytree(index.parent, snapshot)
+        source_hash = project_hash(snapshot)
         with bridge.headless(snapshot / index.name) as session:
             _activate(session, snapshot / index.name, "pcbs")
             outcome = session.invoke(
@@ -838,14 +846,17 @@ def export_mfg(index: Path, executable=None) -> Path:
                 const columns=fields.map((property,i)=>({property,title:property,sort:null,
                     group:property==='Supplier Part'?'Yes':'No',orderWeight:10-i}));
                 let scope='assembly';
+                let stepError=null;
                 const files = [
                     ['bom.csv',()=>m.getBomFile('bom','csv',undefined,undefined,undefined,
                         fields,columns)],
                     ['gerber.zip',()=>m.getGerberFile('gerber')],
                     ['pnp.csv',()=>m.getPickAndPlaceFile('pnp','csv','mm')],
                     ['board.step',async ()=>{
-                        const assembly=await m.get3DFile('board','step',['Component Model'],'Outfit',false).catch(()=>null);
+                        const assembly=await m.get3DFile('board','step',['Component Model'],'Outfit',false)
+                            .catch(err=>{stepError=String(err); return null;});
                         if (assembly?.size) return assembly;
+                        stepError ||= 'No assembly STEP returned';
                         scope='board_only';
                         return await m.get3DFile('board','step',[],'Outfit',false);
                     }]
@@ -858,7 +869,7 @@ def export_mfg(index: Path, executable=None) -> Path:
                             throw Error('Export failed: ' + name);
                     } catch (err) { errors[name]=String(err); }
                 }
-                return {scope,errors};
+                return {scope,errors,stepError};
             """,
                 {"dir": Path(tmp).as_posix()},
                 timeout=300,
@@ -875,12 +886,10 @@ def export_mfg(index: Path, executable=None) -> Path:
                 if not blob:
                     raise ValueError("Empty export")
                 if name == "bom.csv":
-                    with path.open(encoding="utf-16", newline="") as f:
-                        bom = {
-                            ref.strip(): row["Supplier Part"].strip()
-                            for row in csv.DictReader(f, delimiter="\t")
-                            for ref in row["Designator"].split(",")
-                        }
+                    rows = parse_bom(blob)
+                    bom = {row["ref"]: row["lcsc_part"] for row in rows}
+                    if len(rows) != len(bom):
+                        raise ValueError("导出 BOM 包含重复位号")
                     if any(bom.get(ref) != p["lcsc_id"] for ref, p in resolved.items()):
                         raise ValueError("导出 BOM 位号与已选 LCSC 料号不一致")
                 if name == "gerber.zip" and not is_zipfile(path):
@@ -894,7 +903,11 @@ def export_mfg(index: Path, executable=None) -> Path:
             raise ValueError("制造文件全部导出失败：" + str(errors))
         data[Path("export.json")] = json.dumps(
             {
+                "source_rev": revision.rev if revision else None,
+                "project_hash": source_hash,
+                "sha256": {p.name: sha256(blob) for p, blob in data.items()},
                 "step_scope": outcome["scope"] if Path("board.step") in data else None,
+                "assembly_step_error": outcome.get("stepError"),
                 "files": [p.name for p in data],
                 "errors": errors,
             },

@@ -160,6 +160,49 @@ def diff_revisions(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("check-assembly")
+def check_assembly_command(rev_dir: Path, out: Path | None = None):
+    """Reconstruct a closed assembly and write assembly_report.json."""
+    from .manufacturing.workflow import run_assembly
+
+    try:
+        report = run_assembly(rev_dir, out)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False))
+    if report["status"] not in ("passed", "not_applicable"):
+        raise typer.Exit(1)
+
+
+@app.command("verify-delivery")
+def verify_delivery_command(
+    rev_dir: Path,
+    scope: Annotated[str, typer.Option("--scope", help="pcb_only | pcba | full_assembly")],
+    price_table: Path | None = None,
+    boards: Annotated[int, typer.Option("--boards", min=1)] = 10,
+    out: Path | None = None,
+):
+    """Check one accepted revision and write cost, assembly and delivery JSON."""
+    from decimal import Decimal
+
+    from .manufacturing.workflow import run_delivery
+
+    try:
+        params = {}
+        if price_table:
+            data = json.loads(price_table.read_bytes(), parse_float=Decimal)
+            params = {"price_table": data} if isinstance(data, list) else data
+            if not isinstance(params, dict) or params.keys() & {"scope", "rev", "out", "rev_dir"}:
+                raise ValueError("无效的价格表参数")
+        params["board_count"] = boards
+        result = run_delivery(rev_dir.resolve(), scope=scope, out=out, **params)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result["delivery_manifest"], ensure_ascii=False))
+    if not result["delivery_manifest"]["released"]:
+        raise typer.Exit(1)
+
+
 @app.command("export-mfg")
 def export_mfg_command(project: Path):
     """Export native BOM, Gerber, pick-and-place and STEP beside a delivered project."""

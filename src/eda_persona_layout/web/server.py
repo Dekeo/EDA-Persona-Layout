@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 import zipfile
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -34,6 +35,7 @@ from ..firmware.workflow import firmware_check
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
+from ..manufacturing.workflow import delivery_view, download_bytes, run_delivery
 from ..persona.learner import apply_learning, learn_from_edit, undo_learning
 from ..persona.profile import (
     STYLE_LOCK,
@@ -445,7 +447,7 @@ def create_server(
                 url = urlsplit(self.path)
                 if self.command == "GET":
                     if url.path.startswith("/api/runs/") and url.path.endswith(
-                        ("/firmware", "/simulation")
+                        ("/firmware", "/simulation", "/delivery-check")
                     ):
                         return self.session_action(
                             url.path, {}, parse_qs(url.query, keep_blank_values=True)
@@ -461,7 +463,10 @@ def create_server(
                         return self.send_data({"error": "请求过大"}, status=413)
                     if size and self.headers.get_content_type() != "application/json":
                         return self.send_data({"error": "需要 JSON 请求"}, status=415)
-                    body = json.loads(self.rfile.read(size) or b"{}")
+                    body = json.loads(
+                        self.rfile.read(size) or b"{}",
+                        parse_float=Decimal if url.path.endswith("/delivery-check/run") else float,
+                    )
                     if not isinstance(body, dict):
                         raise ValueError
                 return self.mutate(url.path, body, parse_qs(url.query, keep_blank_values=True))
@@ -931,6 +936,50 @@ def create_server(
                 return self.send_data(report.model_dump(mode="json"))
             return self.send_data({"error": "未找到"}, status=404)
 
+        def delivery_check(self, entry, body, query):
+            review = ReviewSession(entry["folder"], entry["payload"])
+            default = review.index.accepted_revision
+            if self.command == "GET":
+                if query.keys() - {"rev", "scope", "file"} or any(
+                    len(v) != 1 for v in query.values()
+                ):
+                    raise RevisionError("invalid_query", "不支持的交付核查参数")
+                if "rev" in query and not (query["rev"][0].isascii() and query["rev"][0].isdigit()):
+                    raise RevisionError("invalid_revision", "请指定单一整数版本号。")
+                rev = int(query["rev"][0]) if "rev" in query else default
+                review.get(rev)
+                folder = review.folder(rev)
+                result = delivery_view(folder, rev, query.get("scope", [None])[0])
+                if "file" in query:
+                    name = query["file"][0]
+                    return self.send_data(download_bytes(result, name), filename=name)
+                return self.send_data(result)
+            if query or body.keys() - {
+                "rev",
+                "scope",
+                "board_count",
+                "spare_ratio",
+                "price_table",
+                "dnp_refs",
+                "pcb_unit_cost",
+                "setup_cost",
+                "smt_point_cost",
+            }:
+                raise RevisionError("invalid_query", "仅接受本版交付范围及计价参数")
+            rev = body.pop("rev", default)
+            review.get(rev)
+            try:
+                result = run_delivery(
+                    review.folder(rev), rev=rev, scope=body.pop("scope", None), **body
+                )
+            except ValidationError as exc:
+                raise RevisionError(
+                    "invalid_price", "请核对板数、备料率、人民币阶梯报价和有效期"
+                ) from exc
+            with lock:
+                entry["payload"] = review.attach(entry["payload"])
+            return self.send_data(result)
+
         def simulation(self, entry, action, body, query):
             review = ReviewSession(entry["folder"], entry["payload"])
             rid = review.root.name
@@ -1045,6 +1094,10 @@ def create_server(
                     or not published_file(folder / "workflow_trace.json")
                 ):
                     return self.send_data({"error": "会话目录已变更"}, status=403)
+                if (self.command == "GET" and parts[1:] == ["delivery-check"]) or (
+                    self.command == "POST" and parts[1:] == ["delivery-check", "run"]
+                ):
+                    return self.delivery_check(entry, body, query)
                 if (self.command == "GET" and parts[1:] == ["simulation"]) or (
                     self.command == "POST"
                     and parts[1:] in (["simulation", "run"], ["simulation", "apply"])

@@ -20,6 +20,7 @@ def test_simulation_tab_and_strict_csp():
         "diff",
         "firmware",
         "simulation",
+        "delivery",
     ]
     assert tabs.count('id="pane-tab-simulation">仿真</button>') == 1
     assert not re.search(

@@ -30,7 +30,7 @@ def test_diff_entry_points_and_legacy_ids():
         assert HTML.count(f'id="{dom_id}"') == 1, dom_id
     assert "许愿式硬件工作台" in HTML and "showModal()" in JS
     assert re.search(r'<button[^>]*role="tab"[^>]*data-pane="diff"[^>]*>改版对照</button>', HTML)
-    assert HTML.count('role="tab" data-pane=') == 8
+    assert HTML.count('role="tab" data-pane=') == 9
 
 
 def test_diff_view_is_csp_safe():

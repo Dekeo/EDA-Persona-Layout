@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.21.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.22.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -24,6 +24,45 @@
 所以 **EDA-Persona & Layout** 换了一个思路：**把大模型擅长的语义规划、习惯抽象与交叉审查，和立创真实器件库 + 确定性 Python 几何/物理求解器拆开**。你既可以从一句话“许愿”并在多轮对话里持续改板，生成带真实 LCSC 料号的原理图、物理与结构友好 PCB 布局及结构接口清单，也可以把已有的 `.eprj3` 工程丢进来按自己的习惯重构原理图、优化 PCB 布局或做电气与结构排查。
 
 ---
+
+## v0.22.0 交付与成本
+
+在工作台打开已接受版本，先从「产物文件」导出原生制造文件，再到「交付与成本」选范围、填板数和报价，点击「核查交付并计价」。没有制造文件也可以估算成本。候选版只能预检，正式交付绑定当前已接受版及其内容摘要。系统止于导出，不会下单。装配卡上的「从该问题发起改板」会预填指令并打开 v0.19 范围确认，替代料也需要用户确认。
+
+| 交付范围 | 放行条件 |
+| --- | --- |
+| `pcb_only` 制板 | 当版格式错误为零，网表一致，电气和布线无阻断。Gerber 压缩包、双面铜层和阻焊、钻孔及板框尺寸通过核查。无法解析的板框须人工复核。 |
+| `pcba` 加做贴片 | 另查 UTF-16 或 UTF-8 分组 BOM、位号、料号、板面和贴装坐标。原生 PnP 按 Ref X/Y 对照封装原点，只有 Mid X/Y 时按中心核对。默认使用毫米、逆时针方向，位置和旋转容差分别为 0.05 mm 和 0.1°。 |
+| `full_assembly` 带壳整机 | 另查外壳清单、壳体模型、STEP 位号覆盖、装配方向及已通过的闭合装配报告。缺模型、只有板体、插拔空间未验证或裸板模式均不放行整机。 |
+
+版本根目录为 v1，后续版本使用对应的 `rev_N` 目录。将下方 `$rev` 换成要核查的目录。省略 `--out` 时，报告保存到本版目录。指定新的输出目录可得到带制造文件副本的独立清单。校验阻断或需要复核时，CLI 仍输出报告并返回非零退出码。
+
+```powershell
+.\.venv\Scripts\eda-persona.exe check-assembly $rev
+.\.venv\Scripts\eda-persona.exe verify-delivery $rev --scope pcba --price-table prices.json --boards 10 --out outputs/batch-review
+```
+
+CLI 的 `prices.json` 可使用下方对象，也可仅传报价数组。工作台「导入或粘贴阶梯报价」使用其中的 `price_table` 数组，其余参数在表单填写。金额用人民币十进制字符串，备料率 0.10 表示 10%。
+
+```json
+{
+  "spare_ratio": "0.10",
+  "pcb_unit_cost": "3.50",
+  "setup_cost": "12.00",
+  "smt_point_cost": "0.05",
+  "dnp_refs": [],
+  "price_table": [
+    {"lcsc_part":"C100","source":"示例报价","currency":"CNY","valid_until":"2027-12-31",
+     "tiers":[[1,"0.12"],[30,"0.08"]],"moq":25,"pack_multiple":10}
+  ]
+}
+```
+
+若每板只装两个 C100，10 块板需 20 只，加备料为 22 只，起订 25 只、每包 10 只，最终采购 30 只。按 0.08 元计料费 2.40 元，整批 50.40 元，均摊 5.04 元。将 R2 标为 DNP 后仍买 30 只，贴装点从 20 降至 10，整批 49.90 元。明细按分四舍五入，均摊从整批金额计算。缺价、过期或缺必要工费时，`cost.json` 只给出已知小计，`grand_total` 和均摊均为空。手插件计用量、免贴装点，安装孔和 DNP 均不计用量。
+
+闭合装配以外底面为 Z 零点，沿用 `enclosure_spec.json`。默认检查 0.1 mm 壳内间隙，距阈值 0.001 mm 内须复核。板框左下、右下、左上三个基准点逐点比对，残差不得超过 0.01 mm。插头包络从设计快照的 `metadata.plug_models` 按位号读取，每项含 `width_mm`、`height_mm`、`depth_mm`。平放打印的 SCAD 保持不变。内置解析几何针对轴对齐长方体和轴向扫掠，异形器件、圆柱支柱按包围盒预警。可选扩展 `pip install ".[step]"` 提供 `mechanical.interference.check_step_pair`，用于精查已在同一装配坐标系下的两个 STEP 实体。
+
+原生导出的 `mfg/<批次>/export.json` 保存来源版本、工程摘要、各文件 SHA-256 和单项错误。核查只读取最新一次导出，旧格式缺少来源证据时请重新导出。`assembly_report.json` 记录配准、覆盖与干涉位置。`delivery_manifest.json` 记录三档结论及各文件的相对路径和摘要。再次调用 `eda_persona_layout.manufacturing.validate.verify_manifest_integrity(path)` 可从 `tampered_files` 定位改动。请独立留存原始清单，SHA-256 校验无法认证同时被重写并重新计算摘要的文件和清单。
 
 ## v0.21 单极点 RC 仿真
 
