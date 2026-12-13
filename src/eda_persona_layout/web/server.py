@@ -29,6 +29,8 @@ from ..eda.cli_bridge import (
 from ..eda.eprj3 import Eprj3IO
 from ..eval.cases import discover_cases
 from ..eval.model_matrix import ModelMatrixEvaluator
+from ..firmware.build import ObservationRequest
+from ..firmware.workflow import firmware_check
 from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
@@ -432,6 +434,10 @@ def create_server(
             try:
                 url = urlsplit(self.path)
                 if self.command == "GET":
+                    if url.path.startswith("/api/runs/") and url.path.endswith("/firmware"):
+                        return self.session_action(
+                            url.path, {}, parse_qs(url.query, keep_blank_values=True)
+                        )
                     if url.path.startswith("/api/runs/") and url.path.endswith("/diff"):
                         rid = unquote(url.path.removeprefix("/api/runs/").removesuffix("/diff"))
                         return self.run_diff(rid, parse_qs(url.query, keep_blank_values=True))
@@ -913,6 +919,52 @@ def create_server(
                 return self.send_data(report.model_dump(mode="json"))
             return self.send_data({"error": "未找到"}, status=404)
 
+        def firmware(self, entry, action, body, query):
+            generate = action == "generate"
+            observation = None
+            review = ReviewSession(entry["folder"], entry["payload"])
+            rev = max(review.views)
+            if action == "observation":
+                if query:
+                    raise RevisionError("invalid_query", "观测记录不接受 URL 参数")
+                observation = ObservationRequest.model_validate(body)
+                rev = observation.rev
+            elif generate:
+                if (
+                    query
+                    or body.keys() - {"rev", "build"}
+                    or type(body.get("build", False)) is not bool
+                ):
+                    raise RevisionError("invalid_query", "仅支持版本号 rev 和布尔值 build")
+                rev = body.get("rev", rev)
+            elif query:
+                values = query.get("rev", [])
+                if (
+                    query.keys() != {"rev"}
+                    or len(values) != 1
+                    or not values[0].isascii()
+                    or not values[0].isdigit()
+                    or len(values[0]) > 10
+                ):
+                    raise RevisionError("invalid_revision", "rev 必须是单个正整数版本号")
+                rev = int(values[0])
+            view = review.get(rev)
+            result = firmware_check(
+                entry["folder"],
+                rev=rev,
+                generate=generate,
+                build=body.get("build", False),
+                observation=observation,
+                earlier=review.views,
+                previews={
+                    k: v for k, v in view["previews"].items() if k in ("sch_preview", "pcb_preview")
+                },
+            )
+            if generate:
+                with lock:
+                    entry["payload"] = review.attach(entry["payload"])
+            return self.send_data(result)
+
         def session_action(self, path, body, query):
             parts = unquote(path).removeprefix("/api/runs/").split("/")
             rid = parts[0]
@@ -932,6 +984,11 @@ def create_server(
                     or not published_file(folder / "workflow_trace.json")
                 ):
                     return self.send_data({"error": "会话目录已变更"}, status=403)
+                if (self.command == "GET" and parts[1:] == ["firmware"]) or (
+                    self.command == "POST"
+                    and parts[1:] in (["firmware", "generate"], ["firmware", "observation"])
+                ):
+                    return self.firmware(entry, parts[-1], body, query)
                 if self.command == "POST" and parts[1:] == ["chat"]:
                     return self.wish(body, entry)
                 if self.command == "POST" and parts[1:] == ["change-plan", "preview"]:

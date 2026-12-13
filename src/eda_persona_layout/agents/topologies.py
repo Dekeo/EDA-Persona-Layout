@@ -87,7 +87,8 @@ class _Circuit:
         nodes = defaultdict(list)
         for c in self.parts:
             for p in c.pins:
-                nodes[p.net].append((c.designator, p.number))
+                if p.net:
+                    nodes[p.net].append((c.designator, p.number))
         return ArchitecturePlan(
             project_name=name,
             board=BoardOutline(width_mm=70, height_mm=48),
@@ -198,7 +199,7 @@ def breathing_light(name):
     return c.build(name or "555-Breathing-Light")
 
 
-def controller(name, *, buck=False, esp=False):
+def controller(name, *, buck=False, esp=False, test_out=None):
     c = _Circuit()
     supply, cpu, io = "Supply", "Control", "Interfaces"
     c.usb(supply)
@@ -265,6 +266,19 @@ def controller(name, *, buck=False, esp=False):
             "1:BOOT0=GND 2:PF0=XI 3:PF1=XO 4:NRST=RST 5:VDDA=3V3 15:VSS=GND "
             "16:VDD=3V3 17:PA9=SCL 18:PA10=SDA 19:PA13=SWD 20:PA14=CLK",
         )
+        if test_out is not None:
+            from ..firmware.part_db import PINS
+
+            # Preserve physical pad order, including free pins, across both board revisions.
+            if test_out not in ("PA5", "PA6"):
+                raise ValueError("The test board supports PA5 or PA6")
+            wiring = {p.name: p.net for p in c.parts[-1].pins}
+            wiring[test_out] = "TEST_OUT"
+            c.parts[-1].pins = [
+                PinDef(number=str(p.pin_number), name=p.port_pin, net=wiring.get(p.port_pin))
+                for p in PINS
+            ]
+            c.part("TP1", "Test point", "TP-1MM", "other", io, (1.5, 1.5, 0), "1=TEST_OUT")
         c.part("Y1", "8MHz crystal", "3225", "crystal", cpu, (3.2, 2.5, 0.8), "1=XI 2=XO")
         c.cap("C3", "18pF", "XI", "GND", cpu)
         c.cap("C4", "18pF", "XO", "GND", cpu)
@@ -298,3 +312,8 @@ def controller(name, *, buck=False, esp=False):
     return c.build(
         name or ("Buck-Controller" if buck else "ESP32-Minimal" if esp else "STM32-Minimal")
     )
+
+
+def stm32_fixture(variant):
+    """Two revisions of the same board with a single moved test signal."""
+    return controller("STM32-Test", test_out={"old": "PA5", "new": "PA6"}[variant])

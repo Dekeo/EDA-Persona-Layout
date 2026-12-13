@@ -1,5 +1,6 @@
 """Command-line entry points for offline EasyEDA Pro projects."""
 
+import json
 import os
 import re
 import subprocess
@@ -41,6 +42,7 @@ from .eda.svg_preview import (
 from .eval.cases import run_all_cases
 from .eval.model_matrix import ModelMatrixEvaluator
 from .eval.sync_acceptance import sync_model_matrix_to_acceptance
+from .firmware.workflow import firmware_check
 from .llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient, resolve_provider
 from .llm.store import ProviderStoreManager
 from .persona.profile import (
@@ -64,6 +66,24 @@ from .skill_install import install_skill
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
+
+
+@app.command("firmware-check")
+def firmware_check_command(
+    run_or_rev_dir: Path,
+    build: Annotated[bool, typer.Option("--build")] = False,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+):
+    """Check and generate firmware for this revision. Optionally compile with Arm GCC."""
+    try:
+        result = firmware_check(run_or_rev_dir.resolve(), generate=True, build=build, out=out)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    if not result["pinmap"]["can_generate"] or (
+        build and result["build"]["compile_status"] != "passed"
+    ):
+        raise typer.Exit(1)
 
 
 @app.command("diff-revisions")

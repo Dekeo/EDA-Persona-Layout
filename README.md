@@ -5,7 +5,7 @@
 <p align="center">#嘉立创EDA AI生态热身赛</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.16.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v0.20.0-blue" alt="Version">
   <a href="https://lceda.cn"><img src="https://img.shields.io/badge/EDA-%E5%98%89%E7%AB%8B%E5%88%9BEDA%20%E4%B8%93%E4%B8%9A%E7%89%88%20CLI%20%2B%20.eprj3-orange" alt="EDA"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License"></a>
@@ -24,6 +24,23 @@
 所以 **EDA-Persona & Layout** 换了一个思路：**把大模型擅长的语义规划、习惯抽象与交叉审查，和立创真实器件库 + 确定性 Python 几何/物理求解器拆开**。你既可以从一句话“许愿”并在多轮对话里持续改板，生成带真实 LCSC 料号的原理图、物理与结构友好 PCB 布局及结构接口清单，也可以把已有的 `.eprj3` 工程丢进来按自己的习惯重构原理图、优化 PCB 布局或做电气与结构排查。
 
 ---
+
+## v0.20 固件核对
+
+在工作台选择离线 Mock 和「STM32F030F4P6 固件样板」，生成后打开「固件」。点击信号行，可在原理图和 PCB 中同时定位 MCU 与对端。先在 v1 点「生成并构建」，再发出改板指令 **将 TEST_OUT 从 PA5 改接到 PA6**。确认改板范围并生成 v2 后，固件页会标明 U2.11 → U2.12 的变化。重建只更新所选版本的固件目录。
+
+命令行可直接指定含工程快照的版本目录。会话根目录对应 v1，后续版本使用对应的 `rev_N` 子目录。把下方 `$rev` 换成实际版本目录。默认只核对并生成源码。加上 `--build` 后，若没有可用编译器或编译失败，命令返回非零退出码。
+
+```powershell
+$rev = ".\outputs\示例会话\rev_2"
+.\.venv\Scripts\eda-persona.exe firmware-check $rev
+.\.venv\Scripts\eda-persona.exe firmware-check $rev --build --out "$rev\firmware"
+```
+
+- 仅支持 **STM32F030F4P6 / TSSOP-20**。引脚依据 [ST DS9773 Rev 5](https://www.st.com/resource/en/datasheet/stm32f030f4.pdf#page=27) 图 9、表 11 和表 12。I2C1 使用 PA9、PA10 的 AF4。GPIO 输出用大写的 `*_OUT` 网络名，或在设计快照的 `metadata.gpio_outputs` 中显式列出大写网络名。保留晶振、供电、复位、启动与 SWD 引脚。
+- 在 `PATH` 中提供 `arm-none-eabi-gcc`，或把 `ARM_GCC_PATH` 设为编译器文件或其 bin 目录，再启动工作台。内置最小寄存器模板参照 [STM32CubeF0 v1.11.5](https://github.com/STMicroelectronics/STM32CubeF0/tree/v1.11.5) 和 [RM0360 表 75](https://www.st.com/resource/en/reference_manual/dm00091010-stm32f030x4x6x8xc-and-stm32f070x6xb-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=557)，使用复位默认 HSI 8 MHz、I2C1 100 kHz 与外部上拉。默认不探测地址、不烧录、不打开串口。
+- 默认输出到当前版本的 `firmware/`。只在 `generated/` 内更新模板，`user/app_main.c` 仅首次创建。`preferences.json` 的 `macro_prefix` 默认是 `BOARD`，与 `personal_style.json` 分开。`pinmap.json` 记录映射，`build.json` 记录构建和观测证据，`build/` 保存 ELF、MAP 和日志。当前版本重新构建后，台架与实板状态恢复为未验证。
+- 可在版本目录提供 `sch_pins.json` 与 `pcb_pads.json`，采用完整的端点到网络对象，如 `{"U2.17":"SCL","J3.3":"SCL"}`，未连接脚可用 `null`。原生交付有快照时也可从工程回读 PCB。只有快照时允许预览与试编译，未核实焊盘或仍有未布通连接时不能判为可交付。台架应答和实板观测可在构建后手动记录，分别判定。
 
 ## 核心能力一览
 

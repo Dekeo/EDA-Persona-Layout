@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -157,6 +158,16 @@ def _mock_revision(current_design, instruction, change_plan=None):
             plan.get_component(rule.target).edge_preference = rule.params["edge"]
         elif rule.kind == "allow_added_component":
             allowed = rule
+        elif rule.kind == "move_test_out":
+            mcu = plan.get_component(rule.target)
+            pin = next(p for p in mcu.pins if p.number == rule.params["from_pin"])
+            target = next((p for p in mcu.pins if p.number == rule.params["to_pin"]), None)
+            if target is None or target.net or pin.net != "TEST_OUT":
+                raise ValueError("TEST_OUT 原脚或目标脚不可用")
+            net = next(n for n in plan.nets if n.net_name == pin.net)
+            index = net.nodes.index((rule.target, pin.number))
+            target.net, pin.net = pin.net, None
+            net.nodes[index] = (rule.target, target.number)
     if (
         allowed
         and header_requested(instruction)
@@ -278,7 +289,12 @@ class ArchitectAgent:
             elif any(term in wish for term in ("stm32", "esp32", "最小系统")) and not any(
                 term in wish for term in ("buck", "dc-dc")
             ):
-                plan = controller(brief.project_name, esp="esp32" in wish)
+                test = re.search(r"test_out\s*(?:接|=)\s*(pa[56])\b", wish)
+                plan = controller(
+                    brief.project_name,
+                    esp="esp32" in wish,
+                    test_out=test[1].upper() if "stm32f030f4p6" in wish and test else None,
+                )
             else:
                 plan = controller(brief.project_name, buck=True)
             if current_design is None and brief.personal_style is not None:

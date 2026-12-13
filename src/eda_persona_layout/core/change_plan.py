@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import Field, model_validator
 
+from ..firmware.part_db import PACKAGE, PART, PART_DB
 from ..placement.constraints import EDGE_ANGLE
 from ..placement.extractor import ConstraintExtractor
 from ..placement.metrics import edge_gaps
@@ -322,7 +323,37 @@ def draft_change_plan(
     else:
         rule("must_not_change", "no_added_components")
     rule("must_not_change", "no_removed_components")
-    rule("must_not_change", "preserve_endpoints")
+    # Authorise precisely one endpoint substitution on the explicit firmware sample.
+    move = re.fullmatch(
+        r"\s*(?:把|将)?\s*TEST_OUT\s*从\s*(PA[56])\s*改接(?:到)?\s*(PA[56])\s*[。.]?\s*",
+        instruction,
+        re.IGNORECASE,
+    )
+    mcu = base_design.get_component("U2")
+    if move and mcu and (mcu.name, mcu.package) == (PART, PACKAGE):
+        pins = {p.port_pin: str(p.pin_number) for p in PART_DB[PART, PACKAGE].values()}
+        src, dst = move[1].upper(), move[2].upper()
+        if not any(
+            p.net == "TEST_OUT" and p.number == pins[src] and p.name == src for p in mcu.pins
+        ) or not any(p.number == pins[dst] and p.name == dst and not p.net for p in mcu.pins):
+            conflicts.append(
+                {
+                    "kind": "pin_conflict",
+                    "target": "U2",
+                    "message": "请核对 TEST_OUT 原脚与目标脚占用情况。",
+                }
+            )
+        rule(
+            "must_do",
+            "move_test_out",
+            "U2",
+            from_pin=pins[src],
+            to_pin=pins[dst],
+            from_port=src,
+            to_port=dst,
+        )
+    else:
+        rule("must_not_change", "preserve_endpoints")
     rule(
         "allowed_side_effect",
         "other_components_policy",
@@ -408,6 +439,25 @@ def _evaluate(rule, plan, diff, design, base, enclosure):
             f"禁止{label}器件",
             label + " " + "、".join(refs) if refs else "无变化",
             {"refs": refs},
+        )
+    if kind == "move_test_out":
+        old, new = params["from_pin"], params["to_pin"]
+        match = (
+            part
+            and part.name == PART
+            and part.package == PACKAGE
+            and any(
+                p.net == "TEST_OUT" and p.name == params["to_port"] and p.number == new
+                for p in part.pins
+            )
+            and diff.endpoints_added == [("TEST_OUT", ref, new)]
+            and diff.endpoints_removed == [("TEST_OUT", ref, old)]
+        )
+        return (
+            bool(match),
+            f"仅改接 TEST_OUT {ref}.{old} → {ref}.{new}",
+            "已按计划改接" if match else "实体脚或端点变化不符",
+            {"added": diff.endpoints_added, "removed": diff.endpoints_removed},
         )
     if kind == "preserve_endpoints":
         allowed = {

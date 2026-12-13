@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.19 — local console.
+/* EDA Persona Studio v0.20 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -21,6 +21,10 @@ const TEMPLATES = [
   [
     "555 呼吸灯 + Type-C 充电",
     "做一块锂电池供电的 555 呼吸灯板，带 TP4056 Type-C 充电管理、电源开关和充电状态指示灯。",
+  ],
+  [
+    "STM32F030F4P6 固件样板",
+    "设计 STM32F030F4P6 最小系统，TSSOP-20，I2C1 接 J3，TEST_OUT 接 PA5，连接 TP1 测试点。",
   ],
   [
     "STM32F103 最小系统",
@@ -949,10 +953,10 @@ $("pane-rev").onchange = () => {
   selectRevision(Number($("pane-rev").value));
 };
 document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
-  b.onclick = () => {
+  b.addEventListener("click", () => {
     paneTab = b.dataset.pane;
     renderPane();
-  };
+  });
 });
 function paneStatus(text, kind = "") {
   const p = $("pane-status");
@@ -1061,6 +1065,8 @@ function renderPane() {
         ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
         : "";
   $("pane-foot").title = rev?.output_dir || "";
+  if (rev && paneTab === "firmware")
+    $("pane-foot").textContent = "v" + rev.rev + " · 仅在本地生成和编译，不烧录、不占用串口";
 }
 const PANE_IMAGES = {
   sch: ["sch_preview", "原理图"],
@@ -1070,6 +1076,7 @@ const PANE_IMAGES = {
 function paneContent(rev) {
   if (!rev) return [el("p", "该会话暂无可预览的工程版本。", "pane-empty")];
   if (paneTab === "diff") return [diffContent()];
+  if (paneTab === "firmware") return [firmwareContent(rev)];
   if (paneTab === "enclosure" && rev.delivery?.include_enclosure === false)
     return [el("p", "当前为裸板 Demo 模式（未启用外壳装配约束）", "pane-note")];
   if (paneTab in PANE_IMAGES) {
@@ -1885,6 +1892,25 @@ function addRing(node) {
     node.after(ring);
   }
 }
+function highlightRefs(svg, refs) {
+  svg.querySelectorAll(".diff-svg-ring").forEach((n) => n.remove());
+  svg.querySelectorAll(".diff-svg-hit, .diff-svg-dim, .is-hl").forEach((n) =>
+    n.classList.remove("diff-svg-hit", "diff-svg-dim", "is-hl"),
+  );
+  const matches = refs.map((ref) => findRefNodes(svg, ref));
+  const hits = new Set(matches.flatMap((match) => match.hits));
+  const fallback = matches.some((match) => match.fallback);
+  svg.classList.toggle("diff-has-hl", hits.size > 0);
+  if (hits.size && !fallback) {
+    for (const n of svg.querySelectorAll(DIFF_REF_SELECTOR))
+      n.classList.toggle("diff-svg-dim", ![...hits].some((h) => h.contains(n) || n.contains(h)));
+  }
+  for (const node of hits) {
+    node.classList.add("diff-svg-hit", "is-hl");
+    addRing(node);
+  }
+  return { fallback, missing: refs.filter((_, i) => !matches[i].hits.length) };
+}
 function applyDiffHighlight() {
   const s = diffState;
   const ref = s.selectedDiffRef;
@@ -1893,24 +1919,9 @@ function applyDiffHighlight() {
     fig.miss.hidden = true;
     const svg = fig.svg;
     if (!svg) continue;
-    svg.querySelectorAll(".diff-svg-ring").forEach((n) => n.remove());
-    svg.querySelectorAll(".diff-svg-hit, .diff-svg-dim, .is-hl").forEach((n) =>
-      n.classList.remove("diff-svg-hit", "diff-svg-dim", "is-hl"),
-    );
-    svg.classList.toggle("diff-has-hl", !!ref);
-    if (!ref) continue;
-    const found = findRefNodes(svg, ref);
+    const found = highlightRefs(svg, ref ? [ref] : []);
     fallback ||= found.fallback;
-    const hitSet = new Set(found.hits);
-    if (!found.fallback)
-      for (const n of svg.querySelectorAll(DIFF_REF_SELECTOR))
-        n.classList.toggle("diff-svg-dim", !hitSet.has(n) && ![...hitSet].some((h) => h.contains(n) || n.contains(h)));
-    for (const n of found.hits) {
-      n.classList.toggle("diff-svg-hit", true);
-      n.classList.toggle("is-hl", true);
-      addRing(n);
-    }
-    if (!found.hits.length) {
+    if (found.missing.length) {
       fig.miss.textContent = fig.label + " (v" + fig.rev + ") 中无 " + ref;
       fig.miss.hidden = false;
     }
@@ -2487,6 +2498,274 @@ async function submitWish() {
   }
 }
 
+/* v0.20 • read-only preview until an explicit generation or build request. */
+function firmwareContent(rev) {
+  const root = el("section", undefined, "firmware-view");
+  root.setAttribute("aria-labelledby", "pane-tab-firmware");
+  const url = "/api/runs/" + encodeURIComponent(session.id) + "/firmware";
+  async function loadFirmware(build = null) {
+    root.setAttribute("aria-busy", "true");
+    const progress = build === null ? "正在核对引脚…" : build ? "正在生成并构建…" : "正在生成源码…";
+    root.replaceChildren(el("p", progress, "pane-empty"));
+    try {
+      const data = build === null
+        ? await api(url + "?rev=" + rev.rev)
+        : await api(url + "/generate", "POST", { rev: rev.rev, build });
+      if (!root.isConnected || data.rev !== rev.rev) return;
+      renderFirmware(root, data, loadFirmware, build !== null, url);
+    } catch (err) {
+      const retry = btn("重新核对", "btn sm");
+      retry.addEventListener("click", () => loadFirmware());
+      root.replaceChildren(el("p", err.message, "review-note bad"), retry);
+    } finally {
+      root.removeAttribute("aria-busy");
+    }
+  }
+  loadFirmware();
+  return root;
+}
+function firmwareStatus(data) {
+  const { build, pcb_sync_status } = data;
+  const group = el("div", undefined, "firmware-status");
+  group.setAttribute("role", "status");
+  const card = (label, field, lines) => {
+    const box = el("section");
+    box.dataset.status = field;
+    box.append(el("h4", label));
+    for (const [text, tone] of lines) box.append(el("span", text, "review-badge " + tone));
+    group.append(box);
+  };
+  const mapping = { valid: ["映射有效", "ok"], stale: ["旧构建已过期", "warn"], conflict: ["引脚冲突", "bad"] };
+  const pads = { verified: ["焊盘一致", "ok"], not_verified: ["焊盘未核实", "warn"], mismatch: ["焊盘不一致", "bad"] };
+  const compile = { not_run: ["未运行", ""], passed: ["编译通过", "ok"], failed: ["编译失败", "bad"] };
+  const observed = (label, status) => {
+    const [name, tone] = { not_verified: ["未验证", ""], passed: ["通过", "ok"], failed: ["失败", "bad"] }[status];
+    return [label + name, tone];
+  };
+  card("映射与焊盘同步", "mapping", [mapping[build.mapping_status], pads[pcb_sync_status]]);
+  card("固件编译 (Arm GCC)", "compile", [compile[build.compile_status]]);
+  card("台架通信与实板运行", "bench", [
+    observed("通信", build.bench_comm_status), observed("实板", build.hardware_run_status),
+  ]);
+  return group;
+}
+function firmwareMapping(data) {
+  const panel = el("div", undefined, "firmware-mapping");
+  const bar = el("div", undefined, "firmware-bar");
+  const label = el("strong", "点击信号行定位两端", "mono");
+  label.setAttribute("aria-live", "polite");
+  const host = el("div", undefined, "diff-svg-host firmware-svg");
+  const note = el("p", "", "diff-line");
+  const toggles = el("div", undefined, "diff-seg");
+  bar.append(label, toggles);
+  const wrap = el("div", undefined, "tablewrap");
+  const table = el("table", undefined, "firmware-table");
+  table.setAttribute("aria-label", "引脚映射");
+  const head = table.createTHead().insertRow();
+  for (const title of ["信号", "MCU 实体脚", "端口/复用", "对端端点", "手册依据", "状态"])
+    head.append(el("th", title));
+  const body = table.createTBody();
+  let selected = null, svg = null, view = null;
+  function highlightSignal() {
+    const peers = selected ? selected.peer_endpoints : [];
+    const refs = selected ? [selected.mcu_ref, ...peers.map((peer) => peer.split(".")[0])] : [];
+    label.textContent = selected
+      ? selected.mcu_ref + "." + selected.physical_pin + " ↔ " + (peers.join("、") || "无对端")
+      : "点击信号行定位两端";
+    if (!svg) return;
+    const { missing } = highlightRefs(svg, [...new Set(refs)]);
+    note.textContent = missing.length ? "图中未找到 " + missing.join("、") : "";
+    note.hidden = !missing.length;
+  }
+  async function showPreview(key) {
+    const url = data.previews[key];
+    view = key;
+    svg = null;
+    note.hidden = true;
+    for (const b of toggles.children) {
+      b.classList.toggle("on", b.dataset.view === key);
+      b.setAttribute("aria-pressed", String(b.dataset.view === key));
+    }
+    host.replaceChildren(el("p", "正在加载图纸…", "diff-line"));
+    try {
+      const text = await fetchDiffSvg(url);
+      if (!panel.isConnected || view !== key) return;
+      svg = safeSvg(text, "firmware-" + data.rev + "-" + key);
+      if (!svg) throw Error("无法安全显示此预览");
+      host.replaceChildren(svg);
+      applyCssomStyles(svg);
+      highlightSignal();
+    } catch (err) {
+      if (view === key) host.replaceChildren(el("p", err.message, "diff-line"));
+    }
+  }
+  for (const [key, title] of [["sch_preview", "原理图"], ["pcb_preview", "PCB"]]) {
+    if (!data.previews[key]) continue;
+    const button = btn(title, "diff-seg-btn");
+    button.dataset.view = key;
+    button.addEventListener("click", () => showPreview(key));
+    toggles.append(button);
+  }
+  if (toggles.firstChild) showPreview(toggles.firstChild.dataset.view);
+  else host.append(el("p", "此版本没有可定位的图纸", "diff-line"));
+  const rows = [...data.pinmap.mappings].sort((a, b) => Number(a.reserved) - Number(b.reserved));
+  for (const m of rows) {
+    const tr = body.insertRow();
+    const endpoint = m.mcu_ref + "." + m.physical_pin;
+    const hit = data.pinmap.errors.some((e) => e.endpoint === endpoint || m.peer_endpoints.includes(e.endpoint));
+    const button = btn(m.signal, "firmware-signal");
+    button.setAttribute("aria-pressed", "false");
+    tr.insertCell().append(button);
+    tr.insertCell().textContent = endpoint;
+    const port = tr.insertCell();
+    port.append(m.port_pin + (m.alternate_function ? " / " + m.alternate_function : ""), el("small", m.function));
+    tr.insertCell().textContent = m.peer_endpoints.join("、") || "—";
+    tr.insertCell().textContent = m.source;
+    const state = hit ? "冲突" : m.reserved ? "保留" : m.confidence === "snapshot_only" ? "快照" : "已核对";
+    tr.insertCell().append(el("span", state, "review-badge " + (hit ? "bad" : m.reserved ? "" : "accent")));
+    tr.addEventListener("click", () => {
+      selected = selected === m ? null : m;
+      for (const row of body.rows) {
+        const active = row === tr && !!selected;
+        row.classList.toggle("selected", active);
+        row.querySelector("button").setAttribute("aria-pressed", String(active));
+      }
+      highlightSignal();
+      if (selected) bar.scrollIntoView({ block: "nearest" });
+    });
+  }
+  wrap.append(table);
+  panel.append(bar, host, note, wrap);
+  return panel;
+}
+function observationForm(data, url, load) {
+  const details = el("details", undefined, "firmware-detail");
+  const form = el("form", undefined, "firmware-observation");
+  const field = (name, input) => {
+    const label = el("label", name);
+    label.append(input);
+    form.append(label);
+    return input;
+  };
+  const result = (label, yes, no) => {
+    const select = field(label, el("select"));
+    select.append(new Option("未验证", ""), new Option(yes, "yes"), new Option(no, "no"));
+    return select;
+  };
+  const board = field("板号", el("input"));
+  board.required = true;
+  board.maxLength = 100;
+  const addr = field("I2C 地址（十六进制）", el("input"));
+  addr.placeholder = "0x42";
+  addr.pattern = "(0[xX])?[0-7]?[0-9A-Fa-f]";
+  const ack = result("台架通信", "ACK", "NACK");
+  ack.addEventListener("change", () => { addr.required = !!ack.value; });
+  const run = result("实板运行", "通过", "失败");
+  const note = field("观测结果", el("textarea"));
+  note.required = true;
+  note.maxLength = 4096;
+  const save = btn("保存观测记录", "btn sm");
+  save.type = "submit";
+  const error = el("p", "", "diff-line");
+  error.setAttribute("role", "alert");
+  form.append(save, error);
+  details.append(el("summary", "手动记录本次构建的台架与实板观测"), form);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    save.disabled = true;
+    const flag = (select) => select.value ? select.value === "yes" : null;
+    try {
+      await api(url + "/observation", "POST", {
+        rev: data.rev, pinmap_hash: data.pinmap.pinmap_hash, elf_sha256: data.build.artifacts.elf.sha256,
+        evidence: { board_id: board.value.trim(), address: addr.value ? parseInt(addr.value, 16) : null,
+          ack: flag(ack), observation: note.value.trim(), hardware_passed: flag(run) },
+      });
+      if (details.isConnected) await load();
+    } catch (err) {
+      error.textContent = err.message;
+      save.disabled = false;
+    }
+  });
+  return details;
+}
+function renderFirmware(root, data, load, generated, url) {
+  const { pinmap, build } = data;
+  root.replaceChildren();
+  if (data.status !== "supported") {
+    const reason = data.status === "not_applicable" ? "此工程没有 MCU。" : "不支持该型号或封装。";
+    root.append(el("h3", reason), el("p", "当前仅支持 STM32F030F4P6（TSSOP-20）的 GPIO 输出与 I2C1。", "diff-line"));
+    for (const issue of pinmap.errors) root.append(el("p", issue.message, "review-note warn"));
+    return;
+  }
+  root.append(firmwareStatus(data));
+  const bar = el("div", undefined, "firmware-bar");
+  bar.append(el("strong", pinmap.mcu_ref + " · " + pinmap.part + " · " + pinmap.package, "mono"));
+  const actions = el("div", undefined, "review-line");
+  const generate = btn("生成源码", "btn sm");
+  const compile = btn(build.stale ? "重新生成并构建" : "生成并构建", "btn primary sm");
+  generate.disabled = compile.disabled = !pinmap.can_generate;
+  generate.addEventListener("click", () => load(false));
+  compile.addEventListener("click", () => load(true));
+  actions.append(generate);
+  if (build.stale) {
+    const banner = el("div", undefined, "firmware-stale review-note warn");
+    banner.setAttribute("role", "alert");
+    banner.append(el("strong", "旧构建已过期"));
+    for (const reason of build.stale_reasons) banner.append(el("p", reason, "mono"));
+    banner.append(compile);
+    root.append(banner);
+  } else actions.append(compile);
+  bar.append(actions);
+  root.append(bar);
+  if (!pinmap.pcb_verified && data.pcb_sync_status !== "mismatch")
+    root.append(el("p", "缺少完整 PCB 回读，仅供预览与试编译。", "diff-line"));
+  if (pinmap.unrouted_pairs.length) {
+    const warning = el("details", undefined, "firmware-detail");
+    warning.append(el("summary", "PCB 有 " + pinmap.unrouted_pairs.length + " 对焊盘未布通，暂不可交付"));
+    for (const [net, a, b] of pinmap.unrouted_pairs)
+      warning.append(el("p", net + " · " + a + " ↔ " + b, "diff-line mono"));
+    root.append(warning);
+  }
+  if (pinmap.errors.length) {
+    const errors = el("div", undefined, "review-note bad");
+    errors.append(el("strong", "核对未通过，已阻止生成"));
+    for (const issue of pinmap.errors) errors.append(el("p", issue.message));
+    root.append(errors);
+  }
+  if (generated && pinmap.can_generate) {
+    const names = data.source_changes.map((c) => c.file);
+    const diff = el("details", undefined, "firmware-detail");
+    diff.append(el("summary", names.length ? "已更新 " + names.length + " 个源码文件" : "生成源码没有变化"));
+    for (const name of names) diff.append(el("p", name, "diff-line mono"));
+    root.append(diff);
+  }
+  if (build.observation) {
+    const o = build.observation;
+    const address = o.address == null ? "" : " · 0x" + o.address.toString(16).padStart(2, "0");
+    const ack = o.ack === null ? "" : o.ack ? " ACK" : " NACK";
+    root.append(el("p", o.board_id + address + ack + " · " + o.observation, "diff-line"));
+  }
+  if (!build.compiler_version)
+    root.append(el("p", "未检测到 arm-none-eabi-gcc。安装 Arm GNU Toolchain 后，设置 ARM_GCC_PATH 指向编译器或将 bin 加入 PATH。", "review-note warn"));
+  if (pinmap.mappings.length) root.append(firmwareMapping(data));
+  const fold = (title, text, open = false) => {
+    const details = el("details", undefined, "firmware-detail");
+    details.open = open;
+    details.append(el("summary", title), el("pre", text));
+    root.append(details);
+  };
+  const lines = [build.compiler_version || "Arm GCC 不可用", "退出码 " + (build.exit_code ?? "—")];
+  for (const d of build.diagnostics) lines.push([d.file, d.line, d.message].filter(Boolean).join(":"));
+  if (data.build_log) lines.push(data.build_log);
+  for (const file of Object.values(build.artifacts)) lines.push(file.path + " · SHA-256 " + file.sha256);
+  fold("构建日志", lines.join("\n"), build.compile_status === "failed");
+  if (build.compile_status === "passed") root.append(observationForm(data, url, load));
+  for (const name of ["board_pins.h", "board_init.c"]) {
+    if (data.sources[name]) fold("源码预览 · " + name, data.sources[name]);
+  }
+  root.append(el("p", data.output_dir, "diff-line mono"));
+}
+
 /* v0.19 • one confirmed scope per request. Editing the input invalidates its preview. */
 let planPreview = null, previewSeq = 0;
 const categories = { must_do: "必须做到", must_not_change: "不允许改变", allowed_side_effect: "允许联动" };
@@ -2500,6 +2779,7 @@ function scopeLabel(rule) {
     no_removed_components: "禁止删除器件",
     preserve_board_size: "保持板框尺寸",
     preserve_endpoints: "保持原有网络端点",
+    move_test_out: "仅改接 TEST_OUT · " + p.from_port + " → " + p.to_port,
     board_size_target: "板框 " + p.width_mm + " × " + p.height_mm + " mm",
     allow_added_component: "仅新增 " + ref + " · " + Object.values(p.pins || {}).join(" / ") +
       (p.require_cutout ? "，同步开孔" : ""),
