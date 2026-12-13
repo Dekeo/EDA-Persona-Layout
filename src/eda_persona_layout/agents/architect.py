@@ -486,8 +486,9 @@ class ArchitectAgent:
                 if escalate:
                     current_max_tokens = min(max(current_max_tokens * 2, 16384), 16384)
                     retry_prompt = (
-                        "Your previous reply did not finish a valid JSON object (likely truncated by token budget). "
-                        "Keep your reasoning under 200 words and output ONLY ONE compact, complete valid JSON object immediately."
+                        f"Validation: {error}. Your previous reply did not finish a valid JSON object "
+                        "(likely truncated by token budget). Keep your reasoning under 200 words and "
+                        "output ONLY ONE compact, complete valid JSON object immediately."
                     )
                 else:
                     if response:
