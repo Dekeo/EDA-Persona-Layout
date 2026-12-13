@@ -247,6 +247,8 @@ _MODELS = (
     "DW01A",
     "FS8205A",
     "AMS1117-3.3",
+    "STM32F103C8T6",
+    "STM32F030F4P6",
     "1N5819",
     "SS14",
     "MMBT3904",
@@ -323,11 +325,18 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
             return [f"{model} {c.package}", model]
     if ("MODULE" in desc or "模块" in desc) and len(c.pins) == 3:
         return [c.package, c.name]
+    ic_tokens = (
+        re.findall(r"[A-Za-z]+[A-Za-z0-9-]*\d[A-Za-z0-9-]*", f"{c.value} {c.name}")
+        if category == "ic"
+        else []
+    )
     return list(
         dict.fromkeys(
             filter(
                 None,
                 [
+                    *[f"{tok} {c.package}".strip() for tok in ic_tokens[:2]],
+                    *ic_tokens[:2],
                     f"{c.value} {c.package}".strip() if c.value else "",
                     c.value.strip(),
                     f"{c.name} {c.package}".strip(),
@@ -411,14 +420,54 @@ def _pin_role(name, number, usb):
     }.get(name, name)
 
 
-def _map_pins(c, numbers, usb, charger):
+def _polar_pin_roles(c: ComponentSpec) -> dict[str, str]:
+    """Infer A/K roles for 2-pin LEDs/diodes even when pin names carry net names (e.g. LED_A, GND)."""
+    if len(c.pins) != 2:
+        return {}
+    if c.polarity == "pin1_anode":
+        return {c.pins[0].number: "A", c.pins[1].number: "K"}
+    if c.polarity == "pin1_cathode":
+        return {c.pins[0].number: "K", c.pins[1].number: "A"}
+
+    def classify(text: str) -> str | None:
+        token = text.upper().strip().strip("#~/")
+        if token in {"A", "ANODE", "+"} or re.search(
+            r"(?:^|_)(?:A|ANODE|POS|PLUS|VBUS|VCC|VDD|VIN|3V3|5V)$", token
+        ):
+            return "A"
+        if token in {"K", "CATHODE", "-"} or re.search(
+            r"(?:^|_)(?:K|CATHODE|NEG|MINUS|GND|VSS|CHRG|STDBY)$", token
+        ):
+            return "K"
+        return None
+
+    inferred = {}
+    for pin in c.pins:
+        role = classify(pin.name) or classify(pin.net or "")
+        if role:
+            inferred[pin.number] = role
+    if len(inferred) == 1:
+        known_num, known_role = next(iter(inferred.items()))
+        other = next(p.number for p in c.pins if p.number != known_num)
+        inferred[other] = "K" if known_role == "A" else "A"
+    elif len(inferred) == 2 and set(inferred.values()) != {"A", "K"}:
+        inferred = {}
+    if not inferred:
+        inferred = {c.pins[0].number: "A", c.pins[1].number: "K"}
+    return inferred
+
+
+def _map_pins(c, numbers, usb, charger, polar=False):
     roles = defaultdict(list)
     for n, name in numbers.items():
         roles[_pin_role(name, n, usb)].append(n)
+    polar_roles = _polar_pin_roles(c) if polar else {}
     mapped, extras = {}, {}
     uses = defaultdict(list)
     for pin in c.pins:
         role = _pin_role(pin.name, pin.number, usb)
+        if polar and role not in {"A", "K"} and pin.number in polar_roles:
+            role = polar_roles[pin.number]
         if usb and re.fullmatch(r"(?:NC|NO_CONNECT)\d*", role) and not pin.net:
             continue
         targets = roles.get(role, [])
@@ -722,7 +771,7 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         )
         mapping = (None, {})
         if usb or charger or polar or transistor:
-            mapping = _map_pins(c, numbers, usb, charger)
+            mapping = _map_pins(c, numbers, usb, charger, polar=polar)
             if mapping is None:
                 continue
         elif any(p.number not in numbers for p in c.pins):

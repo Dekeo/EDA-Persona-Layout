@@ -104,6 +104,8 @@ class ConstraintExtractor:
                 )
 
         ui = []
+        pin_usage: dict[tuple[str, tuple[str, ...]], int] = defaultdict(int)
+        per_pin_count: dict[tuple[str, str], int] = defaultdict(int)
         for c in parts:
             ref = c.designator
             description = _description(c)
@@ -190,15 +192,22 @@ class ConstraintExtractor:
                             a.designator,
                         ),
                     )
-                    pin = next(
-                        (
-                            p.number
-                            for p in anchor.pins
-                            if p.net in rails & nets[ref] and (p.offset.x or p.offset.y)
-                        ),
-                        None,
-                    )
-                    cluster(anchor, [c], "decoupling", 7, pin)
+                    matching_pins = [
+                        p.number
+                        for p in anchor.pins
+                        if p.net in rails & nets[ref] and (p.offset.x or p.offset.y)
+                    ]
+                    if matching_pins:
+                        key = (anchor.designator, tuple(matching_pins))
+                        pin = matching_pins[pin_usage[key] % len(matching_pins)]
+                        pin_usage[key] += 1
+                        extra = per_pin_count[(anchor.designator, pin)]
+                        per_pin_count[(anchor.designator, pin)] += 1
+                        limit = 7.0 + 2.5 * extra
+                    else:
+                        pin = None
+                        limit = 7.0
+                    cluster(anchor, [c], "decoupling", limit, pin)
             elif c.role == "crystal":
                 signals = nets[ref] - rails - grounds
                 signal_parts = [a for a in connected if signals & nets[a.designator]]

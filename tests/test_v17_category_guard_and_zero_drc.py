@@ -514,3 +514,52 @@ def test_partial_connected_lqfp48_mcu_resolves():
     }
     hit = resolver.select_candidate(mcu, [row], "lib", "STM32F103C8T6")
     assert hit is not None and hit.lcsc_id == "C8734"
+
+
+def test_led_net_named_pins_and_empty_value_ic_search_terms():
+    from eda_persona_layout.core.models import ComponentSpec, PinDef, origin
+
+    led = ComponentSpec(
+        designator="D1",
+        name="Power indicator LED",
+        value="Green",
+        role="led",
+        package="0603",
+        width_mm=1.6,
+        footprint_depth_mm=0.8,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[
+            PinDef(number="1", name="LED_A", net="LED_A"),
+            PinDef(number="2", name="GND", net="GND"),
+        ],
+    )
+    led_row = {
+        **candidate("19-217/GHC-YR1S2/3T", "LED0603-RD", [], code="C12624"),
+        "attributes": {
+            "Supplier Part": "C12624",
+            "JLCPCB Part Class": "Basic Part",
+            "Illumination Color": "绿光",
+        },
+        "pins": [{"pinNumber": "1", "pinName": "K"}, {"pinNumber": "2", "pinName": "A"}],
+    }
+    hit = resolver.select_candidate(led, [led_row], "lib", "0603 绿光 LED")
+    assert hit is not None and hit.lcsc_id == "C12624" and hit.pin_remap == {"1": "2", "2": "1"}
+
+    mcu = ComponentSpec(
+        designator="U2",
+        name="STM32F103C8T6 MCU",
+        value="",
+        role="mcu",
+        package="LQFP-48",
+        width_mm=9.0,
+        footprint_depth_mm=9.0,
+        sch_pos=origin(),
+        pcb_pos=origin(),
+        pins=[PinDef(number="1", name="VBAT", net="+3V3")],
+    )
+    assert "STM32F103C8T6" in resolver.search_terms(mcu)
+    buck = mcu.model_copy(
+        update={"designator": "U3", "name": "TPS5430DDAR Buck converter", "package": "SOIC-8"}
+    )
+    assert "TPS5430DDAR" in resolver.search_terms(buck)
