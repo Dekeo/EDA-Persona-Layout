@@ -214,8 +214,9 @@
 
           <!-- 个人风格与旧图重排 -->
           <section id="persona" class="view page persona-page" hidden>
-            <div class="page-head">
+            <div class="page-head ps-hero">
               <div>
+                <span class="ps-eyebrow"><svg class="ic"><use href="#i-spark" /></svg>核心能力 · 懂你的画图习惯</span>
                 <h2>个人风格与旧图重排</h2>
                 <p>从工程师旧图学习画图习惯，在陌生新图上零断网复现，并从手动改图中持续学习。</p>
               </div>
@@ -654,18 +655,18 @@
           </details>
           <p id="pane-status" class="action-status" role="status" hidden></p>
         </div>
-        <div class="pane-tabs" role="tablist" aria-label="预览分页">
-          <button type="button" role="tab" data-pane="sch">原理图</button>
-          <button type="button" role="tab" data-pane="pcb">PCB 布局</button>
-          <button type="button" role="tab" data-pane="enclosure">结构约束</button>
-          <button type="button" role="tab" data-pane="metrics">指标与审查</button>
-          <button type="button" role="tab" data-pane="files">产物文件</button>
+        <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="预览分页" aria-orientation="horizontal">
+          <button type="button" role="tab" data-pane="sch" id="pane-tab-sch">原理图</button>
+          <button type="button" role="tab" data-pane="pcb" id="pane-tab-pcb">PCB 布局</button>
+          <button type="button" role="tab" data-pane="enclosure" id="pane-tab-enclosure">结构约束</button>
+          <button type="button" role="tab" data-pane="metrics" id="pane-tab-metrics">指标与审查</button>
+          <button type="button" role="tab" data-pane="files" id="pane-tab-files">产物文件</button>
           <button type="button" role="tab" data-pane="diff" id="pane-tab-diff">改版对照</button>
           <button type="button" role="tab" data-pane="firmware" id="pane-tab-firmware">固件</button>
           <button type="button" role="tab" data-pane="simulation" id="pane-tab-simulation">仿真</button>
           <button type="button" role="tab" data-pane="delivery" id="pane-tab-delivery">交付与成本</button>
         </div>
-        <div id="pane-body" class="pane-body"></div>
+        <div id="pane-body" class="pane-body" role="tabpanel" aria-labelledby="pane-tab-sch"></div>
         <p id="pane-foot" class="pane-foot"></p>
       </aside>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

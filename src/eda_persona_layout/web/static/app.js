@@ -199,6 +199,8 @@ $("side-provider").onclick = () => showView("providers");
 
 function newDesign(clear = true) {
   paneStatus("");
+  clearPlan();
+  detachPaneViews();
   sessionId = null;
   session = null;
   if (clear && !pending) {
@@ -957,12 +959,67 @@ $("pane-close").onclick = () => setPaneOpen(false);
 $("pane-rev").onchange = () => {
   selectRevision(Number($("pane-rev").value));
 };
-document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
-  b.addEventListener("click", () => {
-    paneTab = b.dataset.pane;
-    renderPane();
+/* Nine tabs share one scrollable row: roving tabindex, arrow/Home/End keys, edge fades. */
+const paneTabButtons = Array.from(document.querySelectorAll(".pane-tabs [data-pane]"));
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+function syncPaneTabEdges() {
+  const bar = $("pane-tabs");
+  const max = bar.scrollWidth - bar.clientWidth;
+  bar.classList.toggle("fade-start", max > 1 && bar.scrollLeft > 1);
+  bar.classList.toggle("fade-end", max > 1 && bar.scrollLeft < max - 1);
+}
+function revealPaneTab(b, smooth = true) {
+  const bar = $("pane-tabs");
+  if (bar.scrollWidth <= bar.clientWidth) return syncPaneTabEdges();
+  const pad = 28;
+  const left = b.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+  const right = left + b.offsetWidth;
+  let to = bar.scrollLeft;
+  if (left - pad < to) to = Math.max(0, left - pad);
+  else if (right + pad > to + bar.clientWidth) to = right + pad - bar.clientWidth;
+  if (Math.abs(to - bar.scrollLeft) > 1) {
+    const animate = smooth && !reducedMotion();
+    bar.scrollTo({ left: to, behavior: animate ? "smooth" : "instant" });
+    // A smooth scroll can be cancelled by a concurrent layout change; settle it explicitly.
+    clearTimeout(revealPaneTab.timer);
+    revealPaneTab.timer = setTimeout(() => {
+      if (Math.abs(bar.scrollLeft - to) > 1) bar.scrollTo({ left: to, behavior: "instant" });
+      syncPaneTabEdges();
+    }, animate ? 420 : 0);
+  }
+  syncPaneTabEdges();
+}
+function choosePaneTab(name) {
+  paneTab = name;
+  renderPane();
+}
+paneTabButtons.forEach((b, i) => {
+  b.setAttribute("aria-controls", "pane-body");
+  b.addEventListener("click", () => choosePaneTab(b.dataset.pane));
+  b.addEventListener("keydown", (e) => {
+    const n = paneTabButtons.length;
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1 + n, Home: 0, End: n - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    const target = paneTabButtons[next % n];
+    choosePaneTab(target.dataset.pane);
+    target.focus({ preventScroll: true });
   });
 });
+$("pane-tabs").addEventListener("scroll", syncPaneTabEdges, { passive: true });
+$("pane-tabs").addEventListener("scrollend", syncPaneTabEdges, { passive: true });
+// Vertical wheel over the tab strip scrolls it sideways (mouse users without a horizontal wheel).
+$("pane-tabs").addEventListener(
+  "wheel",
+  (e) => {
+    const bar = $("pane-tabs");
+    if (bar.scrollWidth <= bar.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    bar.scrollLeft += e.deltaY;
+  },
+  { passive: false },
+);
+window.addEventListener("resize", syncPaneTabEdges, { passive: true });
 function paneStatus(text, kind = "") {
   const p = $("pane-status");
   p.textContent = text;
@@ -1003,6 +1060,7 @@ function deliveryWarning(rev) {
   return "当前为离线降级工程（无立创原生符号与铺铜）：" + (delivery.fallback_reason || "未记录降级原因");
 }
 
+const PANE_DISCLAIMER = "自动生成、仿真与报价仅供参考，打样上电前请人工复核";
 function renderPane() {
   syncDiffSession();
   const revs = session?.revisions || [];
@@ -1047,12 +1105,14 @@ function renderPane() {
     dl.classList.add("disabled");
     dl.setAttribute("aria-disabled", "true");
   }
-  document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
+  paneTabButtons.forEach((b) => {
     const on = b.dataset.pane === paneTab;
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on));
-    if (on && b.parentElement.scrollWidth > b.parentElement.clientWidth) {
-      b.scrollIntoView({ block: "nearest", inline: "nearest" });
+    b.tabIndex = on ? 0 : -1;
+    if (on) {
+      $("pane-body").setAttribute("aria-labelledby", b.id);
+      revealPaneTab(b);
     }
   });
   const nodes = paneContent(rev);
@@ -1063,19 +1123,21 @@ function renderPane() {
     body.scrollTop = 0;
   }
   if (paneTab !== "diff") $("preview-pane").classList.remove("diff-wide");
-  $("pane-foot").textContent =
+  let foot =
     paneTab === "diff" && diffState.base != null
       ? "对照 v" + diffState.base + " → v" + diffState.target + " · " + baselineLabel()
       : rev
         ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
         : "";
-  $("pane-foot").title = rev?.output_dir || "";
   if (rev && paneTab === "firmware")
-    $("pane-foot").textContent = "v" + rev.rev + " · 仅在本地生成和编译，不烧录、不占用串口";
+    foot = "v" + rev.rev + " · 仅在本地生成和编译，不烧录、不占用串口";
   if (rev && paneTab === "simulation")
-    $("pane-foot").textContent = "v" + rev.rev + " · 仅验证所选 RC 子电路，不能推断整板稳定性或 EMC。";
+    foot = "v" + rev.rev + " · 仅验证所选 RC 子电路，不能推断整板稳定性或 EMC。";
   if (rev && paneTab === "delivery")
-    $("pane-foot").textContent = "v" + rev.rev + " · 报价仅用于估算，流程止于导出，不自动下单。";
+    foot = "v" + rev.rev + " · 报价仅用于估算，流程止于导出，不自动下单。";
+  const footText = el("span", foot, "pane-foot-text");
+  footText.title = rev?.output_dir || foot;
+  $("pane-foot").replaceChildren(footText, el("span", PANE_DISCLAIMER, "pane-disclaimer"));
 }
 const PANE_IMAGES = {
   sch: ["sch_preview", "原理图"],
@@ -3647,6 +3709,13 @@ async function previewPlan(policy = "notify_on_move") {
 $("plan-preview").addEventListener("click", () => previewPlan());
 $("plan-edit").addEventListener("click", () => { clearPlan(); chatText.focus(); });
 $("plan-cancel").addEventListener("click", () => { clearPlan(); chatText.focus(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || $("change-plan").hidden || document.querySelector("dialog[open]")) return;
+  const scope = e.target instanceof Node && ($("change-plan").contains(e.target) || chatForm.contains(e.target));
+  if (!scope) return;
+  clearPlan();
+  chatText.focus();
+});
 $("plan-generate").addEventListener("click", () => submitChat(planPreview));
 document.querySelectorAll('[name="other-parts"]').forEach((radio) => {
   radio.addEventListener("change", () => previewPlan(radio.value));
@@ -3718,9 +3787,15 @@ async function reviewAction(path, body, rev, message) {
   const sid = sessionId, url = "/api/runs/" + encodeURIComponent(sid);
   deciding = true;
   $("preview-pane").setAttribute("aria-busy", "true");
+  const locked = Array.from(
+    document.querySelectorAll("#preview-pane .review-panel button, #pane-rollback, #select-baseline, .sim-actions button"),
+  ).filter((b) => !b.disabled);
+  locked.forEach((b) => { b.disabled = true; });
+  const unlock = () => locked.splice(0).forEach((b) => { b.disabled = false; });
   paneStatus("正在核对版本与文件…");
   try {
     const updated = await api(url + path, "POST", body);
+    unlock();
     if (sessionId !== sid) return;
     session = updated;
     clearPlan();
@@ -3738,6 +3813,7 @@ async function reviewAction(path, body, rev, message) {
     }
     void loadRuns();
   } catch (err) {
+    unlock();
     if (sessionId !== sid) return;
     if (err.status === 409 || err.code === "hard_rule_failed") {
       try {
@@ -3754,6 +3830,7 @@ async function reviewAction(path, body, rev, message) {
     }
     paneStatus(err.message, err.code === "stale_base" ? "warn" : "bad");
   } finally {
+    unlock();
     deciding = false;
     $("preview-pane").removeAttribute("aria-busy");
   }
@@ -4018,10 +4095,17 @@ async function submitChat(confirmed = null) {
   }
 }
 
+function detachPaneViews() {
+  resetDiffState();
+  $("pane-body").replaceChildren();
+  $("pane-foot").replaceChildren();
+  $("pane-warning").hidden = true;
+}
 async function openSession(id) {
   closeMenus();
   paneStatus("");
   clearPlan();
+  if (id !== sessionId) detachPaneViews();
   if (id === "__pending__") {
     showPendingNew();
     return;
@@ -4656,8 +4740,8 @@ function setPsTab(name) {
 document.querySelectorAll("[data-ps-tab]").forEach((t, i, all) => {
   t.onclick = () => setPsTab(t.dataset.psTab);
   t.onkeydown = (e) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-    if (!step) return;
+    const step = { ArrowRight: 1, ArrowLeft: -1, Home: -i, End: all.length - 1 - i }[e.key];
+    if (step === undefined || (step === 0 && !e.key.startsWith("Arrow"))) return;
     e.preventDefault();
     const next = all[(i + step + all.length) % all.length];
     setPsTab(next.dataset.psTab);
