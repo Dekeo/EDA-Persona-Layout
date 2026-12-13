@@ -1,10 +1,10 @@
 import json
-import re
 from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
 
+from ..core.change_plan import draft_change_plan, header_requested
 from ..core.models import CircuitDesign, ComponentSpec, NetConnection, PinDef, origin
 from ..llm.provider import (
     LLMError,
@@ -145,37 +145,27 @@ def _revision_fields(raw, current):
     return raw
 
 
-def _mock_revision(current_design, instruction):
+def _mock_revision(current_design, instruction, change_plan=None):
     plan = ArchitecturePlan.model_validate(current_design.model_dump())
-    words = instruction.lower()
-    for field, label in (("width_mm", "宽度?|width"), ("height_mm", "高度?|height")):
-        match = re.search(
-            rf"(?:{label})[^\d,，;；。]{{0,16}}?(\d+(?:\.\d+)?)\s*(?:mm|毫米)?", words
-        )
-        if match:
-            setattr(plan.board, field, float(match[1]))
-    if size := re.search(
-        r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)", words
+    scope = change_plan or draft_change_plan(instruction, current_design, base_rev=1, base_hash="")
+    allowed = None
+    for rule in scope.rules:
+        if rule.kind == "board_size_target":
+            plan.board.width_mm = rule.params["width_mm"]
+            plan.board.height_mm = rule.params["height_mm"]
+        elif rule.kind == "edge_position":
+            plan.get_component(rule.target).edge_preference = rule.params["edge"]
+        elif rule.kind == "allow_added_component":
+            allowed = rule
+    if (
+        allowed
+        and header_requested(instruction)
+        and not plan.get_component(allowed.target)
+        and not any(r.kind == "no_added_components" for r in scope.rules)
     ):
-        plan.board.width_mm, plan.board.height_mm = map(float, size.groups())
-    connector = next((c for c in plan.components if c.role == "connector"), None)
-    for edge, term in (("left", "左"), ("right", "右"), ("top", "上"), ("bottom", "下")):
-        if connector and (edge in words or term in words):
-            connector.edge_preference = edge
-            break
-    if any(term in words for term in ("排针", "测试", "header", "i2c", "test pin")):
-        ref = "J_TEST"
-        index = 1
-        while plan.get_component(ref):
-            index += 1
-            ref = f"J_TEST{index}"
+        ref = allowed.target
         nets = {n.net_name: n for n in plan.nets}
-        power = (
-            "VCC"
-            if "VCC" in nets
-            else next((r.net_name for r in plan.power_rails if not r.is_ground), "VCC")
-        )
-        ground = next((r.net_name for r in plan.power_rails if r.is_ground), "GND")
+        power, ground = allowed.params["pins"]["1"], allowed.params["pins"]["2"]
         pins = []
         for number, name in (("1", power), ("2", ground)):
             if name not in nets:
@@ -187,6 +177,7 @@ def _mock_revision(current_design, instruction):
             ComponentSpec(
                 designator=ref,
                 name="Test header",
+                edge_preference=allowed.params.get("edge") or "any",
                 package="HDR-1x2",
                 role="connector",
                 width_mm=5.08,
@@ -281,7 +272,7 @@ class ArchitectAgent:
             )
             wish = brief.wish_text.lower()
             if current_design is not None:
-                plan = _mock_revision(current_design, instruction)
+                plan = _mock_revision(current_design, instruction, brief.change_plan)
             elif any(term in wish for term in ("555", "呼吸灯", "充电")):
                 plan = breathing_light(brief.project_name)
             elif any(term in wish for term in ("stm32", "esp32", "最小系统")) and not any(
@@ -417,6 +408,7 @@ class ArchitectAgent:
                         for item in (history or [])[-6:]
                     ],
                     "instruction": instruction,
+                    "change_plan": brief.change_plan.model_dump() if brief.change_plan else None,
                     **preferences,
                 },
                 ensure_ascii=False,

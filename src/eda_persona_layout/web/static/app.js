@@ -1,5 +1,5 @@
 "use strict";
-/* EDA Persona Studio v0.18 — local console.
+/* EDA Persona Studio v0.19 — local console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -76,7 +76,9 @@ async function api(path, method = "GET", data) {
   } catch {
     throw Error("服务器返回了无法解析的响应（HTTP " + response.status + "）");
   }
-  if (!response.ok) throw Error(result.error || "请求失败");
+  if (!response.ok) {
+    throw Object.assign(Error(result.error || "请求失败"), { code: result.code, status: response.status });
+  }
   return result;
 }
 async function busy(button, task) {
@@ -146,6 +148,9 @@ function setCollapsed(collapsed) {
 $("toggle-sidebar").onclick = () => setCollapsed(true);
 $("expand-sidebar").onclick = () => setCollapsed(false);
 $("scrim").onclick = () => setCollapsed(true);
+window.matchMedia("(max-width: 899px)").addEventListener("change", (event) => {
+  if (event.matches) setCollapsed(true);
+});
 window.addEventListener("resize", () => {
   $("scrim").hidden = $("app").classList.contains("collapsed") || !narrow();
 });
@@ -185,6 +190,7 @@ document.querySelectorAll("[data-view]").forEach((b) => {
 $("side-provider").onclick = () => showView("providers");
 
 function newDesign(clear = true) {
+  paneStatus("");
   sessionId = null;
   session = null;
   if (clear && !pending) {
@@ -896,6 +902,7 @@ function syncChrome() {
   $("close-wish-result").hidden = !chat;
   $("pane-toggle").hidden = !(chat && session);
   $("chat-form").hidden = !(chat && sessionId && session);
+  if (!chat || planPreview?.sid !== sessionId) clearPlan();
   syncChatComposer();
   syncPane();
 }
@@ -939,8 +946,7 @@ function syncPane() {
 $("pane-toggle").onclick = () => setPaneOpen(!paneShown());
 $("pane-close").onclick = () => setPaneOpen(false);
 $("pane-rev").onchange = () => {
-  paneRev = Number($("pane-rev").value);
-  renderPane();
+  selectRevision(Number($("pane-rev").value));
 };
 document.querySelectorAll(".pane-tabs [data-pane]").forEach((b) => {
   b.onclick = () => {
@@ -1000,7 +1006,7 @@ function renderPane() {
       .map(
         (r) =>
           new Option(
-            "v" + r.rev + (r.rev === session.revision ? " · 最新" : "") + (r.ok ? "" : " · 未通过"),
+            revLabel(r),
             String(r.rev),
           ),
       ),
@@ -1018,9 +1024,13 @@ function renderPane() {
   structure.title = bare ? "当前为裸板 Demo 模式（未启用外壳装配约束）" : "查看板壳装配约束";
   $("pane-open").disabled = $("pane-copy").disabled = !rev?.project_dir;
   const dl = $("pane-download");
+  renderReviewHeader(rev);
   if (rev?.project_dir) {
+    const official = rev.rev === session.accepted_revision;
+    dl.replaceChildren(icon("download"), official ? "下载正式交付 .eprj3" : "下载候选评审副本");
     dl.href =
-      "/api/download-project?id=" + encodeURIComponent(session.id) + "&rev=" + encodeURIComponent(rev.rev);
+      "/api/download-project?id=" + encodeURIComponent(session.id) + "&rev=" + encodeURIComponent(rev.rev) +
+      (official ? "&official=1" : "&allow_candidate=1");
     dl.classList.remove("disabled");
     dl.removeAttribute("aria-disabled");
   } else {
@@ -1032,6 +1042,9 @@ function renderPane() {
     const on = b.dataset.pane === paneTab;
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on));
+    if (on && b.parentElement.scrollWidth > b.parentElement.clientWidth) {
+      b.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   });
   const nodes = paneContent(rev);
   const body = $("pane-body");
@@ -1043,7 +1056,7 @@ function renderPane() {
   if (paneTab !== "diff") $("preview-pane").classList.remove("diff-wide");
   $("pane-foot").textContent =
     paneTab === "diff" && diffState.base != null
-      ? "只读对照 v" + diffState.base + " → v" + diffState.target + " · 不会改动或接受任何版本"
+      ? "对照 v" + diffState.base + " → v" + diffState.target + " · " + baselineLabel()
       : rev
         ? "v" + rev.rev + " 保存于 " + (rev.output_dir || "—") + " · 点击预览图可全屏缩放查看"
         : "";
@@ -1178,14 +1191,14 @@ function filesContent(rev) {
   }
   if (links.children.length) nodes.push(sectionTitle("产物文件"), links);
   const latest = session && rev.rev === session.revision;
-  if (latest && session.delivery?.mode === "native" && rev.project_dir) {
+  if (rev.rev === session.accepted_revision && rev.delivery?.mode === "native" && rev.project_dir) {
     const mfg = btn("导出制造文件（BOM / Gerber / 坐标 / STEP）", "btn", "download");
     const downloads = el("div", "", "artifact-links");
     mfg.onclick = async () => {
       mfg.disabled = true;
       paneStatus("正在导出 BOM、Gerber、贴片坐标和 STEP…");
       try {
-        const result = await api("/api/export-mfg", "POST", { run_id: session.id, rev: rev.rev });
+        const result = await api("/api/export-mfg", "POST", { run_id: session.id, rev: rev.rev, official: true });
         downloads.replaceChildren();
         for (const [name, url] of Object.entries(result.links || {})) {
           const a = el("a", name);
@@ -1213,7 +1226,7 @@ function filesContent(rev) {
   return nodes;
 }
 
-/* ------------------------------------------------------------------ v0.18 revision diff (read-only) */
+/* ------------------------------------------------------------------ v0.18 revision diff */
 // Read-only by design: nothing here writes, accepts or rolls back a revision.
 const DIFF_VIEWS = [
   ["pcb", "pcb_preview", "PCB 布局"],
@@ -1313,7 +1326,7 @@ function ensureDiffSelection() {
   if (has(diffState.base) && has(diffState.target)) return true;
   if (revs.length < 2) return false;
   let target = has(paneRev) ? paneRev : revs.at(-1);
-  let base = previousRevision(target);
+  let base = revisionOf(target)?.plan_check?.base_rev ?? previousRevision(target);
   if (base == null) {
     target = revs.at(-1);
     base = previousRevision(target);
@@ -1338,7 +1351,7 @@ function syncCompareButton() {
     ? "需至少 2 个版本才可对比"
     : prev == null
       ? "v" + paneRev + " 之前没有可对比的版本"
-      : "对比 v" + prev + " → v" + paneRev + "（只读）";
+      : "对比 v" + prev + " → v" + paneRev;
 }
 $("pane-compare-prev").onclick = () => {
   const base = paneRev == null ? null : previousRevision(paneRev);
@@ -1379,7 +1392,7 @@ function fmtValue(v) {
   return String(v);
 }
 function revLabel(r) {
-  return "v" + r.rev + " · " + (r.rev === session?.revision ? "最新" : r.ok ? "成功" : "未通过");
+  return "v" + r.rev + " · " + revisionStatus(r)[0];
 }
 function fillRevSelect(sel, value) {
   sel.replaceChildren(
@@ -1393,7 +1406,7 @@ function fillRevSelect(sel, value) {
 /* ---- shell: built once per session, kept across renderPane() calls */
 function buildDiffRoot() {
   const root = el("section", undefined, "diff-view");
-  root.setAttribute("aria-label", "改版对照（只读）");
+  root.setAttribute("aria-label", "改版对照与候选审核");
   const head = el("div", undefined, "diff-head");
   const baseSel = el("select", undefined, "pane-rev");
   baseSel.setAttribute("aria-label", "基准版");
@@ -1419,10 +1432,12 @@ function buildDiffRoot() {
   };
   targetSel.onchange = () => {
     setDiffPair(diffState.base, Number(targetSel.value));
+    paneRev = diffState.target;
     renderPane();
   };
   swap.onclick = () => {
     setDiffPair(diffState.target, diffState.base);
+    paneRev = diffState.target;
     renderPane();
   };
   wide.onclick = () => {
@@ -1525,7 +1540,7 @@ function renderDiffBody() {
   }
   const d = s.data.diff;
   setDiffExport(s.data, d.base_rev, d.target_rev);
-  const nodes = [diffAlerts(d), diffKpis(d), diffRechecks(d), diffViewer(), diffDetails(d)];
+  const nodes = [diffAlerts(d), diffKpis(d), reviewPanel(d), diffRechecks(d), diffViewer(), diffDetails(d)];
   ui.body.replaceChildren(...nodes.filter(Boolean));
   syncDiffRows();
   loadDiffFigures();
@@ -1592,7 +1607,7 @@ function diffKpis(d) {
       "网络数 " + (d.electrical?.base_net_count ?? "—") + " → " + (d.electrical?.target_net_count ?? "—"),
       ends ? "warn" : "",
     ),
-    diffKpi("位姿移动", d.moved_count + " 项", d.moved_count ? "需确认（不判违规）" : "位姿一致", d.moved_count ? "accent" : ""),
+    diffKpi("位姿移动", d.moved_count + " 项", d.moved_count ? "含目标与联动移动" : "位姿一致", d.moved_count ? "accent" : ""),
   );
   let structValue, structSub;
   if (st.status === "compared") {
@@ -2413,6 +2428,7 @@ async function submitWish() {
   notice();
   const data = {
     wish_text: text,
+    require_acceptance: true,
     include_enclosure: enclosureUse,
     style_preset: wishFields.style_preset.value || "modular_netlabel",
     progress_id: crypto.randomUUID(),
@@ -2448,6 +2464,7 @@ async function submitWish() {
     if (shown) {
       session = r;
       sessionId = r.id;
+      paneStatus("");
       paneRev = r.revision;
       paneTab = r.ok ? "sch" : "metrics";
       if (!narrowPane()) paneOpen = true;
@@ -2470,10 +2487,321 @@ async function submitWish() {
   }
 }
 
+/* v0.19 • one confirmed scope per request. Editing the input invalidates its preview. */
+let planPreview = null, previewSeq = 0;
+const categories = { must_do: "必须做到", must_not_change: "不允许改变", allowed_side_effect: "允许联动" };
+const edges = { right: "右侧", left: "左侧", top: "上侧", bottom: "下侧" };
+function scopeLabel(rule) {
+  const p = rule.params, ref = rule.target;
+  const labels = {
+    edge_position: ref + " 移至" + edges[p.edge],
+    cutout_edge: ref + " 侧孔同步至" + edges[p.edge],
+    no_added_components: "禁止新增器件",
+    no_removed_components: "禁止删除器件",
+    preserve_board_size: "保持板框尺寸",
+    preserve_endpoints: "保持原有网络端点",
+    board_size_target: "板框 " + p.width_mm + " × " + p.height_mm + " mm",
+    allow_added_component: "仅新增 " + ref + " · " + Object.values(p.pins || {}).join(" / ") +
+      (p.require_cutout ? "，同步开孔" : ""),
+    lock_component_pose: "锁定 " + ref + " · (" + p.x_mm + ", " + p.y_mm + ") mm · " +
+      p.rotation_deg + "° · " + (p.layer === "top" ? "顶层" : "底层"),
+  };
+  return labels[rule.kind] || rule.kind;
+}
+function clearPlan() {
+  previewSeq++;
+  planPreview = null;
+  $("change-plan").hidden = true;
+  $("plan-preview").setAttribute("aria-expanded", "false");
+  $("plan-generate").disabled = true;
+}
+async function previewPlan(policy = "notify_on_move") {
+  const sid = sessionId, instruction = chatText.value.trim(), include = enclosureUse;
+  if (!instruction || !sid || pending || chatMode !== "revise") return;
+  if (!session.accepted_revision) {
+    setPaneOpen(true);
+    paneStatus(session.needs_baseline_selection ? "请先设定历史基准。" : "暂无可用基准，请先完成首版设计。", "warn");
+    return;
+  }
+  const seq = ++previewSeq;
+  planPreview = null;
+  $("plan-generate").disabled = true;
+  $("plan-preview").setAttribute("aria-expanded", "true");
+  $("change-plan").hidden = false;
+  $("plan-base").textContent = "正在核对改板范围…";
+  $("plan-rules").replaceChildren();
+  $("plan-conflicts").hidden = true;
+  try {
+    const data = await api("/api/runs/" + encodeURIComponent(sid) + "/change-plan/preview", "POST", {
+      instruction, other_parts_policy: policy, include_enclosure: include,
+    });
+    if (seq !== previewSeq || sid !== sessionId || instruction !== chatText.value.trim() || include !== enclosureUse) return;
+    planPreview = { ...data, sid, instruction, include };
+    $("plan-base").textContent = "基于已接受版本 v" + data.base_rev + " · " + data.base_hash.slice(0, 8);
+    for (const kind of ["must_do", "must_not_change"]) {
+      const row = el("div", undefined, "plan-rule-row");
+      row.append(el("strong", categories[kind]));
+      const pills = el("div", undefined, "review-line");
+      for (const rule of data.plan.rules.filter((r) => r.category === kind)) {
+        pills.append(el("span", scopeLabel(rule), "plan-chip"));
+      }
+      if (pills.childElementCount) {
+        row.append(pills);
+        $("plan-rules").append(row);
+      }
+    }
+    for (const radio of document.querySelectorAll('[name="other-parts"]')) {
+      radio.checked = radio.value === data.plan.other_parts_policy;
+    }
+    const conflicts = data.conflicts || [];
+    $("plan-conflicts").replaceChildren(el("strong", "矛盾待澄清"), ...conflicts.map((c) => el("p", c.message)));
+    $("plan-conflicts").hidden = !conflicts.length;
+    $("plan-generate").disabled = conflicts.length > 0;
+  } catch (err) {
+    if (seq !== previewSeq) return;
+    $("plan-base").textContent = "未能确认范围";
+    $("plan-conflicts").textContent = err.message;
+    $("plan-conflicts").hidden = false;
+  }
+}
+$("plan-preview").addEventListener("click", () => previewPlan());
+$("plan-edit").addEventListener("click", () => { clearPlan(); chatText.focus(); });
+$("plan-cancel").addEventListener("click", () => { clearPlan(); chatText.focus(); });
+$("plan-generate").addEventListener("click", () => submitChat(planPreview));
+document.querySelectorAll('[name="other-parts"]').forEach((radio) => {
+  radio.addEventListener("change", () => previewPlan(radio.value));
+});
+
+function baselineLabel() {
+  return session.accepted_revision ? "正式基准 v" + session.accepted_revision : "尚未指定正式基准";
+}
+function revisionStatus(rev) {
+  if (rev.rollback_from_rev) return ["已接受 · 回滚自 v" + rev.rollback_from_rev, "rollback"];
+  if (rev.status === "accepted") return [rev.rev === session.accepted_revision ? "已接受" : "历史基准", "ok"];
+  if (rev.status === "rejected") return ["已拒绝", "bad"];
+  if (!rev.ok) return ["生成失败", "bad"];
+  if (rev.plan_check && rev.plan_check.base_rev !== session.accepted_revision) return ["基准过期", "warn"];
+  if (rev.status === "plan_failed") return ["规则未通过", "bad"];
+  if (rev.plan_check?.needs_confirmation) return ["候选待审 · 需确认", "warn"];
+  return [session.needs_baseline_selection ? "历史版本" : "候选待审", "accent"];
+}
+function badge(text, tone) {
+  return el("span", text, "review-badge " + tone);
+}
+function selectRevision(number) {
+  paneRev = number;
+  const rev = revisionOf(number);
+  if (paneTab === "diff") {
+    const base = rev?.plan_check?.base_rev ?? previousRevision(number);
+    if (base) setDiffPair(base, number);
+    else paneTab = rev?.ok ? "sch" : "metrics";
+  }
+  paneStatus("");
+  renderPane();
+}
+function renderReviewHeader(rev) {
+  if (!rev) return;
+  const current = session.accepted_revision;
+  $("rev-status").replaceChildren(badge(...revisionStatus(rev)));
+  $("candidate-note").hidden = !rev.project_dir || rev.rev === current;
+  $("candidate-note").textContent = rev.status === "accepted" ? "历史版本，仅作评审副本" : "尚未接受，仅作评审副本";
+  $("pane-accepted").hidden = !current || rev.rev === current;
+  $("pane-accepted").textContent = "切到已接受版 v" + current;
+  $("pane-rollback").hidden = !rev.can_rollback;
+  $("baseline-banner").hidden = session.needs_baseline_selection !== true;
+  if (session.needs_baseline_selection) {
+    const options = sortedRevs().filter((r) => r.ok && r.status !== "plan_failed" && r.status !== "rejected");
+    $("baseline-rev").replaceChildren(...options.map((r) => new Option(revLabel(r), String(r.rev))));
+    if (options.some((r) => r.rev === paneRev)) $("baseline-rev").value = String(paneRev);
+    $("select-baseline").disabled = !options.length;
+  }
+  const history = session.session_index?.history || [];
+  $("acceptance-history").hidden = !history.length;
+  const labels = {
+    accepted: ["接受", "ok"], rejected: ["拒绝", "bad"], plan_failed: ["规则失败", "bad"],
+    generation_failed: ["生成失败", "bad"], rollback: ["回滚", "rollback"], baseline_selected: ["基准迁移", "ok"],
+  };
+  $("acceptance-records").replaceChildren(...history.slice().reverse().map((r) => {
+    const line = el("li");
+    const link = btn("v" + r.rev, "btn xs ghost");
+    link.addEventListener("click", () => selectRevision(r.rev));
+    line.append(link, badge(...labels[r.decision]), el("time", new Date(r.created_at * 1000).toLocaleString(), "review-sub"));
+    if (r.rollback_from_rev) line.append(el("span", "回滚自 v" + r.rollback_from_rev));
+    if (r.reason) line.append(el("p", r.reason, "review-sub"));
+    return line;
+  }));
+}
+
+let deciding = false;
+async function reviewAction(path, body, rev, message) {
+  if (deciding || pending) return;
+  const sid = sessionId, url = "/api/runs/" + encodeURIComponent(sid);
+  deciding = true;
+  $("preview-pane").setAttribute("aria-busy", "true");
+  paneStatus("正在核对版本与文件…");
+  try {
+    const updated = await api(url + path, "POST", body);
+    if (sessionId !== sid) return;
+    session = updated;
+    clearPlan();
+    if (path === "/select-baseline" || path === "/rollback" || path.endsWith("/accept")) {
+      syncBaselineEnclosure();
+    }
+    resetDiffState();
+    paneRev = rev ?? updated.revision;
+    if (path === "/rollback") paneTab = "pcb";
+    syncChrome();
+    paneStatus(message, "ok");
+    void loadRuns();
+  } catch (err) {
+    if (sessionId !== sid) return;
+    if (err.status === 409 || err.code === "hard_rule_failed") {
+      try {
+        const fresh = await api(url);
+        if (sessionId !== sid) return;
+        session = fresh;
+        resetDiffState();
+        paneRev = rev ?? paneRev;
+        renderPane();
+      } catch {
+        paneStatus("会话刷新失败，请重新打开该会话。", "bad");
+        return;
+      }
+    }
+    paneStatus(err.message, err.code === "stale_base" ? "warn" : "bad");
+  } finally {
+    deciding = false;
+    $("preview-pane").removeAttribute("aria-busy");
+  }
+}
+$("pane-accepted").addEventListener("click", () => selectRevision(session.accepted_revision));
+$("select-baseline").addEventListener("click", () => {
+  const rev = Number($("baseline-rev").value);
+  reviewAction("/select-baseline", { rev }, rev, "已设 v" + rev + " 为正式基准。");
+});
+$("pane-rollback").addEventListener("click", async () => {
+  const sid = sessionId, target = paneRev, base = session.accepted_revision;
+  if (!revisionOf(target)?.can_rollback) return;
+  const ok = await confirmDialog("回滚到 v" + target + "？",
+    "将创建一个新的已接受版本，完整保留当前基准 v" + base + " 和全部历史记录。", "确认回滚");
+  if (!ok || sid !== sessionId) return;
+  reviewAction("/rollback", { target_rev: target, base_rev: base }, null,
+    "已回滚自 v" + target + "，原历史版本已完整保留。");
+});
+
+function checkTable(report) {
+  const verdict = { passed: ["通过", "ok"], failed: ["硬违规", "bad"], conflict: ["冲突", "bad"], needs_confirmation: ["需确认", "warn"] };
+  const rows = report.evaluations.map((r) => [
+    r.rule_id, categories[r.category], r.target === "board" ? "板框" : r.target, r.expected, r.actual, badge(...verdict[r.status]),
+  ]);
+  const grid = table(["规则", "类别", "对象", "期望", "实际", "结论"], rows);
+  grid.classList.add("review-table");
+  return grid;
+}
+function reviewPanel(diff) {
+  const rev = revisionOf(diff.target_rev), report = rev?.plan_check;
+  if (!report) return null;
+  const box = el("section", undefined, "review-panel");
+  const open = ["candidate", "plan_failed"].includes(rev.status);
+  const title = el("div", undefined, "review-line");
+  title.append(el("strong", "改板范围核对 · v" + rev.rev + " 对基准 v" + report.base_rev));
+  title.append(!open ? badge(...revisionStatus(rev)) : !report.can_accept ? badge("硬违规拦截", "bad") :
+    report.needs_confirmation ? badge("需确认", "warn") : badge("规则通过", "ok"));
+  box.append(title);
+  if (diff.base_rev !== report.base_rev) {
+    const reset = btn("切回计划基准 v" + report.base_rev, "btn sm");
+    reset.addEventListener("click", () => { setDiffPair(report.base_rev, rev.rev); renderPane(); });
+    box.append(el("p", "当前对照基准与改板计划不一致，请切回后审核。", "review-note warn"), reset);
+    return box;
+  }
+  const prefix = "/revisions/" + rev.rev;
+  const stale = open && (report.base_rev !== session.accepted_revision || diff.base_hash !== report.base_hash);
+  const changed = diff.target_hash !== report.target_hash;
+  if (stale) {
+    const note = el("div", "基准版本已更新，当前候选基于旧基准 v" + report.base_rev, "review-note warn");
+    const refresh = btn("按最新基准重新对照", "btn sm");
+    refresh.addEventListener("click", () => reviewAction(prefix + "/recheck", { rebase: true }, rev.rev, "已按最新基准重新对照。"));
+    note.append(refresh);
+    box.append(note);
+  }
+  if (changed) box.append(el("p", "候选文件已变化，请重新核对。", "review-note bad"));
+  box.append(checkTable(report));
+  if (report.routing_disclosure) box.append(el("p", report.routing_disclosure, "review-note"));
+  const moved = report.evaluations.find((r) => r.kind === "other_components_policy")?.evidence.moved || [];
+  if (moved.length) {
+    const list = el("details", undefined, "review-history");
+    list.append(el("summary", "联动移动明细 · " + moved.length + " 项"));
+    for (const m of moved) {
+      list.append(el("p", m.ref + " · " + Number(m.dist_mm.toFixed(4)) + " mm · " + m.d_rot_deg + "°" +
+        (m.layer_changed ? " · 翻面" : "") + " · " + m.reason));
+    }
+    box.append(list);
+  }
+  const history = el("details", undefined, "review-history");
+  history.append(el("summary", "历史复核记录 · " + rev.plan_checks.length + " 次"));
+  rev.plan_checks.forEach((r, index) => {
+    const policy = r.evaluations.find((e) => e.kind === "other_components_policy")?.evidence.policy;
+    const row = el("details");
+    row.append(el("summary", "第 " + (index + 1) + " 次 · v" + r.base_rev + " · " +
+      (policy === "strict_lock" ? "严格锁定" : "移动后提示") + " · " +
+      (!r.can_accept ? "硬违规" : r.needs_confirmation ? "需确认" : "通过")), checkTable(r));
+    history.append(row);
+  });
+  box.append(history);
+  if (!open) return box;
+  const policyLine = el("div", undefined, "review-line");
+  const policy = el("select", undefined, "pane-rev");
+  policy.setAttribute("aria-label", "重核其余器件策略");
+  policy.append(new Option("移动后提示确认", "notify_on_move"), new Option("严格锁定", "strict_lock"));
+  policy.value = rev.change_plan.other_parts_policy;
+  const recheck = btn("用新策略重核同一候选", "btn sm");
+  function recheckWith(value) {
+    reviewAction(prefix + "/recheck", { other_parts_policy: value }, rev.rev, "已重核同一候选，历史报告已保留。");
+  }
+  recheck.addEventListener("click", () => recheckWith(policy.value));
+  policyLine.append(el("span", "策略重核"), policy, recheck);
+  if (!stale) box.append(policyLine);
+  const actions = el("div", undefined, "review-line plan-actions");
+  const reject = btn("拒绝此候选", "btn sm ghost");
+  reject.addEventListener("click", () => reviewAction(prefix + "/reject", {}, rev.rev, "已拒绝候选 v" + rev.rev + "，基准未变。"));
+  actions.append(reject);
+  if (!stale && policy.value === "strict_lock") {
+    const relax = btn("放宽锁定并重核", "btn sm");
+    relax.addEventListener("click", () => recheckWith("notify_on_move"));
+    actions.append(relax);
+  }
+  const accept = btn("接受为正式版本 v" + rev.rev, "btn sm primary");
+  accept.id = "accept-revision";
+  const blocked = report.can_accept !== true || stale || changed;
+  accept.disabled = blocked || report.needs_confirmation;
+  let confirmation = null;
+  if (!report.can_accept) {
+    box.append(el("p", "硬规则未通过，禁止接受。" + report.hard_failures.map((r) => r.message).join("；"), "review-note bad"));
+  } else if (report.needs_confirmation && !stale && !changed) {
+    const label = check("confirm-moves", "yes", "我已确认上述 " + moved.length + " 项联动移动并接受影响", false);
+    label.classList.add("review-confirm");
+    confirmation = label.querySelector("input");
+    confirmation.addEventListener("change", () => { accept.disabled = blocked || !confirmation.checked; });
+    box.append(label);
+  }
+  accept.addEventListener("click", () => {
+    if (accept.disabled || blocked || (report.needs_confirmation && !confirmation?.checked)) return;
+    reviewAction(prefix + "/accept", {
+      base_rev: report.base_rev, base_hash: report.base_hash, confirm_soft_warnings: confirmation?.checked === true,
+    }, rev.rev, "已接受 v" + rev.rev + "，下一次改板将以此版为基准。");
+  });
+  actions.append(accept);
+  box.append(actions);
+  return box;
+}
+
 /* bottom composer for follow-up turns */
 const chatForm = $("chat-form"),
   chatText = chatForm.elements.message;
 function syncChatComposer() {
+  $("plan-preview").hidden = chatMode !== "revise";
+  $("plan-preview").disabled = !!pending || !chatText.value.trim();
+  if (chatMode !== "revise" || planPreview?.instruction !== chatText.value.trim()) clearPlan();
   chatText.style.height = "auto";
   chatText.style.height = Math.min(chatText.scrollHeight, 180) + "px";
   $("chat-send").classList.toggle("ready", !!chatText.value.trim() && !pending);
@@ -2511,7 +2839,7 @@ $("chat-mode")
     };
   });
 
-async function submitChat() {
+async function submitChat(confirmed = null) {
   if (pending) {
     toast("已有一个任务正在生成，请等待完成。", "warn");
     return;
@@ -2524,7 +2852,18 @@ async function submitChat() {
   }
   const sid = sessionId;
   const mode = chatMode;
+  if (mode === "revise" && (!confirmed || confirmed !== planPreview || confirmed.sid !== sid ||
+      confirmed.instruction !== text || confirmed.include !== enclosureUse || confirmed.plan.conflicts.length)) {
+    return previewPlan();
+  }
   const body = { message: text, chat_mode: mode, include_enclosure: enclosureUse, progress_id: crypto.randomUUID() };
+  if (mode === "revise") {
+    Object.assign(body, {
+      change_plan: confirmed.plan, base_rev: confirmed.base_rev, base_hash: confirmed.base_hash,
+      other_parts_policy: confirmed.plan.other_parts_policy, require_acceptance: true,
+    });
+    clearPlan();
+  }
   const choice = choicePayload(body);
   const usedOnce = personaPayload(body);
   const nextRev = (session.revision || 1) + 1;
@@ -2557,8 +2896,11 @@ async function submitChat() {
       session = r;
       if (mode !== "ask") {
         paneRev = r.revision;
-        paneTab = r.ok ? "sch" : "metrics";
-        if (!narrowPane()) paneOpen = true;
+        paneStatus("");
+        paneTab = r.ok && r.plan_check ? "diff" : "metrics";
+        paneOpen = true;
+        syncDiffSession();
+        if (r.plan_check) setDiffPair(r.plan_check.base_rev, paneRev);
       }
       renderChat();
       syncChrome();
@@ -2593,6 +2935,8 @@ async function submitChat() {
 
 async function openSession(id) {
   closeMenus();
+  paneStatus("");
+  clearPlan();
   if (id === "__pending__") {
     showPendingNew();
     return;
@@ -2604,9 +2948,10 @@ async function openSession(id) {
     if (sessionId !== id) return;
     session = r;
     resetDiffState();
+    syncBaselineEnclosure();
     paneRev = r.revision;
     paneTab = r.ok ? "sch" : "metrics";
-    paneOpen = narrowPane() ? false : panePref;
+    paneOpen = r.needs_baseline_selection || (!narrowPane() && panePref);
     syncChoiceFromSession(r);
     showView("wish");
     setWishMode("chat");
@@ -3129,14 +3474,20 @@ async function loadPersona(quiet = false) {
 
 /* ---- composer pill toggle (welcome + chat, kept in sync) */
 const enclosureToggles = document.querySelectorAll("[data-enclosure-toggle]");
+function syncBaselineEnclosure() {
+  const include = revisionOf(session?.accepted_revision)?.include_enclosure;
+  if (typeof include === "boolean") setEnclosure(include);
+}
+function setEnclosure(include) {
+  enclosureUse = include;
+  clearPlan();
+  enclosureToggles.forEach((toggle) => {
+    toggle.setAttribute("aria-checked", String(enclosureUse));
+    toggle.classList.toggle("on", enclosureUse);
+  });
+}
 enclosureToggles.forEach((button) => {
-  button.onclick = () => {
-    enclosureUse = !enclosureUse;
-    enclosureToggles.forEach((toggle) => {
-      toggle.setAttribute("aria-checked", String(enclosureUse));
-      toggle.classList.toggle("on", enclosureUse);
-    });
-  };
+  button.addEventListener("click", () => setEnclosure(!enclosureUse));
 });
 
 function syncPersonaToggles() {

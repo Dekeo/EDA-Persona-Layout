@@ -164,8 +164,44 @@ def _preflight(design, rules):
     return reasons, area, available, movable, (ceil(needed_w), ceil(needed_h))
 
 
+def minimum_board_conflict(design, include_enclosure, locked_poses=None):
+    """Use the same lower bounds as placement, before spending a model call."""
+    rules = ConstraintExtractor.extract(design, include_enclosure=include_enclosure)
+    reasons, area, available, movable, size = _preflight(design, rules)
+    if (
+        not reasons
+        and area - (movable if rules.enclosure.allow_bottom_placement else 0) <= available + EPS
+        and available > 0
+    ):
+        return None
+    # Area and frontage are only lower bounds. Test the suggested size against
+    # the actual geometry before identifying it as a feasible alternative.
+    probe = design.model_copy(deep=True)
+    verified = False
+    for _ in range(6):
+        probe.board.width_mm, probe.board.height_mm = size
+        fit = PhysicsEnclosurePlacer.solve(probe, rules, locked_poses=locked_poses)
+        if fit.feasible:
+            verified = True
+            break
+        size = fit.recommended_min_board_mm
+    suggestion = (
+        f"可尝试已验证的 {size[0]:g} × {size[1]:g} mm 板框。"
+        if verified
+        else f"请放宽锁定并从 {size[0]:g} × {size[1]:g} mm 起重新求解。"
+    )
+    return {
+        "kind": "infeasible_board",
+        "target": "board",
+        "message": "板框无法容纳器件。" + suggestion,
+        "placement_verified": verified,
+        "recommended_min_board_mm": list(size),
+        "reasons": reasons or ["可用面积不足"],
+    }
+
+
 class _Packing:
-    def __init__(self, design, rules, rng, attempt, dual):
+    def __init__(self, design, rules, rng, attempt, dual, locked_poses):
         self.design = design
         self.rules = rules
         self.board = design.board.bbox()
@@ -195,8 +231,13 @@ class _Packing:
         self.attempt = attempt
         self.moves = 0
         self.dual = dual
+        self.locks = locked_poses
         eligible = sorted(
-            (c for c in self.parts.values() if _bottom_eligible(c, rules)),
+            (
+                c
+                for c in self.parts.values()
+                if c.designator not in self.locks and _bottom_eligible(c, rules)
+            ),
             key=lambda c: (-c.width_mm * c.footprint_depth_mm, c.designator),
         )
         top_load = sum(c.width_mm * c.footprint_depth_mm for c in self.parts.values())
@@ -211,6 +252,8 @@ class _Packing:
                 bottom_load += area
                 top_load -= area
         for c in self.parts.values():
+            if c.designator in self.locks:
+                continue
             c.layer = "bottom" if c.designator in bottom else "top"
             c.pcb_rotation = (
                 self.edges[c.designator].expected_rotation if c.designator in self.edges else 0
@@ -424,7 +467,19 @@ class _Packing:
     def run(self):
         b = self.board
         cx, cy = b.center.x, b.center.y
+        for r, lock in self.locks.items():
+            c = self.parts[r]
+            pos = lock.get("pcb_pos", lock)
+            x = pos.get("x_mm", pos.get("x", c.pcb_pos.x))
+            y = pos.get("y_mm", pos.get("y", c.pcb_pos.y))
+            angle = lock.get("rotation_deg", lock.get("pcb_rotation", c.pcb_rotation)) % 360
+            c.pcb_rotation = angle
+            c.layer = lock.get("layer", c.layer)
+            if c.pcb_rotation != angle or not self.try_point(r, x, y):
+                raise _NoFit(f"{r} 锁定位姿与板框、间距或其他器件冲突，请放宽锁定或增大板框")
         for i, (r, hole) in enumerate(self.holes.items()):
+            if r in self.locks:
+                continue
             if hole.center:
                 if not self.try_point(r, hole.center.x, hole.center.y):
                     raise _NoFit(f"{r}: fixed mounting position conflicts with board or keepout")
@@ -440,7 +495,7 @@ class _Packing:
             elif not self.try_point(r, *target):
                 raise _NoFit(f"{r}: mounting corner {hint} obstructed")
         for edge in ("left", "right", "top", "bottom"):
-            refs = [r for r, e in self.edges.items() if e.edge == edge]
+            refs = [r for r, e in self.edges.items() if e.edge == edge and r not in self.locks]
             if not refs:
                 continue
             vertical = edge in ("left", "right")
@@ -519,7 +574,9 @@ class _Packing:
             return length + 1.5 * crossings + tightness + 12 * crowding
 
         score = cost()
-        movable = sorted(self.parts.keys() - self.holes.keys() - self.edges.keys() - self.ui)
+        movable = sorted(
+            self.parts.keys() - self.holes.keys() - self.edges.keys() - self.ui - self.locks.keys()
+        )
         for step in (2.0, 1.0, 0.5):
             self.rng.shuffle(movable)
             for r in movable:
@@ -557,6 +614,7 @@ class PhysicsEnclosurePlacer:
         enclosure: EnclosureProfile | None = None,
         seed: int = 42,
         allow_dual_side_fallback: bool = False,
+        locked_poses: dict[str, dict] | None = None,
     ) -> PlacementResult:
         rules = (
             constraints.model_copy(deep=True)
@@ -579,7 +637,7 @@ class PhysicsEnclosurePlacer:
         for gap in dict.fromkeys(levels):
             rules.min_component_clearance_mm = gap
             result = PhysicsEnclosurePlacer._solve_at_clearance(
-                design, rules, seed, allow_dual_side_fallback
+                design, rules, seed, allow_dual_side_fallback, locked_poses or {}
             )
             attempts += result.solver_stats["attempts"]
             result.solver_stats.update(effective_clearance_mm=gap, attempts=attempts)
@@ -588,7 +646,7 @@ class PhysicsEnclosurePlacer:
         return result
 
     @staticmethod
-    def _solve_at_clearance(design, rules, seed, allow_dual_side_fallback):
+    def _solve_at_clearance(design, rules, seed, allow_dual_side_fallback, locked_poses):
         rules = rules.model_copy(deep=True)
         reasons, area, available, movable, size = _preflight(design, rules)
         stats = {
@@ -605,6 +663,11 @@ class PhysicsEnclosurePlacer:
         )
 
         def failure(messages, suggest=False):
+            if locked_poses:
+                messages = [
+                    *messages,
+                    "请检查锁定位置（" + "、".join(locked_poses) + "），放宽相应锁定或调整板框。",
+                ]
             return PlacementResult(
                 feasible=False,
                 constraints=rules,
@@ -633,7 +696,7 @@ class PhysicsEnclosurePlacer:
                 rules.enclosure.allow_bottom_placement = True
             for attempt in range(3):
                 copy = design.model_copy(deep=True)
-                packing = _Packing(copy, rules, Random(seed + attempt), attempt, dual)
+                packing = _Packing(copy, rules, Random(seed + attempt), attempt, dual, locked_poses)
                 stats["attempts"] += 1
                 try:
                     packing.run()

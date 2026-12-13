@@ -3,6 +3,7 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, Field
 
+from ..core.change_plan import ChangePlan, PlanCheckReport
 from ..core.models import CircuitDesign, Model
 from ..critic.critic import CriticReport
 from ..persona.profile import StyleProfile
@@ -12,6 +13,7 @@ from ..placement.solver import PlacementResult
 
 
 class DesignBrief(Model):
+    change_plan: ChangePlan | None = None
     wish_text: str = Field(min_length=1)
     project_name: str | None = None
     style_preset: str = "modular_netlabel"
@@ -42,6 +44,7 @@ class AgentStepTrace(Model):
 
 
 class WorkflowResult(Model):
+    plan_check: PlanCheckReport | None = None
     ok: bool
     exit_code: int
     mode: Literal["wish", "upgrade", "revise"]

@@ -56,6 +56,7 @@ class RevisionCheck(StrictModel):
 
 
 class RevisionMeta(RevisionContext):
+    rollback_from_rev: int | None = Field(default=None, ge=1)
     schema_version: int = Field(default=1, ge=1, le=1)
     status: Literal["candidate", "accepted", "rejected"] = "candidate"
     ok: bool

@@ -451,6 +451,7 @@ class NativeLcedaBuilder:
         *,
         on_progress=lambda message: None,
         evidence=None,
+        locked_poses=None,
     ):
         design = design.model_copy(deep=True)
         details = evidence if evidence is not None else {}
@@ -525,7 +526,10 @@ class NativeLcedaBuilder:
                         )
                 c.package = dev["footprint"]
             fit = PhysicsEnclosurePlacer.solve(
-                design, enclosure=enclosure, allow_dual_side_fallback=allow_dual_side_fallback
+                design,
+                enclosure=enclosure,
+                allow_dual_side_fallback=allow_dual_side_fallback,
+                locked_poses=locked_poses,
             )
             if not fit.feasible:
                 raise ValueError("真实封装布局失败：" + ", ".join(fit.infeasibility_reasons))
@@ -655,6 +659,15 @@ class NativeLcedaBuilder:
             raise ValueError("Native project readback: " + "; ".join(errors))
         if written.find_pcb_overlaps():
             raise ValueError("Persisted PCB has overlapping components")
+        for part in fit.design.components:
+            saved = written.get_component(part.designator)
+            if saved is None:
+                raise ValueError(f"Native project readback: missing {part.designator}")
+            part.pcb_pos, part.pcb_rotation, part.layer = (
+                saved.pcb_pos,
+                saved.pcb_rotation,
+                saved.layer,
+            )
         details.update(
             footprint_count=len(imported),
             model3d_count=sum(bool(d["model3d"]) for d in imported.values()),

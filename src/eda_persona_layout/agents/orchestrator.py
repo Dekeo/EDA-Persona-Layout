@@ -3,13 +3,15 @@
 import json
 import os
 from concurrent.futures import Future, wait
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import perf_counter
 
+from ..core.change_plan import verify_revision
 from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
+from ..core.revision_inputs import RevisionInputs, read_revision_files
 from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta
 from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
@@ -181,7 +183,10 @@ class HardwareWorkflowOrchestrator:
         on_event=None,
         revision: RevisionContext | None = None,
     ) -> WorkflowResult:
-        return self._run(
+        plan = brief.change_plan
+        if plan and plan.conflicts:
+            raise ValueError("改板计划存在未解决的冲突")
+        result = self._run(
             brief,
             Path(output_dir),
             None,
@@ -192,6 +197,29 @@ class HardwareWorkflowOrchestrator:
             history=history,
             revision=revision,
         )
+        if result.ok and plan:
+            # Read back the final published footprint, side openings and native DRC,
+            # after all repairs and any fallback to offline delivery.
+            if revision:
+                folder = result.output_dir.parent
+                base = read_revision_files(folder, plan.base_rev).load()
+                target = read_revision_files(folder, revision.rev).load()
+            else:
+                base = RevisionInputs(
+                    plan.base_rev,
+                    "snapshot",
+                    plan.base_hash,
+                    current_design,
+                    brief.include_enclosure,
+                    None,
+                    {},
+                    [],
+                    [],
+                )
+                target = read_revision_files(result.output_dir, 1, direct=True).load()
+                target = replace(target, rev=plan.base_rev + 1)
+            result.plan_check = verify_revision(plan, base, target)
+        return result
 
     def run_upgrade(
         self,
@@ -322,10 +350,19 @@ class HardwareWorkflowOrchestrator:
                 design, brief.enclosure, include_enclosure=brief.include_enclosure
             )
 
+        locks = (
+            brief.change_plan.locked_poses(current_design)
+            if brief.change_plan and current_design
+            else {}
+        )
+
         def place(design):
             rules = constraints(design)
             fit = PhysicsEnclosurePlacer.solve(
-                design, rules, allow_dual_side_fallback=brief.allow_dual_side_fallback
+                design,
+                rules,
+                allow_dual_side_fallback=brief.allow_dual_side_fallback,
+                locked_poses=locks,
             )
             result.placement_result = fit
             if not fit.feasible:
@@ -578,7 +615,9 @@ class HardwareWorkflowOrchestrator:
                 else "正在生成立创EDA裸板工程…",
             )
             collect_notes()
-            self._deliver(result, brief=brief, on_event=on_event, revision=revision)
+            self._deliver(
+                result, brief=brief, on_event=on_event, revision=revision, locked_poses=locks
+            )
             return result
         except _Halt as exc:
             result.critic_report = exc.report
@@ -602,7 +641,7 @@ class HardwareWorkflowOrchestrator:
                 trace("failed", "Cannot publish diagnostics", error=str(exc))
         return result
 
-    def _native_delivery(self, result, stage, brief, on_event):
+    def _native_delivery(self, result, stage, brief, on_event, locked_poses):
         result.delivery["mode"] = "upgrade" if result.mode == "upgrade" else "offline"
         if result.mode == "upgrade":
             return None
@@ -644,6 +683,7 @@ class HardwareWorkflowOrchestrator:
                     brief.allow_dual_side_fallback if brief else False,
                     on_progress=progress,
                     evidence=evidence,
+                    **({"locked_poses": locked_poses} if locked_poses else {}),
                 )
                 # On Windows a closed editor can briefly retain a directory handle.
                 # Publish the verified files together without renaming that directory.
@@ -678,13 +718,13 @@ class HardwareWorkflowOrchestrator:
             progress(warning)
         return project
 
-    def _deliver(self, result, *, brief=None, on_event=None, revision=None):
+    def _deliver(self, result, *, brief=None, on_event=None, revision=None, locked_poses=None):
         out = result.output_dir
         artifacts = {}
         with TemporaryDirectory() as tmp:
             stage = Path(tmp)
             if result.ok:
-                project = self._native_delivery(result, stage, brief, on_event)
+                project = self._native_delivery(result, stage, brief, on_event, locked_poses)
                 design = result.design
                 if project is None:
                     if result.delivery["mode"] == "offline":

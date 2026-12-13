@@ -45,8 +45,10 @@ from ..persona.profile import (
 from ..persona.profiler import extract_personal
 from ..persona.schematic_restyler import restyle_project
 from .progress import live_summary, track_progress
+from .review import ReviewError, ReviewSession, next_revision
 from .workspace import (
     SessionEdit,
+    _restore_revision,
     cached_revision_diff,
     collaboration_summary,
     delivery_summary,
@@ -244,13 +246,16 @@ def create_server(
                     }
                     previews.update(files)
 
-    def published_project(rid, revision=None):
-        if revision is None and rid in runs:
-            revision = next(
-                (r["rev"] for r in reversed(runs[rid]["payload"]["revisions"]) if r["project_dir"]),
-                None,
-            )
-        return projects.get((rid, int(revision))) if revision is not None else None
+    def delivery(rid, rev=None, *, review=False, official=False):
+        with lock:
+            entry = runs.get(rid)
+        if not entry:
+            raise ReviewError("run_not_found", "未知工程", 404)
+        with entry["lock"]:
+            session = ReviewSession(entry["folder"], entry["payload"])
+            number, candidate = session.delivery(rev, review=review, official=official)
+            with lock:
+                return projects.get((rid, number)), candidate
 
     restore(output_directory(settings_manager.load().output_root, root))
 
@@ -357,7 +362,9 @@ def create_server(
             },
         )
         data.update(
-            metrics=result.placement_result.metrics.model_dump() if result.placement_result else {},
+            metrics=result.placement_result.metrics.model_dump()
+            if result.placement_result and result.placement_result.metrics
+            else {},
             role_models=result.provider_info["role_models"],
             run_id=folder.name,
             saved_root=str(folder.parent),
@@ -440,6 +447,12 @@ def create_server(
                     if not isinstance(body, dict):
                         raise ValueError
                 return self.mutate(url.path, body, parse_qs(url.query, keep_blank_values=True))
+            except ReviewError as exc:
+                return self.send_data(
+                    {"code": exc.code, "error": str(exc), **exc.details}, status=exc.status
+                )
+            except RevisionError as exc:
+                return self.send_data({"code": exc.code, "error": str(exc)}, status=400)
             except (ValidationError, ValueError, TypeError, KeyError):
                 return self.send_data({"error": "请求无效，请检查配置、风格或案例选择"}, status=400)
             except OSError:
@@ -606,8 +619,14 @@ def create_server(
                 run_id = query.get("id", [""])[0]
                 if Path(run_id).name != run_id or run_id in {".", ".."}:
                     return self.send_data({"error": "无权访问该工程"}, status=403)
-                with lock:
-                    published = published_project(run_id, query.get("rev", [None])[0])
+                if any(len(v) != 1 for v in query.values()):
+                    raise ValueError
+                published, candidate = delivery(
+                    run_id,
+                    int(query["rev"][0]) if "rev" in query else None,
+                    review=query.get("allow_candidate") == ["1"],
+                    official=query.get("official") == ["1"],
+                )
                 if not published:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
@@ -618,7 +637,9 @@ def create_server(
                             return self.send_data({"error": "工程文件已变更"}, status=403)
                         archive.write(file, Path(project.name) / relative)
                 return self.send_data(
-                    buffer.getvalue(), "application/zip", filename=project.name + ".zip"
+                    buffer.getvalue(),
+                    "application/zip",
+                    filename=project.name + ("-candidate.zip" if candidate else ".zip"),
                 )
             if path == "/api/mfg-file":
                 with lock:
@@ -700,22 +721,21 @@ def create_server(
             if self.command == "POST" and path == "/api/export-mfg":
                 from ..eda.native_builder import export_mfg
 
-                with lock:
-                    if "project_dir" in body:
-                        requested = Path(body["project_dir"]).absolute()
-                        published = next(
-                            (item for item in projects.values() if item[0] == requested), None
+                rid, rev = body.get("run_id"), body.get("rev")
+                if "project_dir" in body:
+                    requested = Path(body["project_dir"]).absolute()
+                    with lock:
+                        rid, rev = next(
+                            (key for key, item in projects.items() if item[0] == requested),
+                            (None, None),
                         )
-                        output = output_directory(settings_manager.load().output_root, root)
-                        if (
-                            published is None
-                            and requested.is_relative_to(output)
-                            and published_file(requested / f"{requested.name}.eprj3")
-                            and all(p.resolve() == p for p in requested.rglob("*"))
-                        ):
-                            published = project_download(requested, requested.parent)
-                    else:
-                        published = published_project(body.get("run_id"), body.get("rev"))
+                for flag in ("official", "allow_candidate"):
+                    if body.get(flag, False) not in (True, False):
+                        raise ValueError
+                review_copy = bool(body.get("allow_candidate")) and not body.get("official")
+                published, candidate = delivery(
+                    rid, rev, review=review_copy, official=not review_copy
+                )
                 if published is None:
                     return self.send_data({"error": "未知工程"}, status=404)
                 project, files = published
@@ -734,7 +754,9 @@ def create_server(
                         key = uuid4().hex
                         manufacturing[key] = folder / name
                         links[name] = "/api/mfg-file?id=" + key
-                return self.send_data({"directory": str(folder), **manifest, "links": links})
+                return self.send_data(
+                    {"directory": str(folder), **manifest, "links": links, "candidate": candidate}
+                )
             if self.command == "POST" and path == "/api/settings":
                 settings = AppSettings.model_validate(body)
                 folder = output_directory(settings.output_root, root, require_writable=True)
@@ -912,6 +934,26 @@ def create_server(
                     return self.send_data({"error": "会话目录已变更"}, status=403)
                 if self.command == "POST" and parts[1:] == ["chat"]:
                     return self.wish(body, entry)
+                if self.command == "POST" and parts[1:] == ["change-plan", "preview"]:
+                    review = ReviewSession(folder, entry["payload"])
+                    plan = review.preview(body)
+                    return self.send_data(
+                        {
+                            "plan": plan.model_dump(),
+                            "base_rev": plan.base_rev,
+                            "base_hash": plan.base_hash,
+                            "conflicts": plan.conflicts,
+                        }
+                    )
+                if self.command == "POST" and (
+                    (len(parts) == 2 and parts[1] in {"select-baseline", "rollback"})
+                    or (
+                        len(parts) == 4
+                        and parts[1] == "revisions"
+                        and parts[3] in {"accept", "reject", "recheck"}
+                    )
+                ):
+                    return self.review_action(entry, parts, body)
                 if (self.command == "PATCH" and len(parts) == 1) or (
                     self.command == "POST" and parts[1:] == ["meta"]
                 ):
@@ -940,6 +982,62 @@ def create_server(
                             del previews[key]
                     return self.send_data({"ok": True, "deleted_files": flag == ["1"]})
             return self.send_data({"error": "未找到"}, status=404)
+
+        def review_action(self, entry, parts, body):
+            folder, prior = entry["folder"], entry["payload"]
+            review = ReviewSession(folder, prior)
+            action = parts[-1]
+            payload = prior
+            summary = entry["summary"].copy()
+            files, download = {}, None
+            if action == "rollback":
+                rev = review.rollback(body)
+                target = review.get(body["target_rev"])
+                restored, files = _restore_revision(folder, rev, target, summary)
+                view = revision_view(restored, rev)
+                project = Path(view["project_dir"])
+                download = project_download(project, project.parent)
+                summary.update(
+                    latest_revision=rev,
+                    ok=True,
+                    score=target["metrics"].get("overall_score"),
+                    elapsed_ms=view["elapsed_ms"],
+                )
+                payload = {
+                    **prior,
+                    **restored,
+                    "revision": rev,
+                    "revisions": [*prior["revisions"], view],
+                }
+            else:
+                rev = body["rev"] if action == "select-baseline" else int(parts[2])
+                try:
+                    review.decide(rev, action, body)
+                except ReviewError:
+                    # A fresh on-disk check can itself produce new failure evidence.
+                    with lock:
+                        entry["payload"] = review.attach(prior)
+                    raise
+            summary["updated_at"] = time.time()
+            payload = review.attach(payload | summary)
+            write_json(folder / "ui_summary.json", {**summary, "metrics": payload["metrics"]})
+            with lock:
+                entry.update(summary=summary, payload=payload)
+                if download:
+                    projects[folder.name, rev] = download
+                previews.update(files)
+            if action == "recheck":
+                view = next(r for r in payload["revisions"] if r["rev"] == rev)
+                return self.send_data(
+                    {
+                        **payload,
+                        **{
+                            k: view[k]
+                            for k in ("plan_check", "plan_checks", "change_plan", "status")
+                        },
+                    }
+                )
+            return self.send_data(payload)
 
         def wish(self, body, entry=None):
             include_enclosure = body.get("include_enclosure", True)
@@ -982,6 +1080,8 @@ def create_server(
             if style not in list_builtin_profiles():
                 raise ValueError("Unknown style")
             message = body.get("message" if entry else "wish_text")
+            if mode == "revise" and message is None and isinstance(body.get("change_plan"), dict):
+                message = body["change_plan"].get("instruction")
             if not isinstance(message, str) or not message.strip():
                 raise ValueError("Empty message")
             message = cfg.redact(message.strip())
@@ -999,7 +1099,35 @@ def create_server(
             messages = prior.get("messages", [])
             revisions = prior.get("revisions", [])
             rev = prior.get("revision", 1)
-            base = next((r for r in reversed(revisions) if r["ok"]), {})
+            review = ReviewSession(folder, prior if entry else None)
+            if type(body.get("require_acceptance", False)) is not bool:
+                raise TypeError
+            explicit = (
+                review.requires_review()
+                or body.get("require_acceptance", False)
+                or any(
+                    k in body
+                    for k in ("change_plan", "base_rev", "base_hash", "other_parts_policy")
+                )
+            )
+            plan = None
+            accepted = review.index.accepted_revision
+            base = (
+                review.get(accepted)
+                if accepted
+                else next((r for r in reversed(revisions) if r["ok"]), {})
+            )
+            if mode == "revise":
+                if explicit:
+                    include_enclosure = body.get(
+                        "include_enclosure", base.get("include_enclosure") is not False
+                    )
+                if accepted or explicit:
+                    plan = review.preview(
+                        {**body, "instruction": message, "include_enclosure": include_enclosure},
+                        execute=True,
+                        legacy=not explicit,
+                    )
             current = load_design(base, preserve_source=mode == "revise")
             started = time.time()
             files, download = {}, None
@@ -1018,12 +1146,8 @@ def create_server(
                 else:
                     run_dir = folder
                     if entry:
-                        rev += 1
+                        rev = next_revision(folder, rev)
                         run_dir = folder / f"rev_{rev}"
-                        # Never reuse a directory left behind by an interrupted publication.
-                        while run_dir.exists():
-                            rev += 1
-                            run_dir = folder / f"rev_{rev}"
                     revision = RevisionContext(
                         run_id=folder.name,
                         rev=rev,
@@ -1032,6 +1156,7 @@ def create_server(
                     )
                     brief = DesignBrief(
                         wish_text=message,
+                        change_plan=plan,
                         include_enclosure=include_enclosure,
                         style_preset=style,
                         personal_style=personal,
@@ -1057,6 +1182,7 @@ def create_server(
                             brief, run_dir, on_trace=on_trace, on_event=on_event, revision=revision
                         )
                     data, files, download = collect_delivery(result, folder, settings)
+                    review.publish(rev, result, plan, legacy=not explicit)
                     title = result.design.project_name if result.design else message[:28]
                     count = len(result.design.components) if result.design else 0
                     details = (
@@ -1102,6 +1228,7 @@ def create_server(
                 messages=messages,
                 assistant_summary=answer,
             )
+            data = review.attach(data)
             write_json(folder / "chat_history.json", {"messages": messages})
             write_json(folder / "ui_summary.json", {**details, "metrics": data["metrics"]})
             with lock:

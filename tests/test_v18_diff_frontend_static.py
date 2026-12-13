@@ -1,4 +1,4 @@
-"""v0.18 front-end contract: the read-only diff view stays CSP-safe and keeps legacy hooks."""
+"""v0.18 comparison stays CSP-safe and keeps legacy hooks through v0.19 reviews."""
 
 import re
 from pathlib import Path
@@ -70,6 +70,12 @@ def test_diff_view_matches_backend_contract():
         assert f'"{attr}"' in JS
     assert "diffSeq" in JS and "selectedDiffRef" in JS and "resetDiffState" in JS
     assert ".diff-svg-hit" in CSS and ".diff-svg-dim" in CSS
-    # v0.18 is read-only: no accept / rollback / overwrite actions in the diff view.
-    diff_js = JS[JS.index("v0.18 revision diff") : JS.index("drag-to-resize divider")]
-    assert not re.search(r'"(?:POST|PATCH|PUT|DELETE)"|接受|回滚|覆盖', diff_js)
+    # Reading/comparing never mutates the session. Only explicit user decisions do.
+    diff_load = JS[JS.index("async function loadDiff()") : JS.index("function retryDiff()")]
+    assert not re.search(r'"(?:POST|PATCH|PUT|DELETE)"|reviewAction\(', diff_load)
+    assert re.search(
+        r'accept\.addEventListener\("click".*?reviewAction\(prefix \+ "/accept"', JS, re.DOTALL
+    )
+    rollback = JS[JS.index('$("pane-rollback").addEventListener') : JS.index("function checkTable")]
+    assert rollback.index("await confirmDialog(") < rollback.index('reviewAction("/rollback"')
+    assert "if (!ok" in rollback

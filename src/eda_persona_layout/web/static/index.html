@@ -140,7 +140,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.18.0</span>
+                <span class="ver-badge">v0.19.0</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -563,6 +563,24 @@
           </section>
         </div>
 
+        <section id="change-plan" class="plan-drawer" aria-labelledby="plan-title" hidden>
+          <div class="review-line">
+            <strong id="plan-title">改板范围确认</strong>
+            <span id="plan-base" class="review-sub"></span>
+            <button type="button" id="plan-cancel" class="btn xs ghost">取消</button>
+          </div>
+          <div id="plan-rules"></div>
+          <fieldset class="review-line">
+            <legend>其余器件策略</legend>
+            <label><input type="radio" name="other-parts" value="notify_on_move" checked>移动后提示确认</label>
+            <label><input type="radio" name="other-parts" value="strict_lock">严格锁死（超差即拦截）</label>
+          </fieldset>
+          <div id="plan-conflicts" class="review-note bad" role="alert" hidden></div>
+          <div class="review-line plan-actions">
+            <button type="button" id="plan-edit" class="btn sm ghost">直接修改指令</button>
+            <button type="button" id="plan-generate" class="btn primary sm" disabled>确认范围并生成候选</button>
+          </div>
+        </section>
         <form id="chat-form" class="chat-composer" novalidate hidden>
           <div class="composer chat-box">
             <textarea
@@ -578,6 +596,7 @@
                   <button type="button" role="radio" data-chat-mode="ask" aria-checked="false"><span>💬 仅</span>问答</button>
                 </div>
                 <select id="chat-model-choice" class="mini-select" aria-label="模型与调度方式"></select>
+                <button type="button" id="plan-preview" class="btn sm" aria-expanded="false" aria-controls="change-plan">预览改板计划</button>
                 <div class="composer-switches">
                   <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图；关闭时按所选内置工程规范出图">
                     <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
@@ -612,12 +631,27 @@
               <svg class="ic"><use href="#i-x" /></svg>
             </button>
           </div>
+          <div id="baseline-banner" class="review-note warn" hidden>
+            <label for="baseline-rev">当前为旧版会话，尚未指定正式基准版本。请选择一个历史版本作为基准。</label>
+            <select id="baseline-rev" class="pane-rev"></select>
+            <button type="button" class="btn sm" id="select-baseline">设为基准</button>
+          </div>
           <p id="pane-warning" class="delivery-warning" role="status" hidden></p>
           <div class="pane-actions">
             <button type="button" class="btn primary sm" id="pane-open"><svg class="ic"><use href="#i-open" /></svg>在嘉立创EDA中打开</button>
             <a id="pane-download" class="btn sm" download=""><svg class="ic"><use href="#i-download" /></svg>下载 .eprj3</a>
             <button type="button" class="btn sm" id="pane-copy" title="复制工程路径"><svg class="ic"><use href="#i-copy" /></svg>复制路径</button>
+            <button type="button" class="btn sm" id="pane-rollback" hidden>回滚到此版本</button>
           </div>
+          <div class="review-line pane-review">
+            <span id="rev-status"></span>
+            <span id="candidate-note" class="review-sub" hidden>尚未接受，仅作评审副本</span>
+            <button type="button" class="btn xs ghost" id="pane-accepted" hidden>切到已接受版</button>
+          </div>
+          <details id="acceptance-history" class="review-history">
+            <summary>版本接受与回滚记录</summary>
+            <ol id="acceptance-records"></ol>
+          </details>
           <p id="pane-status" class="action-status" role="status" hidden></p>
         </div>
         <div class="pane-tabs" role="tablist" aria-label="预览分页">

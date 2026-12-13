@@ -342,6 +342,8 @@ def _title(folder, data, wish):
 
 
 def recent_runs(root):
+    from .review import ReviewSession
+
     try:
         folders = list(root.iterdir())
     except OSError:
@@ -432,7 +434,7 @@ def recent_runs(root):
                 messages=messages,
                 assistant_summary=messages[-1]["content"],
             )
-            yield summary, data, files
+            yield summary, ReviewSession(folder, data).attach(data), files
         except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
             continue
         count += 1
