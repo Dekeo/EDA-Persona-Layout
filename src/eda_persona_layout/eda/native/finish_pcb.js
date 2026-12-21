@@ -9,11 +9,11 @@ for (const label of input.silk) {
         const attr = attrs.find(a=>a.getState_ParentPrimitiveId()===id);
         if (!attr || !await eda.pcb_PrimitiveAttribute.modify(attr, {
             layer:3, x, y, keyVisible:false, valueVisible:true, fontSize:size,
-            lineWidth:5, alignMode:5, rotation:0, mirror:false
+            lineWidth:5, alignMode:5, rotation:((label.angle ?? 0) + 360) % 360, mirror:false
         })) throw Error('Designator silk failed for '+ref);
         report.silkscreen.designators.push(ref);
     } else {
-        if (!await eda.pcb_PrimitiveString.create(3,x,y,text,'default',size,5,5,0,false,0,false,false))
+        if (!await eda.pcb_PrimitiveString.create(3,x,y,text,'default',size,5,5,label.angle ?? 0,false,0,false,false))
             throw Error('Silkscreen failed for '+text);
         if (kind==='title') report.silkscreen.title=text;
         else report.silkscreen.functions.push({ref,text});

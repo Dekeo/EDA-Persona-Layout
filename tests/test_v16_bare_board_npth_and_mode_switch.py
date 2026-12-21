@@ -306,9 +306,16 @@ def test_static_composers_and_csp(workspace):
         assert "许愿式硬件工作台" in html
         for dom_id in ("lightbox", "close-wish-result", "model-picker", "ping-status", "side-eda"):
             assert f'id="{dom_id}"' in html
-        assert html.count('aria-checked="false" data-enclosure-toggle') == 2
-        assert html.count(">考虑外壳装配</span>") == 2
-        assert js.count("include_enclosure: enclosureUse") == 2
+        assert html.count("data-reasoning-trigger") == 2
+        for retired in (
+            "data-persona-toggle",
+            "data-enclosure-toggle",
+            'data-view="persona"',
+            "考虑外壳装配",
+        ):
+            assert retired not in html + js
+        assert "target.use_personal_style = false" in js
+        assert "include_enclosure:" not in js and "enclosureUse" not in js
         assert "/api/eda/switch-mode" in js and "当前为离线降级工程" in js
         assert "innerHTML" not in html + js
         assert not re.search(

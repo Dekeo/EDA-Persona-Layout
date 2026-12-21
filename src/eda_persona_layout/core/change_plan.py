@@ -2,6 +2,7 @@
 
 import re
 import time
+from dataclasses import replace
 from math import hypot
 from typing import Literal
 from uuid import uuid4
@@ -749,11 +750,29 @@ def check_plan(
 
 def verify_revision(plan: ChangePlan, base: RevisionInputs, target: RevisionInputs):
     """Always rebuild from evidence, never trust a browser-supplied verdict or cached diff."""
-    return check_plan(
-        plan,
-        compare_revisions(base, target),
-        target.design,
-        base_design=base.design,
-        target_enclosure=target.enclosure,
-        native_delivery=target.delivery if target.delivery.get("mode") == "native" else None,
-    )
+
+    # Check the declared design independently. An edited snapshot and an edited
+    # PCB can each violate a rule, and neither is allowed to mask the other.
+    def evaluate(a, b):
+        return check_plan(
+            plan,
+            compare_revisions(a, b),
+            b.saved_pcb or b.design,
+            base_design=a.saved_pcb or a.design,
+            target_enclosure=b.enclosure,
+            native_delivery=b.delivery if b.delivery.get("mode") == "native" else None,
+        )
+
+    if base.saved_pcb is None and target.saved_pcb is None:
+        return evaluate(base, target)
+    declared = evaluate(replace(base, saved_pcb=None), replace(target, saved_pcb=None))
+    physical = evaluate(base, target)
+    for field in ("hard_failures", "soft_warnings"):
+        rows = getattr(declared, field)
+        for rule in getattr(physical, field):
+            if rule not in rows:
+                rows.append(rule)
+                declared.evaluations.append(rule)
+    declared.can_accept = not declared.hard_failures
+    declared.needs_confirmation = bool(declared.soft_warnings) and declared.can_accept
+    return declared

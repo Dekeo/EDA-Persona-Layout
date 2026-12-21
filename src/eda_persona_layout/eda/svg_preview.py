@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from io import BytesIO
 from math import dist, hypot
 from pathlib import Path
+from typing import TypeVar
 from xml.etree import ElementTree as ET
 
 from ..core.models import BBox, CircuitDesign, ComponentSpec, Point2D
@@ -12,11 +15,23 @@ from ..core.units import (
     A4_SCH_HEIGHT_UNITS,
     A4_SCH_WIDTH_UNITS,
     A4_TITLE_BLOCK_FORBIDDEN,
+    mm_to_sch_unit,
+    oriented_offset,
+    pcb_mil_to_mm,
     sch_unit_to_mm,
 )
 from ..placement.constraints import PlacementConstraintSet
 from ..placement.enclosure_handoff import EnclosureSpec
 from ..placement.metrics import evaluate_layout, ratlines
+from .library_synth import offline_routing_pads
+from .package_geometry import header_length
+from .schematic_symbols import (
+    label_font_size,
+    pin_text,
+    power_marks,
+    symbol_captions,
+    symbol_drawing,
+)
 
 COLORS = {
     "analog": "#537980",
@@ -93,23 +108,210 @@ class _View:
 
 
 def _offset(component: ComponentSpec, dx: float, dy: float) -> Point2D:
-    if component.layer == "bottom":
-        dx = -dx
-    dx, dy = ((dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx))[int(component.pcb_rotation / 90)]
+    dx, dy = oriented_offset(dx, dy, component.pcb_rotation, component.layer)
     return Point2D(x=component.pcb_pos.x + dx, y=component.pcb_pos.y + dy)
 
 
-def _save(root: ET.Element, path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+_Output = TypeVar("_Output", Path, BytesIO)
+
+
+def _save(root: ET.Element, path: _Output) -> _Output:
+    if isinstance(path, Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(root)
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
     return path
 
 
+def _footprint_svg(group, c, pads, view):
+    """Project the actual router pads, including footprint orientation and through holes."""
+    x, y = view.xy(c.pcb_pos)
+    w, h = c.width_mm * view.scale, c.footprint_depth_mm * view.scale
+    if c.role == "mounting_hole":
+        _node(
+            group, "circle", cx=x, cy=y, r=w / 2, fill="#eff3f5", stroke="#acb5bc", stroke_width=2
+        )
+        return
+    # Only the body uses local coordinates. Pad centres are already in board axes.
+    body = _node(group, "g", transform=f"rotate({-c.pcb_rotation} {x} {y})")
+    _node(
+        body,
+        "rect",
+        x=x - w / 2,
+        y=y - h / 2,
+        width=w,
+        height=h,
+        rx=1.4,
+        fill="#252831",
+        stroke="#f5ce71",
+        stroke_width=1.15,
+    )
+    if c.role in ("power", "ic", "mcu", "other"):
+        _node(
+            body,
+            "rect",
+            x=x - w * 0.31,
+            y=y - h * 0.43,
+            width=w * 0.62,
+            height=h * 0.86,
+            rx=3,
+            fill="#101319",
+            stroke="#484b55",
+        )
+    elif c.role == "led":
+        color = "#ffb45e" if "charge" in c.name.lower() else "#fa6956"
+        _node(
+            body,
+            "rect",
+            x=x - w * 0.24,
+            y=y - h * 0.24,
+            width=w * 0.48,
+            height=h * 0.48,
+            rx=1,
+            fill=color,
+        )
+    elif c.role == "button":
+        _node(
+            body,
+            "rect",
+            x=x - w * 0.22,
+            y=y - h * 0.34,
+            width=w * 0.34,
+            height=h * 0.68,
+            rx=2,
+            fill="#8796a6",
+        )
+    elif c.role in ("passive", "decoupling"):
+        fill = "#be966d" if c.designator.startswith("C") else "#303747"
+        if c.polarity != "none" and c.designator.startswith("C"):
+            _node(
+                body,
+                "circle",
+                cx=x,
+                cy=y,
+                r=min(w, h) * 0.43,
+                fill="#a4adb6",
+                stroke="#303747",
+                stroke_width=2,
+            )
+        else:
+            _node(
+                body,
+                "rect",
+                x=x - w * 0.27,
+                y=y - h * 0.27,
+                width=w * 0.54,
+                height=h * 0.54,
+                fill=fill,
+            )
+    elif c.role == "connector" and not header_length(c):
+        _node(
+            body,
+            "rect",
+            x=x - w * 0.24,
+            y=y - h * 0.47,
+            width=w * 0.48,
+            height=h * 0.94,
+            rx=3,
+            fill="#9da9b5" if "usb" in c.name.lower() else "#e5ddc9",
+        )
+    for p in pads:
+        cx, cy = view.xy(Point2D(x=p.center[0], y=p.center[1]))
+        if p.drill_diameter:
+            _node(
+                group,
+                "circle",
+                cx=cx,
+                cy=cy,
+                r=p.drill_diameter * view.scale / 2,
+                fill="#101319",
+                stroke="#8796a6",
+                stroke_width=0.7,
+                data_drill=p.ref,
+            )
+            continue
+        pw, ph = (v * view.scale for v in (p.local_size or (p.width, p.height)))
+        pad = _node(
+            group,
+            "rect",
+            x=cx - pw / 2,
+            y=cy - ph / 2,
+            width=pw,
+            height=ph,
+            rx=min(pw, ph) / 2 if len(p.layers) > 1 else 1,
+            fill="#edd095" if 1 in p.layers else "#86a3c8",
+            stroke="#191c21",
+            stroke_width=0.5,
+            data_pad=f"{p.ref}.{p.number}",
+            data_net=p.net or "",
+        )
+        if p.local_size:
+            pad.set("transform", f"rotate({-c.pcb_rotation} {cx} {cy})")
+        _node(pad, "title").text = f"{p.ref}.{p.number}  {p.net or 'NC'}"
+        if header_length(c) and len(p.layers) == 2:
+            _node(group, "circle", cx=cx, cy=cy, r=0.5 * view.scale, fill="#101319")
+    if first := next((p for p in pads if p.number == "1"), None):
+        px, py = view.xy(Point2D(x=first.center[0], y=first.center[1]))
+        _node(
+            group,
+            "circle",
+            cx=px,
+            cy=py,
+            r=min(2, min(first.width, first.height) * view.scale * 0.24),
+            fill="#633f23",
+            **{"class": "pin-one"},
+        )
+    if c.role in ("ic", "power", "mcu") and 0 < len(c.name) <= 9 and min(w, h) > 35:
+        _text(
+            group,
+            x,
+            y + 3,
+            c.name,
+            min(9, w * 0.86 / len(c.name)),
+            text_anchor="middle",
+            fill="#ececec",
+            stroke="#101319",
+            stroke_width=2,
+            paint_order="stroke",
+        )
+
+
 def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = True) -> ET.Element:
     root = _page(design.project_name, title)
     box = design.board.bbox()
-    view.rect(root, box, id="board-outline", rx=3, fill="#184b48", stroke="#123d3b")
+    silk = design.metadata.get("silkscreen", [])
+    detailed = labels and bool(silk)
+    pads = defaultdict(list)
+    if detailed:
+        if design.metadata.get("routing_pads"):
+            from ..placement.autorouter import Pad
+
+            routing_pads = [Pad(**p) for p in design.metadata["routing_pads"]]
+        else:
+            routing_pads = offline_routing_pads(design)
+        for pad in routing_pads:
+            pads[pad.ref].append(pad)
+        _text(
+            root, 36, 62, f"{box.width:g} × {box.height:g} mm    /    TOP VIEW", 12, fill="#4e6672"
+        )
+        for x, colour, legend in (
+            (697, "#d95547", "Top"),
+            (770, "#4879be", "Bottom"),
+            (865, "#b68937", "Pads"),
+            (945, "#37404c", "Silk"),
+        ):
+            _node(root, "rect", x=x, y=53, width=15, height=5, rx=2, fill=colour)
+            _text(root, x + 21, 60, legend, 12)
+    view.rect(
+        root,
+        box,
+        id="board-outline",
+        rx=min(1, box.width / 4, box.height / 4) * view.scale
+        if design.metadata.get("reference_layout") in ("breath555", "breath555_ring")
+        else 3,
+        fill="#191d25" if detailed else "#184b48",
+        stroke="#373b47",
+    )
     margin = design.dfm.min_component_to_edge_mm
     if min(box.width, box.height) > 2 * margin:
         safe = BBox(
@@ -119,7 +321,12 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
             max_y=box.max_y - margin,
         )
         view.rect(
-            root, safe, id="edge-clearance", fill="none", stroke="#a6ceae", stroke_dasharray="6 4"
+            root,
+            safe,
+            id="edge-clearance",
+            fill="none",
+            stroke="#4b515c" if detailed else "#a6ceae",
+            stroke_dasharray="6 4",
         )
     air = _node(root, "g", id="ratlines", stroke="#dcf3eb", opacity=0.55, stroke_dasharray="4 3")
     routing = design.metadata.get("routing", {})
@@ -141,7 +348,7 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
             y1=y1,
             x2=x2,
             y2=y2,
-            stroke="#ed534c" if track["layer"] == 1 else "#4989ed",
+            stroke="#d95547" if track["layer"] == 1 else "#4879be",
             stroke_width=track["width"] * view.scale,
             stroke_linecap="round",
             data_track=track["net"],
@@ -158,26 +365,29 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
             fill="#deb579",
             data_via=via["net"],
         )
-        _node(root, "circle", cx=cx, cy=cy, r=via["drill"] * view.scale / 2, fill="#1d3037")
+        _node(root, "circle", cx=cx, cy=cy, r=via["drill"] * view.scale / 2, fill="#10131b")
     overlaps = design.find_pcb_overlaps()
     flagged = {ref for pair in overlaps for ref in pair}
     for c in design.components:
         group = _node(root, "g", data_designator=c.designator, data_role=c.role, data_layer=c.layer)
         _node(group, "title").text = f"{c.designator} · {c.name} · {c.package} ({c.layer})"
         footprint = c.pcb_bbox()
-        view.rect(group, footprint, fill=COLORS[c.role], stroke="#d2e7db", rx=2)
-        px, py = view.xy(_offset(c, -c.width_mm * 0.32, c.footprint_depth_mm * 0.32))
-        _node(
-            group,
-            "circle",
-            cx=px,
-            cy=py,
-            r=min(3, footprint.width * view.scale / 8),
-            fill="#fff3c4",
-            **{"class": "pin-one"},
-        )
+        if detailed:
+            _footprint_svg(group, c, pads[c.designator], view)
+        else:
+            view.rect(group, footprint, fill=COLORS[c.role], stroke="#d2e7db", rx=2)
+            px, py = view.xy(_offset(c, -c.width_mm * 0.32, c.footprint_depth_mm * 0.32))
+            _node(
+                group,
+                "circle",
+                cx=px,
+                cy=py,
+                r=min(3, footprint.width * view.scale / 8),
+                fill="#fff3c4",
+                **{"class": "pin-one"},
+            )
         x, y = view.xy(Point2D(x=c.pcb_pos.x, y=footprint.min_y))
-        if labels:
+        if labels and not detailed:
             _text(
                 group,
                 x,
@@ -198,6 +408,33 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
                 stroke_width=3,
                 **{"class": "overlap-warning"},
             )
+    if detailed:
+        layer = _node(
+            root,
+            "g",
+            id="top-silkscreen",
+            font_family="Consolas, monospace",
+            font_weight="bold",
+            stroke="#191d25",
+            stroke_width=2,
+            paint_order="stroke",
+            text_anchor="middle",
+        )
+        for label in silk:
+            x, y = view.xy(Point2D(x=pcb_mil_to_mm(label["x"]), y=pcb_mil_to_mm(label["y"])))
+            size = pcb_mil_to_mm(label["size"]) * view.scale * 1.24
+            kind = label["kind"]
+            _text(
+                layer,
+                x,
+                y + size * 0.32,
+                label["text"],
+                size,
+                fill="#ffdb89" if kind == "function" else "#fbfaf4",
+                data_silk=kind,
+                data_ref=label["ref"] or "",
+                transform=f"rotate({-label.get('angle', 0)} {x} {y})",
+            )
     _node(root, "rect", x=0, y=661, width=1040, height=69, fill="#e6eeea")
     stats = (
         f"Components   {len(design.components)}",
@@ -212,7 +449,7 @@ def _pcb_page(design: CircuitDesign, view: _View, title: str, labels: bool = Tru
     return root
 
 
-def render_pcb_svg(design: CircuitDesign, output_path: Path) -> Path:
+def render_pcb_svg(design: CircuitDesign, output_path: _Output) -> _Output:
     return _save(
         _pcb_page(design, _View(design.board.bbox()), f"{design.pcb_title} / PCB placement"),
         output_path,
@@ -239,8 +476,8 @@ def render_enclosure_overlay_svg(
     design: CircuitDesign,
     constraints: PlacementConstraintSet,
     spec: EnclosureSpec,
-    output_path: Path,
-) -> Path:
+    output_path: _Output,
+) -> _Output:
     board = design.board.bbox()
     delta = spec.wall_thickness_mm + spec.xy_fit_per_side_mm
     outer = BBox(
@@ -370,7 +607,41 @@ def _crosses(a: Point2D, b: Point2D, box: BBox) -> bool:
     return low <= high
 
 
-def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
+def _symbol_svg(group, kind, c, layout, profile, scale, x, y):
+    group.set("transform", f"translate({x} {y}) scale({scale}) rotate({-c.sch_rotation})")
+    group.set("data-symbol", kind)
+    strokes = _node(
+        group, "g", stroke="#a43430", stroke_width=1.2, fill="none", stroke_linejoin="round"
+    )
+
+    def label(x, y, text, size, align, color="#343a49"):
+        anchor = {"CENTER_MIDDLE": "middle", "LEFT_MIDDLE": "start", "RIGHT_MIDDLE": "end"}[align]
+        _text(group, x, -y + size * 0.34, text, size, fill=color, text_anchor=anchor)
+
+    _, paths, lettering = symbol_drawing(kind)
+    for path in paths:
+        _node(strokes, "polyline", points=" ".join(f"{a},{-b}" for a, b in path))
+    for item in lettering:
+        label(*item)
+    for pin in c.pins:
+        px, py, dx, dy = layout[pin.number]
+        px, py = mm_to_sch_unit(px), mm_to_sch_unit(py)
+        _node(
+            strokes, "line", x1=px, y1=-py, x2=px - dx * 10, y2=-py + dy * 10, data_pin=pin.number
+        )
+        for item in pin_text(kind, pin.number, pin.name, px, py, dx, dy):
+            label(*item)
+    for caption, text, visible in zip(
+        symbol_captions(kind),
+        (c.designator, c.value),
+        (profile.get("show_designator", True), profile.get("show_value", True)),
+    ):
+        if visible and text:
+            a, b, align = caption
+            label(a, b, text, 9, align, "#244f9b")
+
+
+def render_schematic_svg(design: CircuitDesign, output_path: _Output) -> _Output:
     root = _page(design.project_name, f"{design.schematic_title}  /  {design.sheet_title}")
     page = BBox(
         min_x=0,
@@ -380,7 +651,12 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
     )
     view = _View(page)
     profile = design.metadata.get("style_profile", {})
-    if profile:
+    symbols = design.metadata.get("sch_symbols", {})
+    factor = view.scale * sch_unit_to_mm(1)
+    if symbols:
+        root.set("viewBox", "128 78 784 554")
+        root.set("font-family", "Arial, Microsoft YaHei, sans-serif")
+    elif profile:
         _text(
             root,
             36,
@@ -389,7 +665,18 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
             13,
             id="schematic-style",
         )
-    view.rect(root, page, id="a4-sheet", fill="white", stroke="#697e80")
+    view.rect(root, page, id="a4-sheet", fill="#fffef9", stroke="#697e80")
+    if symbols:
+        pattern = _node(
+            _node(root, "defs"),
+            "pattern",
+            id="grid",
+            width=10 * factor,
+            height=10 * factor,
+            patternUnits="userSpaceOnUse",
+        )
+        _node(pattern, "circle", cx=0.5, cy=0.5, r=0.42, fill="#e2e0db")
+        view.rect(root, page, fill="url(#grid)")
     left, top_offset, right, bottom_offset = map(sch_unit_to_mm, A4_TITLE_BLOCK_FORBIDDEN)
     top = page.max_y - top_offset
     forbidden = BBox(min_x=left, min_y=page.max_y - bottom_offset, max_x=right, max_y=top)
@@ -397,12 +684,33 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
         root,
         forbidden,
         id="title-block-forbidden",
-        fill="#fcf2e4",
-        stroke="#b77c3d",
-        stroke_dasharray="7 4",
+        fill="#f3f6f8",
+        stroke="#738295",
+        stroke_width=0.65,
     )
     x, y = view.xy(Point2D(x=left, y=top))
-    _text(root, x + 9, y + 19, "Title block", fill="#815520")
+    _text(root, x + 16, y + 25, design.project_name, 16, fill="#173d74", font_weight="bold")
+    _text(root, x + 16, y + 44, f"{design.schematic_title}   /   {design.sheet_title}", 9)
+    _node(
+        root,
+        "line",
+        x1=x,
+        y1=y + 58,
+        x2=x + forbidden.width * view.scale,
+        y2=y + 58,
+        stroke="#a6b0bc",
+        stroke_width=0.6,
+    )
+    for i, (key, value) in enumerate(
+        (
+            ("BOARD", f"{design.board.width_mm:g} × {design.board.height_mm:g} mm"),
+            ("COMPONENTS", str(len(design.components))),
+            ("NETS", str(len(design.nets))),
+            ("SHEET", "A4   /   01"),
+        )
+    ):
+        _text(root, x + 16 + i * 114, y + 78, key, 7, fill="#52647d")
+        _text(root, x + 16 + i * 114, y + 98, value, 11, font_weight="600")
     intrusions = 0
     if profile.get("use_module_boxes", True):
         for module, coords in design.metadata.get("module_boxes", {}).items():
@@ -410,16 +718,19 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
             view.rect(
                 root,
                 box,
-                fill="#f5f9f8",
-                stroke="#8aa7a3",
-                stroke_dasharray="6 4",
+                fill="none",
+                stroke="#848991",
+                stroke_width=0.8,
+                stroke_dasharray="4 3",
                 data_module_box=module,
             )
             x, y = view.xy(Point2D(x=box.min_x, y=box.max_y))
-            _text(root, x + 5, y + 12, module, 11, fill="#315c59")
+            _text(root, x + 5, y + 14, module, 8.4, fill="#173d74", font_weight="bold")
             if note := design.metadata.get("module_notes", {}).get(module):
-                _text(root, x + 5, y + 22, note, 8, fill="#496b66")
+                offset = box.height * view.scale - 7 if symbols else 22
+                _text(root, x + 5, y + offset, note, 6, fill="#566276")
             intrusions += box.intersects(forbidden)
+    ends = Counter()
     for wire in design.wires:
         x1, y1 = view.xy(wire.start)
         x2, y2 = view.xy(wire.end)
@@ -433,9 +744,13 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
             x2=x2,
             y2=y2,
             data_net=wire.net_name,
-            stroke="#bc392f" if hit else "#4f8580",
-            stroke_width=2,
+            stroke="#bc392f" if hit else "#257a44",
+            stroke_width=0.85,
         )
+        ends.update([(x1, y1), (x2, y2)])
+    for (x, y), degree in ends.items():
+        if degree >= 3:
+            _node(root, "circle", cx=x, cy=y, r=1.8, fill="#a43430", **{"class": "junction"})
     palette = ["#3c7081", "#a25e38", "#667947", "#805d87", "#6a638f"]
     modules = {
         name: palette[i % len(palette)]
@@ -445,6 +760,22 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
         x, y = view.xy(c.sch_pos)
         w, h = max(18, 2.5 * len(c.designator)), 9
         layout = design.metadata.get("sch_pin_layout", {}).get(c.designator)
+        if (kind := symbols.get(c.designator)) and layout is not None:
+            group = _node(root, "g", data_module=c.module, data_designator=c.designator)
+            _node(group, "title").text = f"{c.designator} · {c.name} · {c.value}"
+            _symbol_svg(group, kind, c, layout, profile, factor, x, y)
+            w, h = symbol_drawing(kind)[0]
+            w = max([sch_unit_to_mm(w)] + [abs(p[0]) for p in layout.values()])
+            h = max([sch_unit_to_mm(h)] + [abs(p[1]) for p in layout.values()])
+            intrusions += forbidden.intersects(
+                BBox(
+                    min_x=c.sch_pos.x - w,
+                    min_y=c.sch_pos.y - h,
+                    max_x=c.sch_pos.x + w,
+                    max_y=c.sch_pos.y + h,
+                )
+            )
+            continue
         if layout is not None:
             w = max([10.16] + [2 * abs(p[0]) - 5.08 for p in layout.values()])
             h = max([7.62] + [2 * abs(p[1]) + 2.54 for p in layout.values()])
@@ -487,23 +818,41 @@ def render_schematic_svg(design: CircuitDesign, output_path: Path) -> Path:
         x, y = view.xy(label.pos)
         hit = _crosses(label.pos, label.pos, forbidden)
         intrusions += hit
+        if symbols:
+            for path in power_marks(label.net_name, design):
+                _node(
+                    root,
+                    "polyline",
+                    points=" ".join(f"{x + dx * factor},{y - dy * factor}" for dx, dy in path),
+                    stroke="#a43430",
+                    stroke_width=0.9,
+                    fill="none",
+                )
+            if label.net_name == "GND" and power_marks(label.net_name, design):
+                continue
         _text(
             root,
             x,
             y - 3,
             label.net_name,
-            9 if profile else 13,
-            text_anchor="end" if label.align_right else "start",
-            fill="#bc392f" if hit else "#1b5553",
+            label_font_size(label.net_name, design) * 2 / 3 if symbols else 6.5 if profile else 10,
+            text_anchor="middle"
+            if symbols and power_marks(label.net_name, design)
+            else "end"
+            if label.align_right
+            else "start",
+            fill="#bc392f" if hit else "#244f9b",
             data_net=label.net_name,
             transform=f"rotate({-label.rotation} {x} {y})",
         )
-    _text(root, 36, 689, "Modules   " + "  /  ".join(modules))
+    if not symbols:
+        _text(root, 36, 689, "Modules   " + "  /  ".join(modules))
     _text(
         root,
-        1004,
-        689,
+        890 if symbols else 1004,
+        545 if symbols else 689,
         f"Title block intrusions   {intrusions}",
+        8 if symbols else 13,
         text_anchor="end",
         id="title-block-warnings",
         fill="#ab352c" if intrusions else "#425651",

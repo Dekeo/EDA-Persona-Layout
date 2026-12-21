@@ -1,3 +1,3 @@
-"""EDA-Persona & Layout: Style-aware & physics-guided multi-agent hardware design system."""
+"""BoardFit AI panel-driven PCB design and enclosure-compatible revisions."""
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"

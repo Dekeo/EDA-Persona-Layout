@@ -13,6 +13,8 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from ..core.models import Model
 
+ReasoningEffort = Literal["auto", "off", "low", "medium", "high", "max"]
+
 
 class LLMError(ValueError):
     """Safe to surface in a workflow trace."""
@@ -77,6 +79,7 @@ class ProviderConfig(Model):
     timeout_sec: float = Field(default=60, gt=0)
     temperature: float = Field(default=0.2, ge=0)
     max_tokens: int = Field(default=8192, gt=0)
+    reasoning_effort: ReasoningEffort = "auto"
 
     @field_validator("models")
     @classmethod
@@ -295,6 +298,191 @@ def _transport_message(exc):
     return "Provider transport failed"
 
 
+def _uses_max_completion_tokens(model: str) -> bool:
+    name = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return bool(re.match(r"^(?:gpt-[56](?:[.\-]|$)|o[134](?:[.\-]|$))", name))
+
+
+def _gemini_level(model: str, effort: str) -> str:
+    # Only MINIMAL and HIGH are available on the image variant. Avoid
+    # silently upgrading low or medium requests to the costliest level.
+    if model.startswith("gemini-3.1-flash-lite-image"):
+        return "HIGH" if effort in ("high", "max") else "MINIMAL"
+    # Pro Preview has only two levels. "Off" here is a minimum, not a guarantee.
+    if effort == "off":
+        minimal = ("flash" in model and not model.startswith("gemini-3.8-")) or "helium" in model
+        return "MINIMAL" if minimal else "LOW"
+    if effort == "medium" and model.startswith(("gemini-3-pro", "gemini-3.0-pro")):
+        return "LOW"
+    if effort == "max":
+        return (
+            "XHIGH"
+            if model.startswith(("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"))
+            else "HIGH"
+        )
+    return effort.upper()
+
+
+def reasoning_params(cfg: ProviderConfig) -> dict[str, Any]:
+    """Return only the provider-specific effort fields, without changing the profile."""
+    effort, style = cfg.reasoning_effort, cfg.api_style
+    if effort == "auto" or style == "mock":
+        return {}
+    model = cfg.model.strip().lower().rsplit("/", 1)[-1]
+    enabled = effort != "off"
+    level = {"off": "none", "max": "xhigh"}.get(effort, effort)
+    if style == "openai_responses":
+        return {"reasoning": {"effort": level}}
+    if style == "google_gemini":
+        if re.match(r"gemini-(?:[34](?:[.\-]|$)|helium)", model):
+            thinking = {"thinkingLevel": _gemini_level(model, effort)}
+        else:
+            budget = {"off": 0, "low": 1024, "medium": 4096, "high": 12288, "max": 24576}
+            thinking = {"thinkingBudget": budget[effort]}
+        return {"generationConfig": {"thinkingConfig": thinking}}
+    if style == "anthropic":
+        budget = {"low": 1024, "medium": 4096, "high": 10000, "max": 20000}
+        return {"thinking": {"type": "enabled", "budget_tokens": budget[effort]}} if enabled else {}
+    if style == "ollama":
+        return {"think": enabled}
+    if _uses_max_completion_tokens(model):
+        return {"reasoning_effort": level}
+    if model.startswith(("qwen3", "qwen4", "qwq")):
+        budget = {"low": 1024, "medium": 4096, "high": 10240, "max": 24576}
+        if not enabled:
+            return {"enable_thinking": False}
+        return {"enable_thinking": True, "thinking_budget": budget[effort]}
+    if model.startswith(("deepseek-r1", "deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")):
+        if not enabled:
+            return {"thinking": {"type": "disabled"}}
+        return {"reasoning_effort": "high" if effort == "max" else effort}
+    if model.startswith(("glm-4.5", "glm-5", "glm-z1")):
+        return {"thinking": {"type": "enabled" if enabled else "disabled"}}
+    return {}
+
+
+def describe_reasoning_mapping(
+    vendor: str, model: str, api_style: str, effort: ReasoningEffort
+) -> str:
+    """The UI and the trace describe exactly the same fields as the wire adapter."""
+    cfg = ProviderConfig(vendor=vendor, model=model, api_style=api_style, reasoning_effort=effort)
+    params = reasoning_params(cfg)
+    if not params:
+        if not reasoning_params(cfg.model_copy(update={"reasoning_effort": "low"})):
+            return "当前模型无独立推理参数，发送时自动兼容回退"
+        return "沿用模型默认设置" if effort == "auto" else "省略 thinking 参数"
+
+    def fields(data, prefix=""):
+        for k, v in data.items():
+            key = prefix + k
+            if isinstance(v, dict):
+                yield from fields(v, key + ".")
+            else:
+                yield f"{key}: {json.dumps(v) if isinstance(v, bool) else v}"
+
+    hint = " · ".join(fields(params))
+    if effort == "off" and "thinkingLevel" in hint:
+        hint += "（最低档）"
+    return hint
+
+
+def with_reasoning(cfg: ProviderConfig, payload: dict) -> dict:
+    """Merge without replacing JSON mode, image parts, or the caller's output budget."""
+    params = reasoning_params(cfg)
+    if not params:
+        return payload
+    result = {**payload, **params}
+    if cfg.api_style == "google_gemini":
+        generation = {**payload["generationConfig"], **params["generationConfig"]}
+        budget = generation["thinkingConfig"].get("thinkingBudget", 0)
+        if budget:
+            generation["maxOutputTokens"] += budget
+        result["generationConfig"] = generation
+    elif cfg.api_style == "anthropic":
+        result["max_tokens"] += params["thinking"]["budget_tokens"]
+        result.pop("temperature", None)
+    elif params.get("thinking_budget"):
+        result["max_tokens"] += params["thinking_budget"]
+    elif cfg.reasoning_effort == "max":
+        for field in ("max_completion_tokens", "max_output_tokens"):
+            if field in result:
+                result[field] = max(32768, result[field])
+    return result
+
+
+_REASONING_KEYS = (
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "enable_thinking",
+    "thinking_budget",
+    "think",
+)
+
+
+def _reasoning_fields(payload):
+    params = {k: payload[k] for k in _REASONING_KEYS if k in payload}
+    if thinking := payload.get("generationConfig", {}).get("thinkingConfig"):
+        params["generationConfig"] = {"thinkingConfig": thinking}
+    return params
+
+
+def _adapt_400(payload, message, original_tokens=None):
+    """Each retry strictly removes an option or downgrades xhigh, so retries are bounded."""
+    patched = dict(payload)
+    actions = []
+    if (
+        "max_completion_tokens" in message
+        and "max_tokens" in patched
+        and "max_completion_tokens" not in patched
+    ):
+        patched["max_completion_tokens"] = patched.pop("max_tokens")
+        actions.append("max_completion_tokens")
+    if "temperature" in message and "temperature" in patched:
+        patched.pop("temperature")
+        actions.append("remove_temperature")
+    if not _reasoning_fields(payload):
+        return patched, actions
+    generation = dict(payload.get("generationConfig", {}))
+    budget_fields = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+    inflated = original_tokens is not None and any(
+        value > original_tokens
+        for value in (
+            generation.get("maxOutputTokens", 0),
+            *(patched.get(k, 0) for k in budget_fields),
+        )
+    )
+    budget_error = inflated and re.search(
+        r"max[_ ]?(?:completion[_ ]?|output[_ ]?)?tokens|context length|token limit", message
+    )
+    if not (re.search(r"xhigh|reasoning|think", message) or (budget_error and not actions)):
+        return patched, actions
+    if "xhigh" in message:
+        if payload.get("reasoning_effort") == "xhigh":
+            patched["reasoning_effort"] = "high"
+        elif payload.get("reasoning", {}).get("effort") == "xhigh":
+            patched["reasoning"] = {"effort": "high"}
+        elif generation.get("thinkingConfig", {}).get("thinkingLevel") == "XHIGH":
+            generation["thinkingConfig"] = {"thinkingLevel": "HIGH"}
+            patched["generationConfig"] = generation
+        if _reasoning_fields(payload) != _reasoning_fields(patched):
+            return patched, [*actions, "xhigh_to_high"]
+    for key in _REASONING_KEYS:
+        patched.pop(key, None)
+    # A relay can reject the extra output allowance itself. Return to the
+    # caller's budget as well, without undoing a legacy token-key migration.
+    if inflated:
+        for key in budget_fields:
+            if key in patched:
+                patched[key] = original_tokens
+        if "maxOutputTokens" in generation:
+            generation["maxOutputTokens"] = original_tokens
+    if "thinkingConfig" in generation:
+        generation.pop("thinkingConfig")
+        patched["generationConfig"] = generation
+    return patched, [*actions, "strip_reasoning"]
+
+
 class UnifiedLLMClient:
     def __init__(
         self,
@@ -309,8 +497,28 @@ class UnifiedLLMClient:
         self.total_completion_tokens = 0
         self.request_count = 0
         self.reported_models: set[str] = set()
+        self._http_adaptations: list[str] = []
+        self._effective_reasoning = reasoning_params(config)
+
+    def reasoning_info(self):
+        cfg = self.config
+        return {
+            "reasoning_effort": cfg.reasoning_effort,
+            "reasoning_mapping": describe_reasoning_mapping(
+                cfg.vendor, cfg.model, cfg.api_style, cfg.reasoning_effort
+            ),
+            "reasoning_effective": self._effective_reasoning,
+            "reasoning_fallback": any(
+                a in {"xhigh_to_high", "strip_reasoning"} for a in self._http_adaptations
+            ),
+            "http_400_adaptations": self._http_adaptations.copy(),
+        }
 
     def _request(self, messages, max_tokens):
+        path, payload = self._base_request(messages, max_tokens)
+        return path, with_reasoning(self.config, payload)
+
+    def _base_request(self, messages, max_tokens):
         cfg = self.config
         options = {"temperature": cfg.temperature, "max_tokens": max_tokens}
         all_messages = [m.model_dump() for m in messages]
@@ -359,9 +567,14 @@ class UnifiedLLMClient:
                     "options": {"temperature": cfg.temperature, "num_predict": max_tokens},
                 },
             )
+        chat_options = dict(options)
+        if _uses_max_completion_tokens(cfg.model):
+            chat_options["max_completion_tokens"] = chat_options.pop("max_tokens")
+            if chat_options.get("temperature") == 0:
+                chat_options.pop("temperature", None)
         return (
             "/chat/completions",
-            {"model": cfg.model, "messages": all_messages, **options},
+            {"model": cfg.model, "messages": all_messages, **chat_options},
         )
 
     def _parse(self, data, expect_json=False):
@@ -454,40 +667,31 @@ class UnifiedLLMClient:
 
     def _send(self, messages, max_tokens, attempts, *, timeout_sec=None):
         path, payload = self._request(messages, max_tokens)
-        return self._http(path, payload, attempts, timeout_sec=timeout_sec)
+        return self._http(
+            path, payload, attempts, timeout_sec=timeout_sec, original_tokens=max_tokens
+        )
 
     def _send_stream(
         self, messages, max_tokens, attempts, on_event, *, expect_json, timeout_sec=None
     ):
         path, payload = self._request(messages, max_tokens)
-        payload = {**payload, "stream": True}
-        url, headers, timeout = self._prepare_http(path, listing=False, timeout_sec=timeout_sec)
-        try:
-            with httpx.Client(timeout=timeout, transport=self.transport) as client:
-                for attempt in range(attempts):
-                    self.request_count += 1
-                    try:
-                        with client.stream("POST", url, headers=headers, json=payload) as response:
-                            if not response.is_success:
-                                if attempt + 1 < attempts and (
-                                    response.status_code == 429 or response.status_code >= 500
-                                ):
-                                    time.sleep(0.25 * 2**attempt)
-                                    continue
-                                raise _http_error(response.status_code)
-                            ctype = response.headers.get("content-type", "").lower()
-                            if "text/event-stream" not in ctype:
-                                response.read()
-                                return self._content(response, expect_json)
-                            return self._consume_openai_stream(response, on_event, expect_json)
-                    except httpx.DecodingError:
-                        raise LLMResponseFormatError("Invalid HTTP response encoding") from None
-                    except httpx.TransportError as exc:
-                        if attempt + 1 == attempts:
-                            raise LLMTransientError(_transport_message(exc)) from None
-                    time.sleep(0.25 * 2**attempt)
-        except (httpx.InvalidURL, UnicodeError):
-            raise LLMError("Invalid provider URL or HTTP header") from None
+
+        def read_stream(response):
+            if not response.is_success:
+                raise _http_error(response.status_code)
+            if "text/event-stream" not in response.headers.get("content-type", "").lower():
+                response.read()
+                return self._content(response, expect_json)
+            return self._consume_openai_stream(response, on_event, expect_json)
+
+        return self._http(
+            path,
+            {**payload, "stream": True},
+            attempts,
+            timeout_sec=timeout_sec,
+            reader=read_stream,
+            original_tokens=max_tokens,
+        )
 
     def _consume_openai_stream(self, response, on_event, expect_json):
         cfg = self.config
@@ -660,31 +864,54 @@ class UnifiedLLMClient:
         except (httpx.InvalidURL, UnicodeError):
             raise LLMError("Invalid provider URL or HTTP header") from None
 
-    def _http(self, path, payload, attempts, params=None, *, timeout_sec=None):
+    def _http(
+        self,
+        path,
+        payload,
+        attempts,
+        params=None,
+        *,
+        timeout_sec=None,
+        reader=None,
+        original_tokens=None,
+    ):
         url, headers, timeout = self._prepare_http(
             path, listing=payload is None, params=params, timeout_sec=timeout_sec
         )
+        method = "GET" if payload is None else "POST"
+        if payload is not None:
+            self._effective_reasoning = _reasoning_fields(payload)
         try:
             with httpx.Client(timeout=timeout, transport=self.transport) as client:
                 for attempt in range(attempts):
-                    self.request_count += 1
                     try:
-                        if payload is None:
-                            response = client.get(url, headers=headers)
-                        else:
-                            response = client.post(url, headers=headers, json=payload)
+                        while True:
+                            self.request_count += 1
+                            with client.stream(
+                                method, url, headers=headers, json=payload
+                            ) as response:
+                                status = response.status_code
+                                if status == 400 and payload is not None:
+                                    response.read()
+                                    patched, actions = _adapt_400(
+                                        payload, response.text.lower(), original_tokens
+                                    )
+                                    if actions:
+                                        self._http_adaptations.extend(actions)
+                                        self._effective_reasoning = _reasoning_fields(patched)
+                                        payload = patched
+                                        continue
+                                if attempt + 1 < attempts and (status == 429 or status >= 500):
+                                    break
+                                if reader:
+                                    return reader(response)
+                                response.read()
+                                return response
                     except httpx.DecodingError:
                         raise LLMResponseFormatError("Invalid HTTP response encoding") from None
                     except httpx.TransportError as exc:
                         if attempt + 1 == attempts:
                             raise LLMTransientError(_transport_message(exc)) from None
-                    else:
-                        if (
-                            response.is_success
-                            or attempt + 1 == attempts
-                            or not (response.status_code == 429 or response.status_code >= 500)
-                        ):
-                            return response
                     time.sleep(0.25 * 2**attempt)
         except (httpx.InvalidURL, UnicodeError):
             raise LLMError("Invalid provider URL or HTTP header") from None

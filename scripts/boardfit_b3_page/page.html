@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; style-src 'unsafe-inline'; script-src 'sha256-@@script_hash@@'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>BoardFit AI · USB-C 换型验收</title>
+<link rel="icon" href="data:,">
+<style>@@style@@</style>
+</head>
+<body>
+<header class="top" id="start"><div class="wrap">
+  <a class="brand" href="#start"><svg viewBox="0 0 36 34" aria-hidden="true"><path d="M2 9V2h7M27 2h7v7M34 25v7h-7M9 32H2v-7" fill="none" stroke="currentColor" stroke-width="2.3"/><rect x="4" y="10" width="28" height="14" rx="7" fill="currentColor"/><path stroke="#fff" stroke-width="3" d="M11 17h14"/></svg>BoardFit AI</a>
+  <span class="edition">B3　/　换型验收</span>
+  <nav aria-label="验收目录"><a href="#start">快速开始</a><a href="#compare">开孔对齐</a><a href="#source">读图依据</a><a href="#proof">验收记录</a></nav>
+  <span class="offline">本机离线</span>
+</div></header>
+<main>
+<section class="lead"><div class="wrap">
+  <div class="headline">
+    <div class="kicker">USB-C　/　单灯板　·　70 × 48 mm　/　合成示例</div>
+    <h1>J1 换为 BF-612，原壳不改</h1>
+    <p>插口沿边偏移 +0.35 mm。将 J1 原点从 Y 27.00 移到 <b>26.65 mm</b>，插口重新对准原孔。其余 23 件和 14 网铜线保持原样。</p>
+    <div class="badges"><span>尺寸已核对</span><span>数字几何符合</span><span>工程回读通过</span><span class="pending">实物待试装</span></div>
+  </div>
+  <figure class="board">@@board@@</figure>
+</div></section>
+<div class="wrap">
+<section id="quick">
+  <div class="quick-grid">
+    <div><h2>五分钟体验</h2>
+    <ol class="steps">
+      <li>启动工作台，选 <b>J1</b>，点「核对 J1 和图纸」。</li>
+      <li>核对原件与焊盘，选 <b>BF-612</b>，点 D 查图，确认范围。</li>
+      <li>预览<a href="#compare" data-case="shift">补偿叠图</a>，确认生成、接受，再复制可编辑工程。</li>
+      <li>重新进入换型，选 <a href="#compare" data-case="tall">BF-613</a>，点上沿看 <b>0.545 mm</b> 缺口。</li>
+    </ol><p class="shortcut">也可双击「启动工作台.cmd」。按 Ctrl+C 停止，出现终止提示时按 Y。</p></div>
+    <div class="cmds">
+      <div class="bar"><h2>本机 PowerShell</h2><a href="@@guide@@">输入与复验说明</a></div>
+      @@commands@@
+    </div>
+  </div>
+  <div class="handoff material"><div><b>试读样例 PDF</b><span>第 3 页　·　BF-612</span></div>
+    <code id="file-sample">@@pdf_path@@</code>
+    <div class="buttons"><a class="button" href="#source">读图步骤</a><button type="button" data-copy="file-sample">复制路径</button></div>
+  </div>
+  <div class="handoff"><div><b>可编辑工程</b><span>本机读图 · 第 3 页</span></div>
+    <code id="project">@@project@@</code>
+    <div class="buttons"><a class="button" href="@@folder@@">打开目录</a><button type="button" data-copy="project">复制路径</button></div>
+  </div>
+  <div class="caution"><b>适用范围</b>　仅限已核对的六焊盘顶贴合成样例。箭头图实测有<a href="#misread"> Z、T 对调误读</a>。缺插头、完整公差、STEP 和试装，不可据此投产。预填示例按规则计算，点「本机读图」才调用模型。</div>
+</section>
+<section id="compare" class="chapter">
+  <div class="eyeline">01　/　装配复核</div>
+  <div class="bar"><h2>同一开孔，比较三种状态</h2><a href="@@scenario@@">七组结果原文</a></div>
+  <p class="hint">点击余量格查看方向、名义值、最坏值和装配要求，再点图号定位标注。表中数字已扣除公差及装配要求。中心偏差限值 0.1 mm 仅用于本例。</p>
+  <div class="tabs" id="switch" aria-label="切换型号">@@tabs@@</div>
+  <div class="observation" id="conclusion" aria-live="polite"></div>
+  <div id="plates"></div>
+  <div class="links" id="drawings"></div>
+  <div class="tablebox"><table><caption>换型副本的逐项回读　·　单位 mm</caption>
+    <thead><tr><th>型号</th><th>换型结果</th><th>J1 原点 Y</th><th>中心偏差</th><th>改线</th><th>总长</th><th>过孔</th><th>未布通</th><th>证据</th></tr></thead>
+    <tbody>@@cases@@</tbody>
+  </table></div>
+  <p class="hint">实线开孔与孔心来自冻结原壳。壳底为零，板顶为 2.0 壳底厚度 + 2.0 支柱 + 1.6 板厚 = 5.6 mm，正常插口中心为 7.2 mm。伸出量变化暂用单侧装配余量 0.2 mm 约束，实际插深仍需确认。</p>
+  <details><summary>查看 25.00 mm 独立算例、四个方向与破坏性对照</summary>
+    <div class="tablebox"><table><thead><tr><th>朝向</th><th>孔中心</th><th>实读原点 (X, Y)</th><th>沿边偏差</th><th>变化网络</th><th>证据</th></tr></thead><tbody>@@angles@@</tbody></table></div>
+    <p>把被测副本的 J1 移回 Y 27.00，复算发现偏差 +0.35 mm。仅偏移 0.01 mm 时，工程摘要变化仍会阻止沿用旧验收。只改原理图料号时，两份文件的型号不再一致。</p>
+    <h3>开孔公差每增大 0.001 mm，会怎样</h3>
+    <p>本组沿边中心偏差上限为 0.100 mm，尺寸 D 的公差为 ±0.030 mm。下表以 mm 计，取最坏组合。余量为零表示恰好到达本例数字阈值。</p>
+    @@intervals@@
+    <h3>封装、锁定和插头干涉</h3>
+    <p>独立的合成插头测试使用有尺寸依据的方盒，名义扫掠距离 @@sweep@@ mm。基准包络通过，变更外形后的对照如下。主样例没有真实插头资料，仍需试装。</p>
+    @@counterexamples@@
+    <div class="links">@@controls@@</div>
+  </details>
+</section>
+<section id="source" class="chapter">
+  <div class="eyeline">02　/　尺寸依据</div>
+  <div class="bar"><h2>本机读图与逐字段核对</h2><a href="@@pdf@@#page=3">查看合成 PDF 第 3 页</a></div>
+  <div class="source-grid">
+    <div><h3>如何重现这份副本的读图过程</h3>
+    <p>在首页复制样例 PDF 路径。在工作台核对完原件后，进入「替换件」，展开「按本机路径载入」。粘贴路径并载入，页码改成 <b>3</b>，点「载入此页」，再点「本机读图」。</p>
+    <p>按图填写选用型号 <b>BF-612</b>。点「按 BF 合成图定位 9 项标注」，展开「安装方式与焊盘」，选「引用合成 BF-6P 焊盘表」。逐项核对并确认。普通手册需自行定位并录入独立焊盘资料。</p>
+    <p>Qwen3-VL 4B 本机读取型号、单位、公差与 9 项尺寸，用时 @@latency@@ 秒。演示脚本比对图纸后模拟确认，校正 @@corrections@@ 项。框位来自绘图模板。</p>
+    <div class="links">@@vision_links@@</div>
+    <h3>独立双图盲测</h3>
+    <p>同一版式仅改动 10 个数值。模型只接收图片和通用字段要求。校正前命中 @@hits@@ 项，误读 @@errors@@ 项，缺失 @@missing@@ 项，10 个数值均随图改变。另测乱序、缺标和 JPG 压缩，实值 34 项命中，2 项无标注保留 N/A。</p>
+    <div class="links">@@blind_links@@</div></div>
+    <div class="tablebox"><table><caption>两张盲测图　·　模型原读数与图纸</caption>
+      <thead><tr><th>字段</th><th>图一读数</th><th>图一真值</th><th>图二读数</th><th>图二真值</th></tr></thead>
+      <tbody>@@blind_rows@@</tbody>
+    </table></div>
+  </div>
+  <div id="misread" class="field-alert">
+    <a href="@@misread_src@@" title="打开 BF-837 原图"><img loading="lazy" src="@@misread_src@@" width="1200" height="888" alt="BF-837 箭头标注图，右侧剖视图标出本体高度 T 为 3.28 mm，中心高度 Z 为 1.64 mm"></a>
+    <div>
+      <div class="eyeline">误读实录　/　BF-837　·　无表格 JPG</div>
+      <h3>模型调换了中心高度和本体高度</h3>
+      <p>按右侧剖视图核对，Z 应从 <b>3.28 改为 1.64 mm</b>，T 应从 <b>1.64 改为 3.28 mm</b>。原读数让插口上沿达到 Z + H/2 = 4.54 mm，超出了模型读出的本体高度 1.64 mm。</p>
+      <p>工作台复测用时 @@misread_latency@@ 秒。脚本模拟校正两项并保留原值。图纸缺沿边偏移 D，焊盘依据不全，平面外形也不匹配，<b>未生成候选</b>。</p>
+      <div class="links">@@misread_links@@</div>
+    </div>
+  </div>
+  @@drawing_scores@@
+  <p class="hint">按型号、单位、公差和 9 项尺寸逐图计分。正确留空只计图中缺标的字段。模拟校正保留首次读数。工作台复测和诊断提示复测均未重复计分。</p>
+  <details><summary>输入文件、手工校正和模型边界</summary>
+    <p>图纸和型号均为本地生成的试验材料。上表真值按 mm 归一。真实型号、安装面、脚位功能、焊盘、定位与屏蔽结构需要人工复核。盲测无人工校正。另用夹具模拟 JSON 把 0.35 抄成 0.53，校正后保留原值并重新核对。</p>
+    <div class="links">@@inputs@@</div>
+    <p>手工录入、结构化记录和规则检查不计为读图。Mock 只参与旧案例对照或拒绝测试。文本推理与读图为同一款本地模型的分开调用，未测试真实厂商手册的泛化能力。</p>
+  </details>
+  <details id="import-set"><summary>试导入未标料号的旧板，或用文字锁住 VBUS</summary>
+    <p>在「设计起点」切到导入本地工程，依次填入旧板和原壳路径。按本机路径读入原件记录。这份原板没有旧料号，需明确填写并确认关联依据。仅演示时可写「合成样例 BF-610，原件记录第 1 页」。真实工程需查 BOM 或器件标识。</p>
+    <p>再载入替换记录和所关联 PDF 的第 3 页。核对尺寸、来源与焊盘后预览。脚本实测在生成前修改 PDF、接受前修改 JSON，两次均被拦截。还原资料并重启后，接受、交付与回滚均成功。请另存输入再做改动。</p>
+    @@import_paths@@
+    <p>可在 BF-616 演示的文字要求中加上「锁定 VBUS」或「不改走线」，观察原本可行的局部改线被拦截。只想看对齐效果时，可写「只评估，不生成」。</p>
+    <div class="links">@@import_links@@</div>
+  </details>
+</section>
+<section id="proof" class="chapter">
+  <div class="eyeline">03　/　工程证据</div>
+  <div class="bar"><h2>本轮验收记录</h2><div class="links"><a href="@@delivery@@">交付说明</a><a href="@@progress@@">进度与排错记录</a></div></div>
+  <p class="hint">每行单独计数。预期拦截被正确触发记为测试通过。启动脚本实测时禁止自动弹窗，改由独立 Chrome 打开同一回环地址，检查后用 Ctrl+C 结束。</p>
+  @@summary@@
+  <details open><summary>独立回读与原生保存重开</summary>
+    <p>原板模板在原理图和 PCB 中以 Value 标记合成型号 BF-610，Manufacturer Part 为空。交付副本中两份文档的 Value 和 Manufacturer Part 都已回读为 BF-612。可编辑工程已从评审库另存。请在客户端关闭该工程后复查。编辑后摘要会变化，已有验收只覆盖保存时的版本。</p>
+    <div class="digest">原工程 SHA-256 <code>@@source_hash@@</code></div>
+    <div class="digest">副本 SHA-256 <code>@@result_hash@@</code></div>
+    @@recheck@@
+    <div class="links">@@audit_links@@</div>
+    @@native@@
+  </details>
+  <details><summary>旧四例本轮复跑、条件跳过及早期失败</summary>@@legacy@@</details>
+  <details><summary>往轮只读记录　·　不计入本轮</summary>
+    <p>旧版 A、B、B2、C 与旧版原生检查保留在原目录。当前代码已经变化，旧版复核可能报告源代码指纹不同。立项目标及 G1–G6 权重沿用原稿。</p>
+    <div class="links">@@old_links@@</div>
+  </details>
+</section>
+<section id="screens" class="chapter">
+  <div class="eyeline">04　/　操作实录</div>
+  <div class="bar"><h2>从选图到回滚</h2><a href="@@screens@@">全部截图</a></div>
+  <div class="gallery">@@gallery@@</div>
+</section>
+</div>
+</main>
+<footer class="wrap"><b>BoardFit AI　/　B3</b><span>本地合成工程 · @@label@@ · 仅供设计评审</span><a href="#start">回到顶部 ↑</a></footer>
+<dialog id="source-box" aria-labelledby="source-title">
+  <div class="bar"><h3 id="source-title"></h3><button id="close" type="button">关闭</button></div>
+  <p id="source-meta"></p>
+  <div class="sheet"><img id="sheet-image" alt="原图与尺寸标注"><div id="spot"></div></div>
+  <div class="links"><a id="sheet-link">查看原图</a><a id="record-link">核定记录</a></div>
+</dialog>
+<div id="notice" role="status" aria-live="polite"></div>
+<script>@@script@@</script>
+</body>
+</html>

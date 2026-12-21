@@ -13,11 +13,14 @@ from typing import Any
 from pydantic import Field
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
+from ..core.units import rotated_size
+from .breath555 import RING_COURTYARD_GAP_MM, preferred_poses, ring_poses
 from .constraints import (
     NATIVE_COURTYARD_MM,
     SOLDER_CLEARANCE_MM,
     EnclosureProfile,
     PlacementConstraintSet,
+    ring_offsets,
 )
 from .extractor import ConstraintExtractor
 from .metrics import (
@@ -374,9 +377,7 @@ class _Packing:
 
     def try_point(self, r, x, y):
         c = self.parts[r]
-        w, h = c.width_mm / 2, c.footprint_depth_mm / 2
-        if c.pcb_rotation in (90, 270):
-            w, h = h, w
+        w, h = rotated_size(c.width_mm / 2, c.footprint_depth_mm / 2, c.pcb_rotation)
         box = BBox(min_x=x - w, max_x=x + w, min_y=y - h, max_y=y + h)
         if not self.fits(r, box, x, y):
             return False
@@ -414,6 +415,27 @@ class _Packing:
     def panel(self, g):
         refs = g.designators
         if not refs:
+            return
+        if g.align_axis == "radial":
+            if g.center_designator not in self.boxes:
+                self.place(g.center_designator, (self.board.center.x, self.board.center.y))
+            center = self.parts[g.center_designator].pcb_pos
+            # A fixed timer or a different connector edge can preclude the full reference
+            # layout. Keep its resistor array paired with the LEDs around the actual timer.
+            if g.name == "breath555_ring" and (ring := ring_poses(self.design, center.x, center.y)):
+                for ref, (x, y, angle) in ring.items():
+                    if ref not in self.boxes:
+                        self.parts[ref].pcb_rotation = angle
+                        if not self.try_point(ref, x, y):
+                            raise _NoFit(f"{ref}: insufficient space for LED ring")
+                self.ui.update(ring)
+                return
+            for ref, (dx, dy) in zip(refs, ring_offsets(len(refs), g.radius_mm), strict=True):
+                if ref not in self.boxes and not self.try_point(ref, center.x + dx, center.y + dy):
+                    raise _NoFit(f"{ref}: insufficient space for LED ring")
+            return
+        if all(ref in self.boxes for ref in refs):
+            # Locked spacings need only meet the pitch floor; evaluate_layout checks them.
             return
         horizontal = g.align_axis == "horizontal"
         sizes = [self.parts[r].pcb_bbox() for r in refs]
@@ -532,10 +554,12 @@ class _Packing:
         for cluster in sorted(self.rules.micro_clusters, key=lambda g: g.max_distance_mm):
             if cluster.anchor_designator not in self.boxes:
                 continue
-            anchor = self.parts[cluster.anchor_designator].pcb_pos
+            chip = self.parts[cluster.anchor_designator]
+            anchor = chip.pcb_pos
+            dx, dy = pin_offset(chip, cluster.anchor_pin)
             for r in cluster.member_designators:
                 if r not in self.boxes and r not in self.ui:
-                    self.place(r, (anchor.x, anchor.y))
+                    self.place(r, (anchor.x + dx, anchor.y + dy))
         for g in self.rules.user_facing_groups:
             self.panel(g)
         for c in sorted(self.parts.values(), key=lambda c: -c.width_mm * c.footprint_depth_mm):
@@ -548,6 +572,10 @@ class _Packing:
                     else (b.min_x, b.min_y)
                 )
                 self.place(r, target)
+        # Refinement must not move a center independently of its panel ring.
+        self.ui.update(
+            g.center_designator for g in self.rules.user_facing_groups if g.align_axis == "radial"
+        )
         self.refine()
 
     def refine(self):
@@ -555,12 +583,14 @@ class _Packing:
             length, crossings = wire_cost(self.design)
             tightness = sum(
                 hypot(
-                    self.parts[a].pcb_pos.x - self.parts[b].pcb_pos.x,
-                    self.parts[a].pcb_pos.y - self.parts[b].pcb_pos.y,
+                    self.parts[a].pcb_pos.x + dx - self.parts[b].pcb_pos.x - ox,
+                    self.parts[a].pcb_pos.y + dy - self.parts[b].pcb_pos.y - oy,
                 )
                 / limit
                 for a, neighbors in self.groups.items()
-                for b, limit, _, _ in neighbors
+                for b, limit, pin, other in neighbors
+                for dx, dy in [pin_offset(self.parts[a], pin)]
+                for ox, oy in [pin_offset(self.parts[b], other)]
             )
             crowding = (
                 sum(
@@ -606,6 +636,45 @@ class _Packing:
                 ca.pcb_pos, cb.pcb_pos = pa, pb
 
 
+def _stm32_poses(design):
+    """Reference placement in mm. Edge parts still follow the mechanical rules."""
+    board = design.board.bbox()
+    if board.width < 70 or board.height < 48 or design.metadata.get("lcsc_resolution"):
+        return {}
+    # Group the two CC resistors at the receptacle and face the regulator input left.
+    # Y1 sits below PD0/PD1. Each 100 nF capacitor faces a different supply pair.
+    positions = {
+        "R1": (11.5, 25.75, 0),
+        "R2": (11.5, 22.25, 0),
+        "U1": (19, 24, 180),
+        "C1": (15.75, 17.75, 0),
+        "C2": (17, 30.25, 0),
+        "R3": (18, 37, 0),
+        "D1": (23, 37, 0),
+        "SW1": (48, 37, 0),
+        "U2": (38, 24, 0),
+        "C3": (43, 16.25, 180),
+        "C4": (46.75, 26.75, 180),
+        "C5": (35.5, 31.75, 0),
+        "C6": (29.25, 21.5, 180),
+        "C7": (30, 17.5, 180),
+        "C8": (43, 12.75, 180),
+        "C9": (46, 31, 180),
+        "Y1": (37, 15.5, 0),
+        "C10": (31, 13.75, 180),
+        "C11": (37.5, 10.9, 180),
+        "R4": (48, 23, 180),
+        "C12": (48, 19, 0),
+        "R5": (30, 25, 180),
+    }
+    if any(not design.get_component(ref) for ref in positions):
+        return {}
+    return {
+        ref: {"x": board.min_x + x, "y": board.min_y + y, "pcb_rotation": angle}
+        for ref, (x, y, angle) in positions.items()
+    }
+
+
 class PhysicsEnclosurePlacer:
     @staticmethod
     def solve(
@@ -623,9 +692,14 @@ class PhysicsEnclosurePlacer:
         )
         if enclosure is not None and constraints is not None:
             rules.enclosure = enclosure.model_copy(deep=True)
-        floor = rules.min_component_clearance_mm
+        floor = max(rules.min_component_clearance_mm, design.dfm.min_component_clearance_mm)
         if design.metadata.get("lcsc_resolution"):
-            floor = max(floor, 2 * NATIVE_COURTYARD_MM)
+            gap = (
+                RING_COURTYARD_GAP_MM
+                if design.metadata.get("reference_layout") == "breath555_ring"
+                else 2 * NATIVE_COURTYARD_MM
+            )
+            floor = max(floor, gap)
         # Keep the DFM floor for constrained enclosures, prefer hand-solderable spacing.
         explicit = (
             constraints is not None and "min_component_clearance_mm" in constraints.model_fields_set
@@ -694,9 +768,17 @@ class PhysicsEnclosurePlacer:
             if dual:
                 tried_dual = True
                 rules.enclosure.allow_bottom_placement = True
-            for attempt in range(3):
+            reference = preferred_poses(design, rules) if not dual and not locked_poses else {}
+            if (
+                not dual
+                and not locked_poses
+                and design.metadata.get("reference_layout") == "stm32f103"
+            ):
+                reference = _stm32_poses(design)
+            for attempt in range(-1 if reference else 0, 3):
                 copy = design.model_copy(deep=True)
-                packing = _Packing(copy, rules, Random(seed + attempt), attempt, dual, locked_poses)
+                poses = reference if attempt == -1 else locked_poses
+                packing = _Packing(copy, rules, Random(seed + attempt), attempt, dual, poses)
                 stats["attempts"] += 1
                 try:
                     packing.run()
@@ -707,6 +789,8 @@ class PhysicsEnclosurePlacer:
                     continue
                 report = evaluate_layout(copy, rules)
                 if report.feasible:
+                    if attempt == -1:
+                        stats["reference_layout"] = design.metadata["reference_layout"]
                     stats.update(accepted_moves=packing.moves, dual_side=dual)
                     return PlacementResult(
                         feasible=True,

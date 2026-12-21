@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field, ValidationError
 
 from ..core.models import Model
-from .provider import BUILTIN_PROVIDERS, ProviderConfig, infer_vendor_from_model
+from .provider import BUILTIN_PROVIDERS, ProviderConfig, ReasoningEffort, infer_vendor_from_model
 from .store import AtomicConfigStore, ProviderStoreManager
 
 
@@ -26,6 +26,7 @@ class RoleRoutingConfig(Model):
 
 class AppSettings(Model):
     model_config = ConfigDict(extra="forbid")
+    reasoning_effort: ReasoningEffort = "auto"
     execution_mode: Literal["single", "role_routing"] = "single"
     default_model: ModelRef | None = None
     fallback_models: list[ModelRef] = Field(default_factory=list)
@@ -63,3 +64,11 @@ class AppSettingsManager(AtomicConfigStore):
 
     def save(self, store: AppSettings):
         super().save(AppSettings.model_validate(store.model_dump()))
+
+    def save_effort(self, effort: ReasoningEffort) -> AppSettings:
+        with self._locked():
+            settings = AppSettings.model_validate(
+                {**self.load().model_dump(), "reasoning_effort": effort}
+            )
+            self._write(settings)
+            return settings

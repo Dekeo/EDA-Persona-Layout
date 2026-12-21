@@ -3,7 +3,6 @@
 import json
 import re
 from dataclasses import dataclass
-from math import cos, radians, sin
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +16,7 @@ from .revision_meta import (
     read_revision_meta,
     sha256,
 )
-from .units import api_angle_to_file_angle, pcb_mil_to_mm
+from .units import api_angle_to_file_angle
 
 SNAPSHOT = "design_snapshot.json"
 ENCLOSURE = "enclosure_spec.json"
@@ -35,6 +34,11 @@ class RevisionInputs:
     delivery: dict
     missing_inputs: list[str]
     integrity_warnings: list[str]
+    # None denotes snapshot-only evidence. An empty dict marks unreadable PCB data.
+    saved_copper: dict | None = None
+    # Preserve the historical snapshot for review/verification. Only the diff
+    # overlays these independently read poses and PCB endpoints.
+    saved_pcb: CircuitDesign | None = None
 
 
 def index_parts(design: CircuitDesign, rev: int) -> dict[str, ComponentSpec]:
@@ -62,25 +66,14 @@ def _readback(project: Path, rev: int, *, strict=False):
             raise RevisionError("duplicate_designator", f"v{rev} {error}")
         if strict:
             raise RevisionError("readback_error", f"v{rev} {error}")
-    offsets = source.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
-    # Read angles before the placement model's 90-degree rounding. TMPcbComponent.angle
-    # is already CCW. Schematic rotation uses the same inverse as Eprj3IO.read.
+    # Eprj3IO already reads arbitrary PCB angles and rotates native centre offsets.
+    # Only schematic symbols snap to quarter turns in the placement model.
     for kind in ("SCH_PAGE", "PCB"):
         for _, body, attrs in _parts(source.main(kind)):
             part = parts.get(attrs.get("Designator"))
             if part is None:
                 continue
-            if kind == "PCB":
-                part.pcb_rotation = float(body.get("angle", 0)) % 360
-                # Native footprint origins need the unrounded angle for the centre offset too.
-                if part.pcb_rotation % 90 and part.designator in offsets:
-                    x, y = offsets[part.designator]
-                    if part.layer == "bottom":
-                        x = -x
-                    angle = radians(part.pcb_rotation)
-                    part.pcb_pos.x = pcb_mil_to_mm(body["x"] + x * cos(angle) - y * sin(angle))
-                    part.pcb_pos.y = pcb_mil_to_mm(body["y"] + x * sin(angle) + y * cos(angle))
-            else:
+            if kind == "SCH_PAGE":
                 part.sch_rotation = api_angle_to_file_angle(float(body.get("rotation") or 0))
             part.attributes = {**getattr(part, "attributes", {}), **attrs}
     return design
@@ -92,6 +85,76 @@ def _object(data: bytes | None) -> dict:
     except ValueError:
         return {}
     return obj if isinstance(obj, dict) else {}
+
+
+def _read_geometry(project, rev, warnings, *, native_delivery=None):
+    from ..eda.eprj3 import Eprj3IO
+    from ..eda.saved_pads import Footprints
+    from ..placement.autorouter import DisconnectedNet, Pad, verify_copper_paths
+    from ..placement.copper_clearance import drill_overlaps
+
+    saved = None
+    try:
+        saved = Eprj3IO.read(project)
+        source = saved._eprj3_source
+        if source.errors:
+            warnings.extend(f"v{rev} {e}" for e in source.errors)
+            return saved, {}
+        planes = native_delivery is not None and any(source.main("PCB").active("POUR"))
+        if planes:
+            copper = Eprj3IO.read_native_delivery_copper(saved, native_delivery)
+        else:
+            copper = Eprj3IO.read_copper(saved)
+        indexed = saved.metadata["routing"] if Eprj3IO.has_offline_routing(saved) else None
+        if (
+            not any(len(n.nodes) >= 2 for n in saved.nets)
+            and not (copper["tracks"] or copper["vias"])
+            and not (indexed and (indexed.get("tracks") or indexed.get("vias")))
+        ):
+            # A mechanical or placement-only project can legitimately have
+            # no nets at all. It provides no proof of copper equivalence,
+            # but its version and assembly data may still be intact.
+            return saved, copper
+        # An interrupted save can leave a syntactically valid prefix with
+        # at least one segment on every net, including in older folder projects.
+        try:
+            nets = {n.net_name for n in saved.nets}
+            if any(p["net"] not in nets for key in ("tracks", "vias") for p in copper[key]):
+                raise ValueError("铜线或过孔缺少可核对的网络归属")
+            if planes:
+                # Native pad coordinates are the ones returned by the editor, bound
+                # to the same index as the planes. Verify every endpoint as well.
+                pads = [Pad(**row) for row in saved.metadata["routing_pads"]]
+                nodes = {(ref, str(pin), n.net_name) for n in saved.nets for ref, pin in n.nodes}
+                if "GND" not in nets or not nodes <= {(p.ref, p.number, p.net) for p in pads}:
+                    raise ValueError("原生焊盘与 PCB 网络端点不符")
+            else:
+                pads = Footprints.read(saved)(saved)
+            conflict = next(drill_overlaps(pads, copper), None)
+            if conflict:
+                involved = " / ".join(
+                    f"{obj} ({net or '未连接'})"
+                    for obj, net in zip(conflict["objects"], conflict["nets"], strict=True)
+                )
+                raise ValueError(f"{involved} 钻孔重叠，孔边间距 {conflict['actual_mm']:g} mm")
+            verify_copper_paths(saved, pads, copper, only=nets - {"GND"} if planes else None)
+            copper["unrouted_pairs"] = indexed.get("unrouted_pairs", []) if indexed else []
+        except DisconnectedNet as exc:
+            # A via can be displaced, rather than missing. Keep both its
+            # geometry and the failure to let the comparison distinguish them.
+            warnings.append(f"v{rev} {exc}")
+            copper["connectivity_failed"] = True
+            copper["disconnected_net"] = exc.net
+            copper["continuity_issues"] = exc.failures
+            if indexed and any(len(copper[k]) < len(indexed[k]) for k in ("tracks", "vias")):
+                copper["incomplete"] = True
+        except ValueError as exc:
+            warnings.append(f"v{rev} {exc}")
+            copper["incomplete"] = True
+        return saved, copper
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError):
+        warnings.append(f"v{rev} PCB 铜线证据缺失、格式损坏或超出双层直线模型")
+        return saved, {}
 
 
 @dataclass(frozen=True)
@@ -111,7 +174,7 @@ class RevisionFiles:
         # Mutable UI history, timestamps, other revisions and the cache are outside this set.
         return digest([self.hashes, self.meta.include_enclosure if self.meta else None])
 
-    def load(self) -> RevisionInputs:
+    def load(self, *, for_manufacturing=False) -> RevisionInputs:
         missing, warnings = [], []
         if self.meta:
             for name in sorted(self.hashes.keys() | self.meta.raw_hashes.keys()):
@@ -160,6 +223,15 @@ class RevisionFiles:
                 include = True
             except ValueError:
                 missing.append(f"v{self.rev}: {ENCLOSURE}")
+        copper = saved = None
+        if self.project:
+            # Never supply plane-backed evidence to an editable revision or diff.
+            bound = for_manufacturing and self.meta and not warnings and trace.get("ok") is True
+            saved, copper = _read_geometry(
+                self.project, self.rev, warnings, native_delivery=delivery if bound else None
+            )
+        elif self.meta and any(k.lower().endswith(".epcb2") for k in self.meta.raw_hashes):
+            copper = {}
         return RevisionInputs(
             self.rev,
             source,
@@ -170,6 +242,8 @@ class RevisionFiles:
             delivery,
             missing,
             warnings,
+            copper,
+            saved,
         )
 
 
@@ -219,6 +293,7 @@ def read_revision_files(session_dir: Path, rev: int, *, direct: bool = False) ->
         TRACE,
         "critic_report.json",
         "style_profile.json",
+        "mcu_pinout.csv",
         "sch_preview.svg",
         "pcb_preview.svg",
         "enclosure_preview.svg",

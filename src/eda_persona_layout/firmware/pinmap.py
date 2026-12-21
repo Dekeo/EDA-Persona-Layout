@@ -296,7 +296,19 @@ def resolve_pins(
                 or (pin.kind == "power" and signal not in grounds)
             ):
                 continue
-            peers, passive = _peers(report, parts, nets[signal] - {(ref, number)}, signal)
+            others = nets[signal] - {(ref, number)}
+            peers, passive = _peers(report, parts, others, signal)
+            # A bare header makes the port accessible without authorising
+            # firmware to drive it. Keep the endpoints in the PCB comparison.
+            if (
+                pin.kind == "gpio"
+                and number in design.metadata.get("mcu_breakout", {}).get(ref, [])
+                and signal == pin.port_pin
+                and signal not in outputs
+                and others
+                and all(r in parts and parts[r].role == "connector" for r, _ in others)
+            ):
+                continue
             function, af = _function(report, pin, signal, outputs, oscillators)
             report.mappings.append(
                 PinMapping(

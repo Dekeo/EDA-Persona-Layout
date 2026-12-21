@@ -155,6 +155,34 @@ def serving(**kwargs):
             thread.join()
 
 
+def test_offline_ui_blocks_profiles_before_client_construction(tmp_path, providers):
+    attempts = []
+
+    def factory(cfg):
+        attempts.append(cfg.api_style)
+        raise ValueError("禁止实例化供应商客户端")
+
+    providers.set_active("relay")
+    root = tmp_path / "offline"
+    with serving(
+        manager=providers, output_root=root, client_factory=factory, offline_models=True
+    ) as http:
+        assert http.get("/api/status").json()["offline_models"] is True
+        for path in ("providers/models", "providers/ping", "providers/relay/test", "eval-saved"):
+            r = http.post("/api/" + path, json={"name": "relay"})
+            assert r.status_code == 403 and r.json()["code"] == "offline_models"
+        for mode in ("single", "role_routing", "active"):
+            r = http.post("/api/wish", json={"model_mode": mode, "wish": "555"})
+            assert r.status_code == 403 and r.json()["code"] == "offline_models"
+        draft = http.post("/api/boardfit/open", json={"template": "single"}).json()
+        local = http.post(
+            "/api/boardfit/plan",
+            json={"draft": draft["id"], "text": "按单灯模板定位按键", "model": "mock"},
+        )
+        assert local.status_code == 200 and local.json()["model"] == "Mock"
+    assert not attempts and not (root / "evaluations").exists()
+
+
 def test_routing_and_workspace(tmp_path, providers, monkeypatch):
     requests = []
 
@@ -351,7 +379,7 @@ def test_desktop_cli_window_and_shutdown(tmp_path, monkeypatch):
 
     def start():
         title, url, size = windows[0]
-        assert title == "EDA Persona Studio" and size == {"width": 900, "height": 700}
+        assert title == "BoardFit AI" and size == {"width": 900, "height": 700}
         with httpx.Client(base_url=url, trust_env=False) as client:
             assert client.get("/api/status").json()["desktop_mode"]
             assert client.post("/api/pick-directory").json()["path"] == str(tmp_path)

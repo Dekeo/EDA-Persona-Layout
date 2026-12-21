@@ -15,7 +15,7 @@ STRUCTURE_GROUPS = ("side_cutouts", "top_windows", "mounting_bosses")
 
 
 class SnapshotPart(ComponentSpec):
-    # Preserve extra assembly flags and bypass the placement model's quarter-turn snapping.
+    # Preserve extra assembly flags and raw rotation values in historical snapshots.
     model_config = ConfigDict(extra="allow")
     pcb_rotation: float = 0
     sch_rotation: float = 0

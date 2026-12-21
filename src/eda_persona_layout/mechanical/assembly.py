@@ -8,6 +8,7 @@ from ..core.models import CircuitDesign
 from ..placement.enclosure_handoff import EnclosureSpec
 from ..sourcing.cost import population
 from .interference import Box, check_pair
+from .port import ASSEMBLY_CLEARANCE_MM, Placement, mating_center
 
 EDGES = {"left": "左", "right": "右", "bottom": "下", "top": "上"}
 DIRECTION = {"left": (-1, 0, 0), "right": (1, 0, 0), "bottom": (0, -1, 0), "top": (0, 1, 0)}
@@ -158,9 +159,12 @@ def _edge_distances(box, pcb):
     }
 
 
-def _port(part, box, slot, edge, shell, offset, plug, required):
+def _port(part, box, slot, edge, shell, offset, plug, required, *, mating=None):
     ref = part.designator
     x, y, z = ((a + b) / 2 for a, b in zip(box.low, box.high))
+    if mating:
+        mouth, (x, y, z) = mating
+        x, y = x + offset, y + offset
     vertical = edge in ("left", "right")
     direction = DIRECTION[edge]
     port = {
@@ -198,11 +202,19 @@ def _port(part, box, slot, edge, shell, offset, plug, required):
             }
         ]
     axis = int(vertical)
+    if mating:
+        along = (x, y)[axis]
+        low, high = along - mouth.width / 2, along + mouth.width / 2
+        lower, upper = z - mouth.height / 2, z + mouth.height / 2
+        port.update(datum="mating_face", mouth_size_mm=[mouth.width, mouth.height])
+    else:
+        low, high = box.low[axis], box.high[axis]
+        lower, upper = box.low[2], box.high[2]
     margins = [
-        box.low[axis] - (center - slot.width_mm / 2),
-        center + slot.width_mm / 2 - box.high[axis],
-        box.low[2] - slot.z_bottom_mm,
-        slot.z_bottom_mm + slot.height_mm - box.high[2],
+        low - (center - slot.width_mm / 2),
+        center + slot.width_mm / 2 - high,
+        lower - slot.z_bottom_mm,
+        slot.z_bottom_mm + slot.height_mm - upper,
     ]
     port.update(margins_mm=margins, min_clearance_mm=min(margins))
     issues = []
@@ -235,6 +247,8 @@ def _port(part, box, slot, edge, shell, offset, plug, required):
     normal = 1 - axis
     sign = direction[normal]
     start = box.high[normal] if sign == 1 else box.low[normal]
+    if mating:
+        start = (x, y)[normal]
     middle = [x, y, z]
     middle[normal] = start + sign * depth / 2
     half = [depth / 2, width / 2, height / 2] if vertical else [width / 2, depth / 2, height / 2]
@@ -268,7 +282,9 @@ def check_assembly(
     export=None,
     step=None,
     dnp_refs=(),
-    required_mm=0.1,
+    required_mm=ASSEMBLY_CLEARANCE_MM,
+    mouths=None,
+    plug_overrides=None,
 ):
     export = export or {}
     flags = population(design, dnp_refs)
@@ -394,7 +410,7 @@ def check_assembly(
                 "reason": "同一位号存在多个侧孔，请复核开孔清单",
             }
         )
-    plugs = design.metadata.get("plug_models", {})
+    plugs = {**design.metadata.get("plug_models", {}), **(plug_overrides or {})}
     for ref, part in parts.items():
         if not part.height_mm or part.pcb_rotation % 90:
             issues.append(
@@ -416,6 +432,11 @@ def check_assembly(
                 or distances[edge] <= spec.xy_fit_per_side_mm
             )
         ):
+            mating = None
+            if mouth := (mouths or {}).get(ref):
+                pose = Placement.on_board(part, design.board)
+                pose.check_edge(edge)
+                mating = (mouth, mating_center(pose, mouth, spec))
             port, problems = _port(
                 part,
                 boxes[ref],
@@ -425,6 +446,7 @@ def check_assembly(
                 offset,
                 plugs.get(ref),
                 required_mm,
+                mating=mating,
             )
             ports.append(port)
             issues.extend(problems)

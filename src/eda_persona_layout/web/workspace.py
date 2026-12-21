@@ -11,7 +11,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ..agents.schemas import AgentStepTrace
-from ..core.revision_diff import RevisionDiffReport, compare_revisions
+from ..core.revision_diff import GEOMETRY_VERSION, RevisionDiffReport, compare_revisions
 from ..core.revision_inputs import read_revision_files
 from ..core.revision_meta import META_FILE, RevisionError, read_revision_meta
 from ..critic.critic import CriticReport
@@ -154,6 +154,8 @@ def cached_revision_diff(session: Path, base: int, target: int) -> RevisionDiffR
                 warnings.append("cached_diff_invalidated: base_rev input hash changed")
             if previous.target_hash != right.input_hash:
                 warnings.append("cached_diff_invalidated: target_rev input hash changed")
+            if previous.routing.get("geometry_version") != GEOMETRY_VERSION:
+                warnings.append("cached_diff_invalidated: missing copper geometry")
             if not warnings:
                 return previous
     report = compare_revisions(left.load(), right.load())
@@ -188,7 +190,15 @@ def revision_view(data, rev):
         "delivery": {
             key: value
             for key, value in data.get("delivery", {}).items()
-            if key in {"mode", "fallback_reason", "include_enclosure"}
+            if key
+            in {
+                "mode",
+                "fallback_reason",
+                "include_enclosure",
+                "mcu_pinout",
+                "ratline_count",
+                "unrouted_pairs",
+            }
         },
         **{
             key: data.get(key)
@@ -228,6 +238,14 @@ def delivery_summary(data, title, count, revision):
         if score is not None:
             content += f"，布局评分 {score:g}"
         content += f"，Critic 审查发现 {findings} 项。"
+        delivery = data.get("delivery", {})
+        for chip in delivery.get("mcu_pinout", []):
+            content += (
+                f"{chip['designator']} 已联网 {chip['connected']}/{chip['declared']} 脚，"
+                f"连接器引出 {chip['external_gpio']} 路 GPIO。"
+            )
+        if delivery.get("unrouted_pairs") or delivery.get("ratline_count"):
+            content += "PCB 尚有未连通的焊盘。"
     else:
         content = f"{title}（v{revision}）未完成，请查看审查报告。"
     return content + collaboration_summary(data["role_models"])
@@ -250,6 +268,7 @@ def turn_messages(mode, message, answer, rev, started, ended, data, offset):
             content=answer,
             created_at=ended,
             revision=rev,
+            reasoning=data.get("reasoning"),
             **{
                 k: data.get(k)
                 for k in ("ok", "elapsed_ms", "role_models", "live_summary", "metrics")
@@ -272,7 +291,7 @@ def project_index(folder):
 def project_download(project, folder, files=None):
     contents = project.rglob("*") if files is None else files
     entries = [(p, p.relative_to(project)) for p in contents if published_file(p)]
-    for name in ("enclosure_spec.json", "enclosure_shell.scad"):
+    for name in ("enclosure_spec.json", "enclosure_shell.scad", "mcu_pinout.csv"):
         if published_file(folder / name):
             entries.append((folder / name, Path(name)))
     return project, entries
@@ -292,6 +311,8 @@ def _restore_revision(session, rev, assistant, meta):
     artifacts = {p.stem: str(p) for p in files.values()}
     if published_file(folder / "design_snapshot.json"):
         artifacts["design_snapshot"] = str(folder / "design_snapshot.json")
+    if published_file(folder / "mcu_pinout.csv"):
+        artifacts["mcu_pinout"] = str(folder / "mcu_pinout.csv")
     index = project_index(folder) if trace["ok"] else None
     if index:
         artifacts["eprj3"] = str(index)

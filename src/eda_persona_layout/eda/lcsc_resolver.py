@@ -81,6 +81,7 @@ _COMMON_LCSC_BY_PASSIVE: dict[tuple[str, float, str], str] = {
     ("C", 1e-7, "0805"): "C49678",
     ("C", 1e-5, "0805"): "C15850",
     ("C", 2.2e-5, "0805"): "C45783",
+    ("C", 2.2e-5, "SMD-CAN-4"): "C46550398",
     ("C", 1e-7, "0402"): "C1525",
 }
 
@@ -192,7 +193,7 @@ def _value(c):
 
 def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
     desc = f"{c.name} {c.package} {c.value}".upper()
-    pkg = _size(c.package)
+    pkg = _size(c.package) or c.package.upper()
     category = _component_kind(c)
     if category in PASSIVES.values():
         qty = _quantity(_value(c))
@@ -318,6 +319,8 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
         en = [f"2.54mm 1x{len(c.pins)}P Pin Header", f"HDR-TH_{len(c.pins)}P-P2.54"]
         zh = [f"2.54mm 1x{len(c.pins)}P 排针", f"HDR-TH_{len(c.pins)}P-P2.54"]
         return list(dict.fromkeys([*en, *zh] if intl else [*zh, *en]))
+    if category == "switch" and re.search(r"reset|momentary|tact|复位|轻触", desc, re.IGNORECASE):
+        return ["3x4mm 2P Tact Switch", "轻触开关 3x4 2P", c.package]
     if any(k in desc for k in ("拨动", "SLIDE", "SPST", "POWER SWITCH")):
         return ["MSK-12C02", "SS-12D00"]
     for model in _MODELS:
@@ -693,6 +696,11 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
             or not any(k in info for k in ("switch", "开关", "按键", "msk12", "按钮"))
         ):
             continue
+        momentary = category == "switch" and re.search(
+            r"reset|momentary|tact|复位|轻触", f"{c.name} {c.value} {c.package}", re.IGNORECASE
+        )
+        if momentary and re.search(r"slide|msk12|toggle|自锁|拨动|拨码", info, re.IGNORECASE):
+            continue
         if category == "connector":
             if kind not in {"typec", "usb"} and any(
                 k in info + _identity(package) for k in ("usb", "typec")
@@ -712,6 +720,12 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 family = ("ph20", "ph2", "b2bph")
             elif kind == "header":
                 family = ("hdr", "header", "排针", "排母")
+                if len(c.pins) >= 5 and re.fullmatch(r"HDR-1x\d+", c.package, re.IGNORECASE):
+                    spec = f"{package} {attrs.get('Pitch', '')} {text}"
+                    if not re.search(r"2\.54", spec) or re.search(
+                        r"\b2\s*[x×]\s*\d+|双排|double row|HDR-SMD", spec, re.IGNORECASE
+                    ):
+                        continue
             elif kind == "xh":
                 pitch = attrs.get("Pitch") or attrs.get("Supplier Footprint") or package
                 if not re.search(r"(?:P(?:itch)?[= -]?)?2\.54(?:mm|\b)", pitch, re.IGNORECASE):
@@ -758,6 +772,8 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         if not pins or len(pins) > max_pins:
             continue
         numbers = {str(p["pinNumber"]): str(p.get("pinName", "")).upper() for p in pins}
+        if momentary and len(numbers) != len(c.pins):
+            continue
         if kind in {"header", "ph", "xh"} and len(numbers) != len(c.pins):
             continue
         usb = kind == "typec"

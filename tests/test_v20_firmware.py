@@ -25,7 +25,6 @@ from eda_persona_layout.firmware.part_db import PINS
 from eda_persona_layout.firmware.pinmap import resolve_pins
 from eda_persona_layout.firmware.workflow import firmware_check
 from eda_persona_layout.llm.store import ProviderStoreManager
-from eda_persona_layout.placement.autorouter import RoutingResult
 
 
 def endpoints(design):
@@ -383,12 +382,8 @@ def test_cli_and_readback_files(tmp_path, gcc):
 
 
 def test_firmware_api_revision_and_offline_demo(tmp_path, monkeypatch, gcc):
-    # Keep the full session, snapshot, SVG and change-plan pipeline. The offline autorouter
-    # does not supply independent pad evidence and is tested in its own suite.
-    monkeypatch.setattr(
-        "eda_persona_layout.agents.orchestrator.route_board",
-        lambda *args, **kwargs: RoutingResult(),
-    )
+    # Exercise the real offline routes before and after the pin swap. These still
+    # do not substitute for independent PCB evidence in the firmware check.
     monkeypatch.setenv("EDA_PERSONA_OFFLINE_ONLY", "1")
     monkeypatch.setenv("EDA_PERSONA_CONFIG_DIR", str(tmp_path / "config"))
     with serving(
@@ -408,6 +403,7 @@ def test_firmware_api_revision_and_offline_demo(tmp_path, monkeypatch, gcc):
             require_acceptance=True,
         )
         assert run["ok"], run.get("critic_report")
+        assert run["delivery"]["track_segments"] > 0 and not run["delivery"]["unrouted_pairs"]
         folder = Path(run["output_dir"])
         url = "/api/runs/" + run["run_id"]
         fw = url + "/firmware"
@@ -417,6 +413,7 @@ def test_firmware_api_revision_and_offline_demo(tmp_path, monkeypatch, gcc):
         assert result["build"]["pins"]["TEST_OUT"] == ["U2.11", "PA5"]
         first = post(fw + "/generate", rev=1, build=True)
         assert first["source_changes"] and first["build"]["compile_status"] == "passed"
+        assert "BOARD_PA0" not in first["sources"]["board_pins.h"]
         assert not post(fw + "/generate", rev=1)["source_changes"]
         assert (
             json.loads((folder / "revision_meta.json").read_bytes())["checks"]["firmware"]["status"]

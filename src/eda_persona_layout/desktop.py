@@ -1,5 +1,6 @@
-"""Standalone EDA Persona Studio window backed by the loopback HTTP application."""
+"""Standalone BoardFit AI window backed by the loopback HTTP application."""
 
+import os
 from pathlib import Path
 from threading import Thread
 
@@ -11,7 +12,7 @@ def launch_desktop_app(
     cases_dir=Path("cases"),
     width=1360,
     height=860,
-    title="EDA Persona Studio",
+    title="BoardFit AI",
 ):
     try:
         import webview
@@ -30,6 +31,7 @@ def launch_desktop_app(
         output_root=output_root,
         cases_dir=cases_dir,
         pick_directory=pick_directory,
+        offline_models=os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
     ) as server:
         window = webview.create_window(
             title, f"http://127.0.0.1:{server.server_port}/", width=width, height=height

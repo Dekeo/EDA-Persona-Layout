@@ -2,7 +2,9 @@
 
 from collections import defaultdict
 
+from ..core.mcu import F030, F103
 from ..core.models import BoardOutline, ComponentSpec, NetConnection, PinDef, PowerRailSpec, origin
+from ..placement.breath555 import RING_LEDS
 from .schemas import ArchitecturePlan
 
 
@@ -117,7 +119,7 @@ def rc_low_pass(name="RC-Low-Pass"):
     return c.build(name or "RC-Low-Pass")
 
 
-def breathing_light(name):
+def breathing_light(name, *, ring=False):
     c = _Circuit()
     charge, timer, panel = "Charge", "Timer", "Panel"
     c.usb("输入接口")
@@ -147,7 +149,7 @@ def breathing_light(name):
     c.resistor("R4", "1k", "VBUS", "IND", charge)
     c.part(
         "D2",
-        "Charge LED",
+        "Charge LED (red)",
         "0805",
         "led",
         charge,
@@ -193,17 +195,22 @@ def breathing_light(name):
         "1:B=RAMP 2:E=EMIT 3:C=LEDK",
     )
     c.resistor("R7", "220", "EMIT", "GND", panel)
-    c.part(
-        "D1",
-        "Breathing LED",
-        "0805",
-        "led",
-        panel,
-        (2, 1.25, 1),
-        "2:A=VIN 1:K=LEDK",
-        polarity="pin1_cathode",
-        is_user_facing=True,
-    )
+    # D2 remains the charge indicator. Each parallel branch has its own ballast.
+    for i, ref in enumerate(RING_LEDS if ring else ("D1",)):
+        anode = f"LED_A{i + 1}" if ring else "VIN"
+        if ring:
+            c.resistor(f"R{i + 8}", "51", "VIN", anode, panel)
+        c.part(
+            ref,
+            "Breathing LED (red)",
+            "0805",
+            "led",
+            panel,
+            (2, 1.25, 1),
+            f"2:A={anode} 1:K=LEDK",
+            polarity="pin1_cathode",
+            is_user_facing=True,
+        )
     for i in range(1, 5):
         c.part(
             f"H{i}",
@@ -215,7 +222,105 @@ def breathing_light(name):
             "",
             keepout_radius_mm=3.2,
         )
-    return c.build(name or "555-Breathing-Light")
+    plan = c.build(name or ("BREATH-555" if ring else "555-Breathing-Light"))
+    if ring:
+        plan.board.height_mm = 36
+    return plan
+
+
+def stm32f103(name):
+    """USB power only. Leave unassigned ports for the common breakout planner."""
+    c = _Circuit()
+    supply, core, clock, debug = "USB + 3V3", "MCU", "HSE", "Reset + SWD"
+    c.usb(supply)
+    c.parts[0].package = "TYPE-C-SMD_TYPE-C-6P_1"
+    c.parts[0].width_mm, c.parts[0].footprint_depth_mm = 10, 7.8
+    c.parts[0].edge_preference = "left"
+    c.part(
+        "U1",
+        "AMS1117-3.3",
+        "SOT-223",
+        "power",
+        supply,
+        (8.4, 7, 1.9),
+        "1:GND=GND 2:VOUT=3V3 3:VIN=VBUS 4:VOUT=3V3",
+        value="AMS1117-3.3",
+    )
+    c.rail("3V3", 3.3, "U1")
+    c.cap("C1", "10uF", "VBUS", "GND", supply, bypass=True)
+    c.cap("C2", "22uF", "3V3", "GND", supply, bypass=True)
+    c.resistor("R3", "1k", "3V3", "LED_A", supply)
+    c.part(
+        "D1",
+        "Red power LED",
+        "0603",
+        "led",
+        supply,
+        (2.4, 1.2, 0.8),
+        "1:A=LED_A 2:K=GND",
+        value="RED",
+        polarity="pin1_anode",
+    )
+    signals = {5: "OSC_IN", 6: "OSC_OUT", 7: "NRST", 34: "SWDIO", 37: "SWCLK", 44: "BOOT0"}
+    signals.update(dict.fromkeys(F103.supplies, "3V3"))
+    signals.update(dict.fromkeys(F103.grounds, "GND"))
+    c.part("U2", F103.model, F103.package, "mcu", core, (10, 10, 1.6), "", value=F103.model)
+    c.parts[-1].pins = [
+        PinDef(number=str(i), name=label, net=signals.get(i))
+        for i, label in enumerate(F103.names, 1)
+    ]
+    for index in range(3, 8):
+        c.cap(f"C{index}", "100nF", "3V3", "GND", "Bypass", bypass=True)
+    c.cap("C8", "1uF", "3V3", "GND", "Bypass", bypass=True)
+    c.cap("C9", "10uF", "3V3", "GND", "Bypass", bypass=True)
+    c.part(
+        "Y1",
+        "8MHz crystal",
+        "CRYSTAL-SMD-4P-5032",
+        "crystal",
+        clock,
+        (5.6, 4, 1.2),
+        "1=OSC_IN 2=GND 3=OSC_OUT 4=GND",
+        value="8MHz",
+    )
+    c.cap("C10", "18pF", "OSC_IN", "GND", clock)
+    c.cap("C11", "18pF", "OSC_OUT", "GND", clock)
+    c.resistor("R4", "10k", "3V3", "NRST", debug)
+    c.resistor("R5", "10k", "BOOT0", "GND", debug)
+    c.cap("C12", "100nF", "NRST", "GND", debug)
+    c.part(
+        "SW1",
+        "Momentary reset",
+        "SW-SMD-2P-3x4",
+        "button",
+        debug,
+        (5, 3, 2),
+        "1=NRST 2=GND",
+        value="RESET",
+    )
+    c.part(
+        "J2",
+        "SWD header",
+        "HDR-1x5",
+        "connector",
+        debug,
+        (12.7, 2.54, 8.5),
+        "1=3V3 2=SWDIO 3=SWCLK 4=NRST 5=GND",
+        edge_preference="right",
+        value="SWD",
+    )
+    for part in c.parts:
+        if part.package in {"0603", "0805"}:
+            part.width_mm, part.footprint_depth_mm = (
+                (2.4, 1.2) if part.package == "0603" else (3.5, 1.5)
+            )
+    plan = c.build(name or "STM32F103C8T6-Minimal")
+    plan.metadata["reference_layout"] = "stm32f103"
+    plan.dfm.min_copper_to_edge_mm = 0.35
+    plan.dfm.min_component_clearance_mm = 1.2
+    plan.dfm.min_via_drill_mm = 0.32
+    plan.dfm.min_annular_ring_mm = 0.18
+    return plan
 
 
 def controller(name, *, buck=False, esp=False, test_out=None):
@@ -285,18 +390,16 @@ def controller(name, *, buck=False, esp=False, test_out=None):
             "1:BOOT0=GND 2:PF0=XI 3:PF1=XO 4:NRST=RST 5:VDDA=3V3 15:VSS=GND "
             "16:VDD=3V3 17:PA9=SCL 18:PA10=SDA 19:PA13=SWD 20:PA14=CLK",
         )
+        wiring = {p.name: p.net for p in c.parts[-1].pins}
         if test_out is not None:
-            from ..firmware.part_db import PINS
-
-            # Preserve physical pad order, including free pins, across both board revisions.
             if test_out not in ("PA5", "PA6"):
                 raise ValueError("The test board supports PA5 or PA6")
-            wiring = {p.name: p.net for p in c.parts[-1].pins}
             wiring[test_out] = "TEST_OUT"
-            c.parts[-1].pins = [
-                PinDef(number=str(p.pin_number), name=p.port_pin, net=wiring.get(p.port_pin))
-                for p in PINS
-            ]
+        c.parts[-1].pins = [
+            PinDef(number=str(i), name=label, net=wiring.get(label))
+            for i, label in enumerate(F030.names, 1)
+        ]
+        if test_out is not None:
             c.part("TP1", "Test point", "TP-1MM", "other", io, (1.5, 1.5, 0), "1=TEST_OUT")
         c.part("Y1", "8MHz crystal", "3225", "crystal", cpu, (3.2, 2.5, 0.8), "1=XI 2=XO")
         c.cap("C3", "18pF", "XI", "GND", cpu)

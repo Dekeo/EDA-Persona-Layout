@@ -1,5 +1,6 @@
 """Mechanical dimensions are millimetres in the board's Y-up coordinate frame."""
 
+from math import cos, sin, tau
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -44,12 +45,34 @@ class MountingKeepoutConstraint(Model):
     corner_hint: Literal["tl", "tr", "bl", "br", "auto"] = "auto"
 
 
+def ring_offsets(count, radius):
+    """Clockwise, starting half a pitch to the left of twelve o'clock."""
+    for i in range(count):
+        angle = (i - 0.5) * tau / count
+        yield radius * sin(angle), radius * cos(angle)
+
+
 class UserFacingGroupConstraint(Model):
     name: str = "top_panel_ui"
     designators: list[str] = Field(default_factory=list)
-    align_axis: Literal["horizontal", "vertical"] = "horizontal"
+    align_axis: Literal["horizontal", "vertical", "radial"] = "horizontal"
     preferred_zone: Literal["top_edge", "bottom_edge", "front_center"] = "top_edge"
     min_pitch_mm: Distance = 5
+    center_designator: str | None = None
+    radius_mm: Positive | None = None
+
+    @model_validator(mode="after")
+    def check_ring(self):
+        if self.align_axis == "radial" and (
+            not self.center_designator
+            or not self.radius_mm
+            or len(self.designators) < 3
+            or self.center_designator in self.designators
+        ):
+            raise ValueError(
+                "A radial group needs a separate center, a radius and at least three members"
+            )
+        return self
 
 
 class HeightKeepoutZone(Model):

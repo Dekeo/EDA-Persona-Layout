@@ -9,7 +9,7 @@ from typing import Literal
 
 from ..core.models import BBox, CircuitDesign, Model, Point2D
 from ..core.units import oriented_offset, pcb_mil_to_mm
-from .constraints import PlacementConstraintSet
+from .constraints import PlacementConstraintSet, ring_offsets
 from .extractor import ConstraintExtractor
 
 EPS = 1e-7
@@ -152,7 +152,7 @@ def plug_fits(box, rule, board, neighbors, clearance):
 
 
 def evaluate_layout(
-    design: CircuitDesign, constraints: PlacementConstraintSet
+    design: CircuitDesign, constraints: PlacementConstraintSet, *, mouths=None
 ) -> LayoutMetricsReport:
     parts = {c.designator: c for c in design.components}
     boxes = {r: c.pcb_bbox() for r, c in parts.items()}
@@ -299,6 +299,23 @@ def evaluate_layout(
                 )
     used = set()
     edge_ok = 0
+    plug_boxes = boxes.copy()
+    for ref, mouth in (mouths or {}).items():
+        if ref not in edges or ref not in parts:
+            continue
+        part, box = parts[ref], boxes[ref]
+        dx, dy = oriented_offset(-mouth.reach, mouth.offset, part.pcb_rotation, part.layer)
+        half = mouth.width / 2
+        if edges[ref].edge in ("left", "right"):
+            along_center = part.pcb_pos.y + dy
+            plug_boxes[ref] = box.model_copy(
+                update={"min_y": along_center - half, "max_y": along_center + half}
+            )
+        else:
+            along_center = part.pcb_pos.x + dx
+            plug_boxes[ref] = box.model_copy(
+                update={"min_x": along_center - half, "max_x": along_center + half}
+            )
     for r, rule in edges.items():
         if r not in parts:
             continue
@@ -316,10 +333,10 @@ def evaluate_layout(
             else gaps[rule.edge] <= min(gaps.values()) + EPS
         )
         oriented = abs((parts[r].pcb_rotation - rule.expected_rotation + 180) % 360 - 180) <= EPS
-        neighbors = [(boxes[s], e) for s, e in edges.items() if s != r and s in parts]
-        fits = plug_fits(boxes[r], rule, board, neighbors, clearance)
+        neighbors = [(plug_boxes[s], e) for s, e in edges.items() if s != r and s in parts]
+        fits = plug_fits(plug_boxes[r], rule, board, neighbors, clearance)
         if fits and rule.plug_clearance_mm:
-            envelope = plug_envelope(boxes[r], rule)
+            envelope = plug_envelope(plug_boxes[r], rule)
             fits = not any(
                 envelope.intersects(b, -EPS)
                 for s, b in boxes.items()
@@ -376,6 +393,27 @@ def evaluate_layout(
         ui = [parts[r] for r in group.designators if r in parts]
         if any(c.layer != "top" for c in ui):
             flag("ui_layer", "P1", group.designators, "Panel controls must face the lid")
+        if group.align_axis == "radial":
+            center = parts.get(group.center_designator)
+            if (
+                not center
+                or len(ui) != len(group.designators)
+                or any(
+                    hypot(a.pcb_pos.x - b.pcb_pos.x, a.pcb_pos.y - b.pcb_pos.y)
+                    < group.min_pitch_mm - EPS
+                    for a, b in combinations(ui, 2)
+                )
+                or any(
+                    max(
+                        abs(c.pcb_pos.x - center.pcb_pos.x - dx),
+                        abs(c.pcb_pos.y - center.pcb_pos.y - dy),
+                    )
+                    > POSITION_TOLERANCE_MM
+                    for c, (dx, dy) in zip(ui, ring_offsets(len(ui), group.radius_mm))
+                )
+            ):
+                flag("ui_alignment", "P1", group.designators, "Radial alignment/pitch")
+            continue
         for a, b in combinations(ui, 2):
             dx, dy = abs(a.pcb_pos.x - b.pcb_pos.x), abs(a.pcb_pos.y - b.pcb_pos.y)
             pitch, offset = (dx, dy) if group.align_axis == "horizontal" else (dy, dx)

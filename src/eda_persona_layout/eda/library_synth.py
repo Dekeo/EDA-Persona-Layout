@@ -6,6 +6,8 @@ from collections import defaultdict
 
 from ..core.units import mm_to_pcb_mil
 from .eprj3_stream import _document, _Editor, compact
+from .package_geometry import header_length, package_pads
+from .schematic_symbols import pin_text, symbol_drawing, symbol_pins
 
 
 def abstract_pins(numbers):
@@ -24,7 +26,7 @@ def _attr(editor, parent, key, value, **fields):
     )
 
 
-def _symbol(title, names, prefix, frame=False):
+def _symbol(title, names, prefix, frame=False, *, kind=None):
     block = _document("SYMBOL")
     ed = _Editor(block)
     ed.add(
@@ -33,11 +35,46 @@ def _symbol(title, names, prefix, frame=False):
         "META",
     )
     ed.add("CANVAS", {"originX": 0, "originY": 0, "yAxisDirection": "up"}, "CANVAS")
-    pins = abstract_pins(names)
+    pins = symbol_pins(kind, names) if kind else abstract_pins(names)
     height = max([15] + [round(abs(y) / 0.254) + 5 for _, y, _, _ in pins.values()])
     box = [0, 0, 1170, 825] if frame else [-20, -height, 20, height]
+    if kind:
+        (w, h), paths, lettering = symbol_drawing(kind)
+        box = [-w, -h, w, h]
     part = ed.add("PART", {"title": title, "BBOX": box}, "pid8a0e77bacb214e")
-    for x, y, r, t in [box, [465, 5, 1165, 190]] if frame else [box]:
+    if kind:
+        for path in paths:
+            ed.add(
+                "POLY",
+                {
+                    "partId": part,
+                    "points": [{"x": x, "y": y} for x, y in path],
+                    "locked": False,
+                    "zIndex": 0,
+                    "closed": False,
+                    "startShape": None,
+                    "endShape": None,
+                    "strokeColor": "#A43430",
+                    "strokeStyle": "SOLID",
+                    "strokeWidth": 1.2,
+                    "fillColor": None,
+                    "fillStyle": "NONE",
+                },
+            )
+        for x, y, value, size, align in lettering:
+            ed.add(
+                "TEXT",
+                {
+                    "partId": part,
+                    "x": x,
+                    "y": y,
+                    "value": value,
+                    "fontSize": size,
+                    "align": align,
+                    "color": "#343A49",
+                },
+            )
+    for x, y, r, t in [box, [465, 5, 1165, 190]] if frame else [] if kind else [box]:
         ed.add(
             "RECT",
             {
@@ -51,15 +88,16 @@ def _symbol(title, names, prefix, frame=False):
                 "yAxisDirection": "up",
             },
         )
-    for number, (x, y, side, _) in pins.items():
+    for number, (x, y, dx, dy) in pins.items():
+        x, y = round(x / 0.254), round(y / 0.254)
         pin = ed.add(
             "PIN",
             {
                 "partId": part,
-                "x": round(x / 0.254),
-                "y": round(y / 0.254),
+                "x": x,
+                "y": y,
                 "length": 10,
-                "rotation": 0 if side < 0 else 180,
+                "rotation": {(-1, 0): 0, (1, 0): 180, (0, 1): 270, (0, -1): 90}[dx, dy],
                 "locked": False,
                 "zIndex": 1,
                 "display": True,
@@ -68,8 +106,23 @@ def _symbol(title, names, prefix, frame=False):
                 "yAxisDirection": "up",
             },
         )
-        for key, value in (("Pin Name", names[number]), ("Pin Number", number), ("Pin Type", "")):
-            _attr(ed, pin, key, value, partId=part)
+        labels = pin_text(kind, number, names[number], x, y, dx, dy)
+        for i, (key, value) in enumerate(
+            (("Pin Name", names[number]), ("Pin Number", number), ("Pin Type", ""))
+        ):
+            fields = {}
+            index = i - 1 if len(labels) == 1 else i
+            if 0 <= index < len(labels):
+                tx, ty, _, size, align = labels[index]
+                fields = {
+                    "x": tx,
+                    "y": ty,
+                    "fontSize": size,
+                    "align": align,
+                    "valueVisible": True,
+                    "color": "#343A49",
+                }
+            _attr(ed, pin, key, value, partId=part, **fields)
     if not frame:
         _attr(ed, part, "Name", title, partId=part)
         _attr(ed, part, "Designator", prefix, partId=part)
@@ -92,6 +145,15 @@ def _device(title, symbol, fields):
 
 
 def _pad_geometry(c, numbers, edge_mm):
+    geometry = package_pads(c)
+    if geometry and geometry.keys() == set(numbers):
+        for num, dimensions in geometry.items():
+            yield num, *map(mm_to_pcb_mil, dimensions)
+        if c.package == "TYPE-C-SMD_TYPE-C-6P_1":
+            for x in (-4.32, 4.32):
+                for y in (-0.8, 3.0):
+                    yield "7", *map(mm_to_pcb_mil, (x, y, 1.1, 1.9, 0.6))
+        return
     w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
     mounting = c.role == "mounting_hole"
     connector = c.role == "connector"
@@ -147,10 +209,8 @@ def offline_routing_pads(design):
         names = dict.fromkeys([p.number for p in c.pins] + list(nets[c.designator]))
         for num, x, y, w, h, drill in _pad_geometry(c, names, design.dfm.min_copper_to_edge_mm):
             dx, dy = oriented_offset(pcb_mil_to_mm(x), pcb_mil_to_mm(y), c.pcb_rotation, c.layer)
-            if c.pcb_rotation in (90, 270):
-                w, h = h, w
             pads.append(
-                Pad(
+                Pad.from_footprint(
                     c.designator,
                     num,
                     nets[c.designator].get(num),
@@ -158,6 +218,7 @@ def offline_routing_pads(design):
                     pcb_mil_to_mm(w),
                     pcb_mil_to_mm(h),
                     (1, 2) if drill else (1 if c.layer == "top" else 2,),
+                    c.pcb_rotation,
                 )
             )
     return pads
@@ -175,6 +236,7 @@ def _footprint(c, numbers, prefix, edge_mm):
     mounting = c.role == "mounting_hole"
     w, h = map(mm_to_pcb_mil, (c.width_mm, c.footprint_depth_mm))
     for i, (num, x, y, pw, ph, drill) in enumerate(_pad_geometry(c, numbers, edge_mm)):
+        slot = c.package == "TYPE-C-SMD_TYPE-C-6P_1" and num == "7"
         ed.add(
             "PAD",
             dict(
@@ -185,9 +247,13 @@ def _footprint(c, numbers, prefix, edge_mm):
                 centerX=x,
                 centerY=y,
                 padAngle=0,
-                hole={"holeType": "ROUND", "width": drill, "height": drill} if drill else None,
+                hole={"holeType": "SLOT", "width": mm_to_pcb_mil(1.3), "height": drill}
+                if slot
+                else {"holeType": "ROUND", "width": drill, "height": drill}
+                if drill
+                else None,
                 defaultPad={
-                    "padType": "ELLIPSE" if drill else "RECT",
+                    "padType": "OVAL" if slot else "ELLIPSE" if drill else "RECT",
                     "width": pw,
                     "height": ph,
                     "radius": 0,
@@ -195,7 +261,7 @@ def _footprint(c, numbers, prefix, edge_mm):
                 specialPad=[],
                 padOffsetX=0,
                 padOffsetY=0,
-                relativeAngle=0,
+                relativeAngle=90 if slot else 0,
                 plated=not mounting,
                 padType="NORMAL",
                 locked=False,
@@ -228,17 +294,70 @@ def _footprint(c, numbers, prefix, edge_mm):
             },
         )
     if numbers and not mounting:
+        marker = (-x, y + 4)
+        if header_length(c):
+            marker = (-x + 6, y - 6)
+        elif c.role == "mcu" and package_pads(c):
+            px, py, *_ = package_pads(c)["1"]
+            marker = (
+                (mm_to_pcb_mil(px), mm_to_pcb_mil(py + 1.2))
+                if py < 0
+                else (mm_to_pcb_mil(px + 1.2), mm_to_pcb_mil(py))
+            )
         ed.add(
             "POLY",
-            {"layerId": 3, "width": 2, "path": ["CIRCLE", -x, y + 4, 2, 1], "polyType": "NORMAL"},
+            {"layerId": 3, "width": 2, "path": ["CIRCLE", *marker, 2, 1], "polyType": "NORMAL"},
         )
     _attr(ed, "", "Designator", prefix)
     _attr(ed, "", "Footprint", c.package)
     return block
 
 
-def _frame(docs, sch):
+def _frame(docs, sch, design):
     frame, part = _symbol("Drawing-Symbol_A4", {}, "", frame=True)
+    if design.metadata.get("sch_symbols"):
+        # The title belongs to the A4 frame itself. No sheet items in the reserved area.
+        ed = _Editor(frame)
+        layout = design.metadata.get("reference_layout")
+        timer = layout in ("breath555", "breath555_ring")
+        rows = [
+            (490, 155, design.project_name[:24], 23),
+            (490, 122, "锂电池供电 · 呼吸灯原理图" if timer else design.schematic_title, 13),
+        ]
+        array = layout == "breath555_ring"
+        for i, (key, value) in enumerate(
+            (
+                ("充电输入", "USB Type-C"),
+                ("充电管理", "TP4056"),
+                ("呼吸控制", "TLC555"),
+                ("发光单元", "8 × LED" if array else "1 × LED"),
+                ("图幅", "A4   /   01"),
+            )
+            if timer
+            else (
+                ("板框 mm", f"{design.board.width_mm:g} × {design.board.height_mm:g}"),
+                ("器件", str(len(design.components))),
+                ("网络", str(len(design.nets))),
+                ("图页", design.sheet_title[:12]),
+                ("图幅", "A4   /   01"),
+            )
+        ):
+            x = 490 + 138 * i
+            rows.extend([(x, 74, key, 11), (x, 42, value, 15)])
+        for x, y, value, size in rows:
+            ed.add(
+                "TEXT",
+                {
+                    "partId": part,
+                    "x": x,
+                    "y": y,
+                    "value": value,
+                    "fontSize": size,
+                    "align": "LEFT_MIDDLE",
+                    "fontWeight": size > 13,
+                    "color": "#173D74" if size > 13 else "#566276",
+                },
+            )
     device = _device("Drawing-Symbol_A4", frame, {})
     docs["SCH_PAGE"][-1:-1] = [frame, device]
     uid = sch.add(
@@ -331,7 +450,7 @@ def _layers(pcb):
 
 def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
     if fresh:
-        _frame(docs, sch)
+        _frame(docs, sch, design)
         _layers(pcb)
     schematic = dict(sch.block.active("COMPONENT"))
     placed = dict(pcb.block.active("COMPONENT"))
@@ -372,6 +491,7 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
         for num in nodes[ref]:
             names.setdefault(num, num)
         prefix = re.sub(r"\d+$", "", ref) + "?"
+        kind = design.metadata.get("sch_symbols", {}).get(ref)
         signature = (
             c.name,
             c.package,
@@ -382,11 +502,13 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
             prefix,
         )
         edge_mm = design.dfm.min_copper_to_edge_mm
+        if kind:
+            signature += (kind,)
         if c.role == "connector":
             signature += (edge_mm,)
         key = hashlib.sha256(compact(signature).encode()).hexdigest()
         if key not in cache:
-            symbol, part = _symbol(c.name, names, prefix)
+            symbol, part = _symbol(c.name, names, prefix, kind=kind)
             footprint = _footprint(c, names, prefix, edge_mm)
             device = _device(
                 c.name,
@@ -420,6 +542,11 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
             occupied.add(unique)
         _attr(sch, sid, "Unique ID", unique)
         placed[pid]["attrs"].update({"Unique ID": unique, "Footprint": footprint.uuid})
+        if fresh and (
+            design.metadata.get("reference_layout") or design.metadata.get("mcu_breakout")
+        ):
+            # Single-sheet IDs as emitted by Import Changes for our gge<n> instances.
+            placed[pid]["attrs"]["Channel ID"] = f"$1I{serial}"
         placed[pid].update(
             pinSwap=False,
             pinSwapInfo={

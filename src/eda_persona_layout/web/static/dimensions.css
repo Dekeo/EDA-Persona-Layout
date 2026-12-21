@@ -1,0 +1,20 @@
+.bf-dimensions { width:min(900px,96vw); max-height:92dvh; max-width:96vw; color:#193847; border:1px solid #c8d7dc; border-radius:12px; padding:20px 24px; background:white; box-shadow:0 14px 58px #0e24323b }
+.bf-dimensions::backdrop { background:#09263580 }
+.bf-dimensions .sheet-actions,.bf-dimensions .sheet-filters { display:flex; gap:12px; align-items:center; justify-content:space-between }
+.bf-dimensions h2 { font-size:19px; margin:0 }
+.bf-dimensions p,.bf-dimensions .sheet-filters { color:#516973; font-size:13px; margin:8px 0 }
+.bf-dimensions .sheet-filters { flex-wrap:wrap; margin:16px 0 }
+.bf-dimensions input[type=search] { width:auto; flex:1; min-width:165px; font-size:14px }
+.bf-dimensions button { font-size:13px; padding:6px 11px; font-variant-numeric:tabular-nums }
+.bf-dimensions .sheet-scroll { max-height:56dvh; height:440px; overflow:auto; border:1px solid #d8e4e7; border-radius:7px; scrollbar-width:thin }
+.bf-dimensions table { width:100%; min-width:610px; border-collapse:separate; border-spacing:0; margin:0; text-align:left; line-height:1.45 }
+.bf-dimensions td,.bf-dimensions th { padding:9px 12px; font-size:13px; border-bottom:1px solid #dbe6e8; vertical-align:middle; overflow-wrap:anywhere }
+.bf-dimensions td:last-child,.bf-dimensions th:last-child { text-align:center; width:88px }
+.bf-dimensions th { background:#e9f1f2; font-weight:600; position:sticky; top:0; z-index:1 }
+.bf-dimensions td:first-child { width:110px }
+.bf-dimensions td button { padding:2px 7px; white-space:normal; color:#066865; background:#f0f9f8; border-color:#b2d2d0 }
+.bf-dimensions td:nth-child(3) { font-weight:600; font-variant-numeric:tabular-nums }
+.bf-dimensions tr:hover td { background:#f6fafa }
+.bf-dimensions .sheet-empty { padding:10px 14px }
+.bf-dimensions .sheet-pending { color:#89410b; background:#fff2dc; border-radius:4px; padding:3px 6px; font-size:12px }
+@media(max-width:680px) { .bf-dimensions { padding:14px } }

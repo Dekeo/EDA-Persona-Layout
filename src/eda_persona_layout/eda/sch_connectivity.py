@@ -61,9 +61,10 @@ def global_name(attrs, title):
     return None
 
 
-def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
+def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=(), issues=None):
     """Join endpoints, pin contacts and explicit junctions, never bare X crossings."""
     parent = {}
+    strict = issues is not None
 
     def xy(x, y):
         p = round(x, 6), round(y, 6)
@@ -83,6 +84,7 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
         return Point2D(x=p[0], y=p[1])
 
     contacts = {}
+    occupied = {}
     for c in components:
         # Pin vectors in the Y-up library stream turn with the file angle.
         angle = radians(api_angle_to_file_angle(c.sch_rotation))
@@ -96,6 +98,13 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
                 c.sch_pos.x + x * cos(angle) - y * sin(angle),
                 c.sch_pos.y + x * sin(angle) + y * cos(angle),
             )
+            if strict:
+                point = contacts[c.designator, number]
+                if point in occupied:
+                    raise Eprj3FormatError(
+                        f"{c.designator}.{number} 与 {occupied[point]} 的原理图引脚重叠"
+                    )
+                occupied[point] = f"{c.designator}.{number}"
 
     def location(b):
         return xy(sch_unit_to_mm(b["x"]), sch_unit_to_mm(b["y"]))
@@ -104,9 +113,11 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
         location(junction)
     names = defaultdict(set)
     labels = []
+    visible = []
     for body, name in ports:
         p = location(body)
         names[p].add(name)
+        visible.append((None, name, p))
         labels.append(
             NetLabel(
                 net_name=name,
@@ -118,6 +129,7 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
     groups = dict(sheet.active("WIRE"))
     lines = []
     anchors = defaultdict(list)
+    per_group = defaultdict(list)
     for _, b in sheet.active("LINE"):
         group = b.get("lineGroup")
         if group not in groups:
@@ -128,6 +140,8 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
         join(a, z)
         lines.append((a, z))
         anchors[group].append(a)
+        if strict:
+            per_group[group].append((a, z))
     for _, attr in sheet.active("ATTR"):
         name = attr.get("value")
         if attr.get("key") not in LABEL_KEYS or not name:
@@ -141,6 +155,11 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
         elif located:
             names[location(attr)].add(name)
         if located and attr.get("valueVisible"):
+            if strict:
+                # A printed wire attribute is not a physical junction. Adding
+                # its coordinates to parent would join unrelated X crossings.
+                point = tuple(round(sch_unit_to_mm(attr[k]), 6) for k in ("x", "y"))
+                visible.append((group if group in groups else None, name, point))
             labels.append(
                 NetLabel(
                     net_name=name,
@@ -168,12 +187,19 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
     for pin, p in contacts.items():
         nodes[find(p)].append(pin)
     wired = {find(a) for a, _ in lines}
+    if strict:
+        issues.extend(_wire_issues(groups, per_group, visible, named, wired, nodes, find))
     actual = {}
     nets = defaultdict(list)
     reserved = set().union(*named.values())
     for root in sorted(nodes.keys() | wired):
         pins = sorted(nodes[root])
         if len(named[root]) > 1:
+            if strict:
+                pins_text = "、".join(f"{ref}.{pin}" for ref, pin in pins)
+                raise Eprj3FormatError(
+                    f"原理图网络名称冲突 {sorted(named[root])}，关联引脚 {pins_text}"
+                )
             raise Eprj3FormatError(f"Conflicting names at {root}: {sorted(named[root])}")
         if named[root]:
             name = next(iter(named[root]))
@@ -198,3 +224,39 @@ def trace_sheet(sheet, components, geometry, ports, anonymous, *, mirrored=()):
         [WireSegment(net_name=actual.get(find(a), ""), start=pos(a), end=pos(b)) for a, b in lines],
         labels,
     )
+
+
+def _wire_issues(groups, segments, visible, named, wired, nodes, find):
+    def contains(a, b, point):
+        x, y = point
+        return (
+            min(a[0], b[0]) <= x <= max(a[0], b[0])
+            and min(a[1], b[1]) <= y <= max(a[1], b[1])
+            and abs((x - a[0]) * (b[1] - a[1]) - (y - a[1]) * (b[0] - a[0])) < 1e-6
+        )
+
+    for group in groups:
+        if not segments[group]:
+            yield f"原理图导线 {group} 没有可核对的线段"
+        elif len({find(a) for a, _ in segments[group]}) > 1:
+            yield f"原理图同一导线 {group} 存在断开的线段"
+    shown = defaultdict(set)
+    for group, name, point in visible:
+        if group is None:
+            shown[name].add(find(point))
+        elif anchor := next((a for a, b in segments[group] if contains(a, b, point)), None):
+            shown[name].add(find(anchor))
+        else:
+            yield f"网络标注 {name} 偏离原导线 {point}"
+    # A hidden name on one isolated stub cannot name separate wire islands.
+    named_groups = defaultdict(set)
+    for root, net_names in named.items():
+        for name in net_names:
+            named_groups[name].add(root)
+    for name, roots in named_groups.items():
+        if roots - wired:
+            yield f"孤立网络标注 {name}"
+        if len(roots) > 1 and roots - shown[name]:
+            yield f"网络 {name} 的分离导线缺少可见网络标注"
+    if orphan := wired - nodes.keys():
+        yield f"原理图有未接到引脚的独立线组 {min(orphan)}"

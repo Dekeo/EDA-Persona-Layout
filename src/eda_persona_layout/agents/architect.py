@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..core.change_plan import draft_change_plan, header_requested
+from ..core.mcu import F103, chip_in
 from ..core.models import CircuitDesign, ComponentSpec, NetConnection, PinDef, origin
 from ..extensions.skills import collect_active_skill_context
 from ..llm.provider import (
@@ -17,9 +18,10 @@ from ..llm.provider import (
 )
 from ..persona.profile import StyleProfile, list_builtin_profiles
 from ..placement.constraints import EnclosureProfile
+from .breakout import mcu_prompt, prepare_mcu_plan
 from .normalization import normalize_plan
 from .schemas import ArchitecturePlan, DesignBrief
-from .topologies import breathing_light, controller, rc_low_pass
+from .topologies import breathing_light, controller, rc_low_pass, stm32f103
 
 
 class ArchitectureContractError(LLMResponseFormatError):
@@ -288,16 +290,37 @@ class ArchitectAgent:
                 }
             )
             wish = brief.wish_text.lower()
+            reserved = ()
             if current_design is not None:
                 plan = _mock_revision(current_design, instruction, brief.change_plan)
+            elif chip_in(wish) == F103:
+                plan = stm32f103(brief.project_name)
+            elif re.search(r"\bstm32[a-z]\d{3}", wish) and not chip_in(wish):
+                raise ValueError(
+                    "离线参考电路仅支持 STM32F103C8T6 和 STM32F030F4P6，请指定完整型号"
+                )
             elif re.search(r"rc[\s-]*(?:低通|low[\s-]*pass)", wish):
                 plan = rc_low_pass(brief.project_name)
-            elif any(term in wish for term in ("555", "呼吸灯", "充电")):
-                plan = breathing_light(brief.project_name)
+            elif any(term in wish for term in ("555", "呼吸灯", "充电", "八灯环", "8灯环")):
+                ring = bool(
+                    re.search(
+                        r"(?<![\d十])(?:八|8)\s*(?:颗|路|个)?\s*(?:led|灯|呼吸灯)|led\s*ring", wish
+                    )
+                )
+                plan = breathing_light(brief.project_name, ring=ring)
+                plan.metadata["reference_layout"] = "breath555_ring" if ring else "breath555"
+                # The reference library keeps USB copper inside both clients' outline clearance.
+                plan.dfm.min_copper_to_edge_mm = 0.35
+                plan.dfm.min_trace_spacing_mm = 0.26
+                plan.dfm.min_via_drill_mm = 0.32
+                plan.dfm.min_annular_ring_mm = 0.18
             elif any(term in wish for term in ("stm32", "esp32", "最小系统")) and not any(
                 term in wish for term in ("buck", "dc-dc")
             ):
                 test = re.search(r"test_out\s*(?:接|=)\s*(pa[56])\b", wish)
+                if "stm32f030f4p6" in wish and test:
+                    # Keep both alternate pins available for firmware pin-swap revisions.
+                    reserved = ("PA5", "PA6")
                 plan = controller(
                     brief.project_name,
                     esp="esp32" in wish,
@@ -331,6 +354,7 @@ class ArchitectAgent:
                 and current_design is not None
                 and current_design.metadata.get("include_enclosure") is False,
             )
+            prepare_mcu_plan(plan, wish, previous=current_design, reserved=reserved)
             design = plan.to_design()
             emit(
                 {
@@ -404,6 +428,7 @@ class ArchitectAgent:
                     "connector, protection, led, button, sensor, analog, other. "
                     "Specify voltage/source for rails, capacitor polarity and voltage ratings, "
                     "user-facing LEDs, connector edge preferences and unusual dimensions in mm."
+                    + mcu_prompt(brief.wish_text)
                     + mechanical
                 ),
             ),
@@ -482,6 +507,7 @@ class ArchitectAgent:
                     data["project_name"] = brief.project_name
                 plan = ArchitecturePlan.model_validate(data)
                 _normalize_mounting_holes(plan, brief)
+                prepare_mcu_plan(plan, brief.wish_text, previous=current_design)
                 design = plan.to_design()
                 if errors := design.validate_integrity():
                     raise ValueError("; ".join(errors))

@@ -24,8 +24,11 @@ from ..core.units import (
 from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
 from ..eda.eprj3 import Eprj3IO, schematic_library_geometry
 from ..eda.library_synth import abstract_pins
+from ..eda.schematic_symbols import symbol_captions, symbol_pins
 from ..eda.svg_preview import render_schematic_svg
 from .audit import NetlistAuditReport, bind_automatic_names, verify_restyle_independent
+from .breath555 import draw_reference
+from .mcu import draw_mcu, prepare_symbols
 from .profile import StyleProfile
 from .profiler import GROUND, VOLTAGE, is_passive, stage
 
@@ -154,9 +157,21 @@ def _pin_layout(
             missing = set(nodes[c.designator]) - pins.keys()
             if missing:
                 raise ValueError(f"{c.designator}: unresolved symbol pins {sorted(missing)}")
+        elif kind := design.metadata.get("sch_symbols", {}).get(c.designator):
+            pins = symbol_pins(kind, numbers)
+            # Include the actual reference and value text in the packing envelope.
+            # Pin tips alone omit both ends of a tall header or a quad package.
+            if design.metadata.get("mcu_breakout"):
+                caption_y = max(abs(y) for _, y, _ in symbol_captions(kind))
+                extents[c.designator] = (7.62, sch_unit_to_mm(caption_y + 13))
         else:
             # A new abstract symbol has its own schematic geometry, independent of PCB pad offsets.
             pins = abstract_pins(numbers)
+            if design.metadata.get("mcu_breakout") and pins:
+                extents[c.designator] = (
+                    7.62,
+                    max(abs(p[1]) for p in pins.values()) + sch_unit_to_mm(35),
+                )
         result[c.designator] = pins
     return result, extents
 
@@ -396,6 +411,8 @@ def _effective_profile(profile, factor):
 
 def _place(design, profile, geometry, extents, *, native_stubs=False, margin_mm=0):
     _group_general(design)
+    design.metadata.pop("compact_stubs", None)
+    design.metadata.pop("compact_stub_mm", None)
     for factor in (1.0, 0.8, 0.6, 0.4):
         effective = _effective_profile(profile, factor)
         boxes = _pack_sheet(
@@ -404,13 +421,24 @@ def _place(design, profile, geometry, extents, *, native_stubs=False, margin_mm=
         if boxes is not None:
             design.metadata["schematic_spacing_factor"] = factor
             return boxes
-    if not native_stubs and getattr(getattr(design, "_eprj3_source", None), "sheet_path", None):
+    if not native_stubs and (
+        design.metadata.get("sch_symbols")
+        or getattr(getattr(design, "_eprj3_source", None), "sheet_path", None)
+    ):
         for factor in (0.6, 0.45, 0.3, 0.2):
             dense = profile.model_copy(update={"grid_mm": min(profile.grid_mm, 1.27)})
             effective = _effective_profile(dense, factor)
+            if design.metadata.get("mcu_breakout"):
+                # Align packed labels to the same five-unit grid as symbol pins.
+                # Reserve the actual length used later by the wire builder.
+                effective.min_pin_stub_mm = sch_unit_to_mm(
+                    {0.6: 40, 0.45: 35, 0.3: 25, 0.2: 20}[factor]
+                )
             boxes = _pack_sheet(design, effective, geometry, extents, native_stubs=True)
             if boxes:
                 design.metadata.update(schematic_spacing_factor=factor, compact_stubs=True)
+                if design.metadata.get("mcu_breakout"):
+                    design.metadata["compact_stub_mm"] = effective.min_pin_stub_mm
                 return boxes
     raise ValueError("Layout does not fit A4 at the requested grid, pitch and clearances")
 
@@ -500,7 +528,7 @@ def _wire(
             x, y, dx, dy = geometry[ref][number]
             start = _point(c.sch_pos.x + x, c.sch_pos.y + y)
             length = (
-                profile.min_pin_stub_mm
+                design.metadata.get("compact_stub_mm", profile.min_pin_stub_mm)
                 if design.metadata.get("compact_stubs")
                 else _stub_length(net.net_name, profile)
             )
@@ -627,7 +655,8 @@ class SchematicRestyler:
                 for n in source.baseline.nets
                 if (name := previous.get(n.net_name, n.net_name))
             }
-        geometry, extents = _pin_layout(copy)
+        reference = draw_reference(copy, profile) if not mapping else None
+        prepare_symbols(copy)
         for n in copy.nets:
             n.net_name = mapping.get(n.net_name, n.net_name)
         for rail in copy.power_rails:
@@ -647,14 +676,21 @@ class SchematicRestyler:
                     "package": package,
                     "lcsc_part": profile.preferred_lcsc_parts.get(f"{c.value}:{package}"),
                 }
-        boxes = _place(copy, profile, geometry, extents)
-        _wire(
-            copy,
-            _effective_profile(profile, copy.metadata["schematic_spacing_factor"]),
-            geometry,
-            power,
-            extents,
-        )
+        if not reference:
+            reference = draw_mcu(copy, profile)
+        geometry, extents = _pin_layout(copy)
+        if reference:
+            boxes, notes = reference
+        else:
+            boxes = _place(copy, profile, geometry, extents)
+            _wire(
+                copy,
+                _effective_profile(profile, copy.metadata["schematic_spacing_factor"]),
+                geometry,
+                power,
+                extents,
+            )
+            notes = {}
         if errors := verify_pin_connections(copy):
             raise ValueError("; ".join(errors))
         left, top, right, bottom = A4_TITLE_BLOCK_FORBIDDEN
@@ -678,8 +714,7 @@ class SchematicRestyler:
         report = verify_netlist_equivalence(design, copy, mapping)
         if not report.is_equivalent:
             raise ValueError("; ".join(report.diff_errors))
-        notes = {}
-        if profile.add_module_notes:
+        if profile.add_module_notes and not reference:
             for module in boxes:
                 components = [c for c in copy.components if c.module == module]
                 notes[module] = ", ".join(dict.fromkeys(c.role for c in components))

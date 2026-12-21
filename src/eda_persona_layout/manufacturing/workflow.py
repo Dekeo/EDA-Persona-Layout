@@ -144,7 +144,7 @@ def _inputs(folder, rev):
     files = read_revision_files(folder, rev or 1, direct=True)
     if rev is not None and rev != files.rev:
         raise RevisionError("revision_mismatch", "版本记录与请求不符")
-    inputs = files.load()
+    inputs = files.load(for_manufacturing=True)
     if not inputs.design:
         raise RevisionError("missing_design", "本版没有可核查的设计")
     return files, inputs

@@ -137,6 +137,17 @@ def discover_lceda_editions() -> dict[str, str | None]:
     }
 
 
+def international_fallback(executable: str) -> str | None:
+    """Only auto-selected mainland commands may fall back, before opening a session."""
+    if Path(executable).stem.lower() != "lceda-pro":
+        return None
+    override = os.environ.get("LCEDA_PRO_PATH")
+    if override and Path(override).is_file():
+        return None
+    other = discover_lceda_executable("international")
+    return other if other and Path(other).resolve() != Path(executable).resolve() else None
+
+
 def require_closed_in_editors(project_dir: Path, preferred: str | None = None) -> None:
     """Check every detected edition before publishing over an existing project."""
     clients = [preferred, *discover_lceda_editions().values()]
@@ -181,10 +192,15 @@ class CliExecResult:
         return [problem for problem in problems if isinstance(problem, dict)]
 
 
+class ClientUnavailable(ValueError):
+    """A client could not start or communicate, independent of circuit validation."""
+
+
 class LcedaCliBridge:
     def __init__(
         self, executable: str | None = None, dry_run: bool = True, session_id: str | None = None
     ) -> None:
+        self.auto_select = not executable and not dry_run and not session_id
         self.executable = executable or (not dry_run and discover_lceda_executable()) or "lceda-pro"
         self.edition = client_edition(self.executable)
         self.dry_run = dry_run
@@ -195,7 +211,9 @@ class LcedaCliBridge:
     def _value(result: CliExecResult):
         envelope = getattr(result, "parsed_json", None)
         if envelope is None:
-            raise ValueError(getattr(result, "stderr", "") or "CLI returned no JSON envelope")
+            raise ClientUnavailable(
+                getattr(result, "stderr", "") or "CLI returned no JSON envelope"
+            )
         if not result.ok or envelope.get("ok") is not True or "value" not in envelope:
             reason = envelope.get("error") or result.stderr or "Invalid CLI response"
             raise ValueError(f"{result.command[1]}: {reason}")
@@ -203,7 +221,12 @@ class LcedaCliBridge:
 
     @contextmanager
     def headless(self, index: Path):
-        opened = self._value(self.run_command(self.build_open_project_cmd(index, headless=True)))
+        try:
+            opened = self._value(
+                self.run_command(self.build_open_project_cmd(index, headless=True))
+            )
+        except ValueError as exc:
+            raise ClientUnavailable(str(exc)) from exc
         session = opened["sessionId"]
         try:
             yield LcedaCliBridge(self.executable, dry_run=False, session_id=session)
@@ -265,7 +288,16 @@ class LcedaCliBridge:
         )
         if not sources:
             raise ValueError(f"No EDA source streams in {project_dir}")
-        return [(p, self.validate_file_official(p)) for p in sources]
+        first = self.validate_file_official(sources[0])
+        # Never turn a genuine validation error into a pass by trying another schema.
+        if (
+            self.auto_select
+            and first.returncode
+            and first.parsed_json is None
+            and (other := international_fallback(self.executable))
+        ):
+            return LcedaCliBridge(other, dry_run=False).validate_project_official(project_dir)
+        return [(sources[0], first), *((p, self.validate_file_official(p)) for p in sources[1:])]
 
     def build_session_list_cmd(self) -> list[str]:
         return [self.executable, "session", "list"]

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import ZipFile, is_zipfile
 
+from ..core.mcu import pin_matches, pinout
 from ..core.models import NetLabel, Point2D, WireSegment
 from ..core.revision_meta import read_revision_meta, sha256
 from ..core.units import (
@@ -27,7 +28,8 @@ from ..placement.autorouter import Pad, repair_connections, route_board
 from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .cli_bridge import LcedaCliBridge, discover_lceda_executable
-from .eprj3 import EXT, Eprj3IO, publish_files
+from .eprj3 import EXT, Eprj3IO, _outline_path, publish_files
+from .eprj3 import saved_copper as _saved_copper
 from .eprj3_stream import parse_document_blocks, serialize_document_blocks
 from .lcsc_resolver import resolve_parts
 
@@ -88,7 +90,15 @@ def export_schematic_pins(index: Path, bridge: LcedaCliBridge):
     return result
 
 
+def _native_stub_units(profile, spacing_factor):
+    """Keep wire tips on the schematic grid within the space reserved by the packer."""
+    cells = profile.min_pin_stub_mm * spacing_factor / profile.grid_mm
+    return mm_to_sch_unit(max(1, math.floor(cells + 1e-9)) * profile.grid_mm)
+
+
 def _schematic_input(design, profile, parts, session):
+    # Native symbols supply their own body graphics and pin geometry.
+    design.metadata.pop("sch_symbols", None)
     symbols = {p.symbol_uuid: p.library_uuid for p in parts.values()}
     symbols = session.invoke(
         """
@@ -111,8 +121,22 @@ def _schematic_input(design, profile, parts, session):
         if ref not in parts:
             continue
         symbol = symbols[parts[ref].symbol_uuid]
+        if c.role == "mcu":
+            physical = {str(p["pinNumber"]) for p in symbol["pins"]}
+            declared = {p.number for p in c.pins}
+            if physical != declared:
+                raise ValueError(
+                    f"{ref}: MCU library pins differ from plan {sorted(physical ^ declared)}"
+                )
+            if part := pinout(c):
+                for p in symbol["pins"]:
+                    number = str(p["pinNumber"])
+                    if not pin_matches(part, number, p["pinName"]):
+                        raise ValueError(
+                            f"{ref}.{number}: expected {part.name(number)}, got {p['pinName']}"
+                        )
         for pin in symbol["pins"]:
-            number = pin["pinNumber"]
+            number = str(pin["pinNumber"])
             if pin["side"] not in directions:
                 if (ref, number) in nets:
                     raise ValueError(f"{ref}.{number}: unknown pin direction")
@@ -163,12 +187,7 @@ def _schematic_input(design, profile, parts, session):
                 "x": mm_to_sch_unit(c.sch_pos.x),
                 "y": mm_to_sch_unit(c.sch_pos.y),
                 "rotation": c.sch_rotation,
-                "stub": mm_to_sch_unit(
-                    max(
-                        profile.grid_mm,
-                        profile.min_pin_stub_mm * design.metadata["schematic_spacing_factor"],
-                    )
-                ),
+                "stub": _native_stub_units(profile, design.metadata["schematic_spacing_factor"]),
                 "terminals": terminals,
             }
         )
@@ -216,8 +235,6 @@ def _schematic_input(design, profile, parts, session):
 
 
 def _placement_input(design, imported, project_id):
-    board = design.board.bbox()
-    x, y, w, h = map(mm_to_pcb_mil, (board.min_x, board.max_y, board.width, board.height))
     parts, holes = [], []
     for c in design.components:
         px, py = map(mm_to_pcb_mil, (c.pcb_pos.x, c.pcb_pos.y))
@@ -256,7 +273,7 @@ def _placement_input(design, imported, project_id):
         "parts": parts,
         "holes": holes,
         "projectId": project_id,
-        "outline": ["R", x, y, w, h, 0, min(mm_to_pcb_mil(1), w / 4, h / 4)],
+        "outline": _outline_path(design.board, rounded=True),
     }
 
 
@@ -339,6 +356,20 @@ def _seed_catalog(index, catalog):
         ).encode()
     )
     return devices, flags
+
+
+def _drill_obstacles(component, origin, imported, drill_regions):
+    """Project-local footprint IDs can differ from the supplier's after importChanges."""
+    for path in drill_regions[imported["footprintUuid"]]:
+        if path[:1] == ["CIRCLE"]:
+            sx, sy, radius = path[1:4]
+            dx, dy = oriented_offset(sx, sy, component.pcb_rotation, component.layer)
+            center = (pcb_mil_to_mm(origin["x"] + dx), pcb_mil_to_mm(origin["y"] + dy))
+            drill = 2 * pcb_mil_to_mm(radius)
+            size = drill + 2 * 0.16
+            yield Pad(
+                component.designator, "", None, center, size, size, (1, 2), drill_diameter=drill
+            )
 
 
 def _connection_targets(report, pads, route):
@@ -432,6 +463,7 @@ def _write_routes(session, placement, design, pads, route, on_progress):
         replace = {"layers": actual["pour_layers"]}
     actual["connection_repairs"] = history
     placement["silk"] = plan_silkscreen(design, pads, route.vias)
+    design.metadata["silkscreen"] = placement["silk"]
     finish = session.invoke(_script("finish_pcb"), placement, timeout=120)
     actual["pcb_warnings"].extend(finish["pcb_warnings"])
     actual["silkscreen"] = finish["silkscreen"]
@@ -560,8 +592,6 @@ class NativeLcedaBuilder:
                     dx, dy = oriented_offset(pad["x"], pad["y"], c.pcb_rotation, c.layer)
                     box = pad["bbox"]
                     w, h = box["maxX"] - box["minX"], box["maxY"] - box["minY"]
-                    if c.pcb_rotation in (90, 270):
-                        w, h = h, w
                     layers = set(pad["layerIds"])
                     sides = (
                         (1, 2)
@@ -569,7 +599,7 @@ class NativeLcedaBuilder:
                         else (3 - origin["layer"] if 2 in layers else origin["layer"],)
                     )
                     pads.append(
-                        Pad(
+                        Pad.from_footprint(
                             c.designator,
                             pad["number"],
                             imported[c.designator]["nets"].get(pad["number"]),
@@ -577,15 +607,10 @@ class NativeLcedaBuilder:
                             pcb_mil_to_mm(w),
                             pcb_mil_to_mm(h),
                             sides,
+                            c.pcb_rotation,
                         )
                     )
-                for path in drill_regions.get(parts[c.designator].footprint_uuid, []):
-                    if path[:1] == ["CIRCLE"]:
-                        sx, sy, radius = path[1:4]
-                        dx, dy = oriented_offset(sx, sy, c.pcb_rotation, c.layer)
-                        center = (pcb_mil_to_mm(origin["x"] + dx), pcb_mil_to_mm(origin["y"] + dy))
-                        size = 2 * (pcb_mil_to_mm(radius) + 0.16)
-                        pads.append(Pad(c.designator, "", None, center, size, size, (1, 2)))
+                pads.extend(_drill_obstacles(c, origin, imported[c.designator], drill_regions))
             on_progress("正在按真实焊盘进行双层网格布线并重建 GND 铺铜…")
             fit.design.metadata["routing_pads"] = [asdict(pad) for pad in pads]
             route = route_board(fit.design, pads)
@@ -597,28 +622,13 @@ class NativeLcedaBuilder:
             )
             route, actual = _write_routes(session, placement, fit.design, pads, route, on_progress)
             details.update(actual)
-            routed = asdict(route)
-            routed["tracks"] = [
-                route_track
-                for i, route_track in enumerate(routed["tracks"])
-                if i in actual["written_tracks"]
-            ]
-            routed["vias"] = [
-                via for i, via in enumerate(routed["vias"]) if i in actual["written_vias"]
-            ]
             failed_nets = {
                 t.net for i, t in enumerate(route.tracks) if i not in actual["written_tracks"]
             } | {v.net for i, v in enumerate(route.vias) if i not in actual["written_vias"]}
-            routed["routed_nets"] = [n for n in route.routed_nets if n not in failed_nets]
-            fit.design.metadata["routing"] = routed
-            details.update(
-                track_segments=len(routed["tracks"]),
-                total_track_length_mm=sum(
-                    math.dist(t["start"], t["end"]) for t in routed["tracks"]
-                ),
-                via_count=len(routed["vias"]),
-                unrouted_pairs=route.unrouted_pairs,
-            )
+            fit.design.metadata["routing"] = {
+                "routed_nets": [n for n in route.routed_nets if n not in failed_nets],
+                "unrouted_pairs": route.unrouted_pairs,
+            }
 
         _complete_client_streams(index.parent)
         with self.bridge.headless(index) as review:
@@ -655,6 +665,13 @@ class NativeLcedaBuilder:
                 details = report.format_problems[:4] or report.stderr or report.stdout
                 raise ValueError(f"format validate {path.name}: {str(details)[:1200]}")
         _verify_saved(index, fit.design, placement, parts)
+        routed = fit.design.metadata["routing"]
+        details.update(
+            track_segments=len(routed["tracks"]),
+            total_track_length_mm=sum(math.dist(t["start"], t["end"]) for t in routed["tracks"]),
+            via_count=len(routed["vias"]),
+            unrouted_pairs=routed["unrouted_pairs"],
+        )
         written = Eprj3IO.read(index.parent)
         if errors := written._eprj3_source.errors + written.validate_integrity():
             raise ValueError("Native project readback: " + "; ".join(errors))
@@ -670,6 +687,11 @@ class NativeLcedaBuilder:
                 saved.layer,
             )
         details.update(
+            # Bind the desktop's DRC/airwire results to the exact persisted
+            # index, libraries and streams, including the rebuilt ground fills.
+            native_project_sha256={
+                p.as_posix(): sha for p, sha in written._eprj3_source.read_hashes.items()
+            },
             footprint_count=len(imported),
             model3d_count=sum(bool(d["model3d"]) for d in imported.values()),
             format_errors=0,
@@ -804,6 +826,7 @@ def _verify_saved(index, design, placement, parts):
             or abs((b.get("hole") or {}).get("width", 0) - h["diameter"]) > 0.01
         ):
             raise ValueError(f"{h['ref']}: NPTH did not persist")
+    design.metadata["routing"].update(_saved_copper(pcb))
     # Retain domain-only properties alongside the client's original library streams.
     manifest = json.loads(index.read_bytes())
     manifest.setdefault("metadata", {})[EXT] = design.model_dump(

@@ -1,15 +1,18 @@
 """Same-origin loopback HTTP interface to the provider store and design workflow."""
 
+import errno
 import io
 import json
 import os
 import shutil
+import socket
 import time
 import zipfile
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
+from typing import get_args
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
@@ -19,6 +22,7 @@ from .. import __version__
 from ..agents.architect import design_context
 from ..agents.orchestrator import HardwareWorkflowOrchestrator
 from ..agents.schemas import DesignBrief
+from ..boardfit.store import CheckpointDelayed, ReviewStorageError, StalePlan, output_path
 from ..core.models import CircuitDesign
 from ..core.revision_meta import RevisionContext, RevisionError
 from ..eda.cli_bridge import (
@@ -34,7 +38,15 @@ from ..extensions import plugins, skills
 from ..extensions.registry import ExtensionExists
 from ..firmware.build import ObservationRequest
 from ..firmware.workflow import firmware_check
-from ..llm.provider import BUILTIN_PROVIDERS, LLMError, LLMMessage, ProviderConfig, UnifiedLLMClient
+from ..llm.provider import (
+    BUILTIN_PROVIDERS,
+    LLMError,
+    LLMMessage,
+    ProviderConfig,
+    ReasoningEffort,
+    UnifiedLLMClient,
+    describe_reasoning_mapping,
+)
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
 from ..manufacturing.workflow import delivery_view, download_bytes, run_delivery
@@ -59,6 +71,7 @@ from ..simulation.workflow import (
     run_simulation,
     saved_result,
 )
+from .boardfit import PanelWorkspace
 from .progress import live_summary, track_progress
 from .review import ReviewError, ReviewSession, next_revision
 from .simulation import apply_simulation
@@ -84,6 +97,15 @@ STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
 ASSETS = {
     "/": ("index.html", "text/html"),
+    "/entry.js": ("entry.js", "text/javascript"),
+    "/boardfit.js": ("boardfit.js", "text/javascript"),
+    "/boardfit.css": ("boardfit.css", "text/css"),
+    "/b3.js": ("b3.js", "text/javascript"),
+    "/b3.css": ("b3.css", "text/css"),
+    "/port_views.js": ("port_views.js", "text/javascript"),
+    "/copper.js": ("copper.js", "text/javascript"),
+    "/dimensions.js": ("dimensions.js", "text/javascript"),
+    "/dimensions.css": ("dimensions.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
 }
@@ -271,6 +293,29 @@ def extension_request(method, path, body):
     raise ValueError("无效的扩展管理请求")
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    """Keep another workbench from taking requests for this workspace."""
+
+    # On Windows SO_REUSEADDR also permits two live listeners, with
+    # unpredictable request delivery. POSIX needs reuse for quick restarts.
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            super().server_bind()
+        except OSError as exc:
+            if exc.errno in {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)}:
+                raise OSError(
+                    exc.errno,
+                    f"本机端口 {self.server_address[1]} 已占用，保留原服务。"
+                    "可用 --port 0 自动选择另一端口，或关闭自己的旧工作台后重试。",
+                ) from None
+            raise
+
+
 def create_server(
     host="127.0.0.1",
     port=8765,
@@ -281,6 +326,8 @@ def create_server(
     settings_manager=None,
     pick_directory=None,
     client_factory=UnifiedLLMClient,
+    boardfit_model=None,
+    offline_models=False,
 ):
     if host not in {"localhost", "127.0.0.1"}:
         raise ValueError("Use a loopback host (127.0.0.1 or localhost)")
@@ -288,13 +335,15 @@ def create_server(
     settings_manager = settings_manager or AppSettingsManager(
         manager.config_path.with_name("settings.json")
     )
-    root = Path(output_root).resolve()
+    root = output_path(output_root)
+    panel_workspace = PanelWorkspace(root / "boardfit", boardfit_model)
     cases_dir = resolve_cases_dir(cases_dir)
     previews = {}
     projects = {}
     manufacturing = {}
     progress = {}
     runs = {}
+    last_reasoning = None
     lock = Lock()
     dialog_lock = Lock()
 
@@ -359,7 +408,13 @@ def create_server(
             "active_lceda_edition": client_edition(resolved) if resolved else None,
         }
 
-    def workflow_for(body, mode, settings):
+    def selected_model(body, mode, settings):
+        if offline_models and mode != "mock":
+            raise ReviewError(
+                "offline_models",
+                "离线工作台只允许 Mock。请在 BoardFit 面板中选择本次启动的离线模型。",
+                403,
+            )
         role_refs = settings.role_models if mode == "role_routing" else None
         ref = (role_refs and role_refs.architect) or settings.default_model
         if mode == "single" and (body.get("profile") is not None or body.get("model") is not None):
@@ -374,11 +429,22 @@ def create_server(
             raise ValueError("Unknown model mode")
         if cfg is None:
             raise ValueError("No active model")
+        return cfg
+
+    def workflow_for(body, mode, settings):
+        cfg = selected_model(body, mode, settings)
+        role_refs = settings.role_models if mode == "role_routing" else None
+        effort = body.get("reasoning_effort", settings.reasoning_effort)
 
         secrets = frozenset(s for p in manager.load().profiles.values() for s in p.secrets())
 
+        def configured(profile):
+            local = profile.with_redactions(secrets)
+            local.reasoning_effort = effort
+            return client_factory(local)
+
         def client(ref):
-            return client_factory(resolve_model_config(ref, manager).with_redactions(secrets))
+            return configured(resolve_model_config(ref, manager))
 
         advisors = {}
         if role_refs:
@@ -386,13 +452,15 @@ def create_server(
                 if advisor := getattr(role_refs, role):
                     advisors[role] = client(advisor)
         return HardwareWorkflowOrchestrator(
-            client_factory(cfg.with_redactions(secrets)),
+            configured(cfg),
             client(role_refs.critic) if role_refs and role_refs.critic else None,
             fallback_clients=[client(r) for r in settings.fallback_models]
             if mode != "mock"
             else [],
             role_clients=advisors,
-            lceda_path=resolve_lceda(settings),
+            lceda_path=resolve_lceda(settings)
+            if settings.lceda_path or settings.lceda_edition != "auto"
+            else None,
         )
 
     def choose_folder(initial):
@@ -486,7 +554,7 @@ def create_server(
                 "Content-Security-Policy",
                 "sandbox; default-src 'none'; style-src 'unsafe-inline'"
                 if media == "image/svg+xml"
-                else "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                else "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             )
             try:
                 self.end_headers()
@@ -521,7 +589,8 @@ def create_server(
                 body = {}
                 if self.command in {"POST", "PATCH", "PUT"}:
                     size = int(self.headers.get("Content-Length", 0))
-                    if not 0 <= size <= 256 * 1024:
+                    limit = 22 * 1024**2 if url.path == "/api/boardfit/b3-file" else 256 * 1024
+                    if not 0 <= size <= limit:
                         return self.send_data({"error": "请求过大"}, status=413)
                     if size and self.headers.get_content_type() != "application/json":
                         return self.send_data({"error": "需要 JSON 请求"}, status=415)
@@ -661,6 +730,7 @@ def create_server(
                     {
                         "version": __version__,
                         "lceda_offline_only": offline_only,
+                        "offline_models": offline_models,
                         "lceda_run_mode": run_mode,
                         "lceda_available": resolved_eda is not None,
                         "lceda_edition": settings.lceda_edition,
@@ -672,6 +742,8 @@ def create_server(
                         },
                         "effective_output_root": str(output_directory(settings.output_root, root)),
                         "execution_mode": settings.execution_mode,
+                        "reasoning_effort": settings.reasoning_effort,
+                        "last_reasoning": last_reasoning,
                         "desktop_mode": pick_directory is not None,
                         "role_models": roles,
                         "active_profile": active.redact(store.active_profile) if active else None,
@@ -759,6 +831,32 @@ def create_server(
             return self.send_data(result)
 
         def mutate(self, path, body, query):
+            if offline_models and (
+                path in {"/api/providers/models", "/api/providers/ping", "/api/eval-saved"}
+                or (path.startswith("/api/providers/") and path.endswith("/test"))
+            ):
+                return self.send_data(
+                    {"error": "离线工作台禁止访问供应商服务和在线评测", "code": "offline_models"},
+                    status=403,
+                )
+            if path.startswith("/api/boardfit/") and self.command == "POST":
+                try:
+                    data = panel_workspace.handle(path.removeprefix("/api/boardfit/"), body)
+                except StalePlan as exc:
+                    return self.send_data({"error": str(exc), "code": "stale"}, status=409)
+                except CheckpointDelayed as exc:
+                    return self.send_data(
+                        {"error": str(exc), "code": "review_committed"}, status=503
+                    )
+                except ReviewStorageError as exc:
+                    return self.send_data({"error": str(exc), "code": "review_store"}, status=503)
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+                    return self.send_data({"error": str(exc) or "请核对输入和约束"}, status=400)
+                except OSError:
+                    return self.send_data(
+                        {"error": "无法读取或写入本机副本，请核对路径、权限和磁盘空间"}, status=409
+                    )
+                return self.send_data(data)
             if path.startswith("/api/extensions/"):
                 return self.extensions(path, body)
             if self.command == "POST" and path == "/api/eda/switch-mode":
@@ -819,6 +917,13 @@ def create_server(
                     return self.send_data(payload)
                 except ValueError as exc:
                     return self.send_data({"error": str(exc)}, status=400)
+            if self.command == "POST" and path == "/api/chat":
+                rid = body.get("run_id")
+                if not isinstance(rid, str) or not rid or "/" in rid or "%" in rid:
+                    raise ValueError("Invalid run_id")
+                return self.session_action(
+                    f"/api/runs/{rid}/chat", {**body, "chat_mode": "ask"}, query
+                )
             if path.startswith("/api/runs/"):
                 return self.session_action(path, body, query)
             if self.command == "POST" and path == "/api/export-mfg":
@@ -860,6 +965,25 @@ def create_server(
                 return self.send_data(
                     {"directory": str(folder), **manifest, "links": links, "candidate": candidate}
                 )
+            if self.command == "POST" and path == "/api/reasoning":
+                cfg = selected_model(body, body.get("model_mode", "mock"), settings_manager.load())
+                return self.send_data(
+                    {
+                        "vendor": cfg.redact(cfg.vendor),
+                        "model": cfg.redact(cfg.model),
+                        "mapping": {
+                            effort: describe_reasoning_mapping(
+                                cfg.vendor, cfg.model, cfg.api_style, effort
+                            )
+                            for effort in get_args(ReasoningEffort)
+                        },
+                    }
+                )
+            if self.command == "PATCH" and path == "/api/settings":
+                if set(body) != {"reasoning_effort"}:
+                    raise ValueError("Only reasoning_effort can be patched")
+                settings = settings_manager.save_effort(body["reasoning_effort"])
+                return self.send_data({"reasoning_effort": settings.reasoning_effort})
             if self.command == "POST" and path == "/api/settings":
                 settings = AppSettings.model_validate(body)
                 folder = output_directory(settings.output_root, root, require_writable=True)
@@ -986,7 +1110,7 @@ def create_server(
                         return self.send_data({"ok": True})
                     if cfg and parts[1] == "test":
                         return self.send_data(client_factory(cfg).ping().model_dump())
-            if self.command == "POST" and path == "/api/wish":
+            if self.command == "POST" and path in {"/api/wish", "/api/run"}:
                 return self.wish(body)
             if self.command == "POST" and path == "/api/eval-saved":
                 entries = manager.export_eval_entries()
@@ -1191,6 +1315,8 @@ def create_server(
                     return self.firmware(entry, parts[-1], body, query)
                 if self.command == "POST" and parts[1:] == ["chat"]:
                     return self.wish(body, entry)
+                if self.command == "POST" and parts[1:] == ["revise"]:
+                    return self.wish({**body, "chat_mode": "revise"}, entry)
                 if self.command == "POST" and parts[1:] == ["change-plan", "preview"]:
                     review = ReviewSession(folder, entry["payload"])
                     plan = review.preview(body)
@@ -1299,6 +1425,7 @@ def create_server(
             return self.send_data(payload)
 
         def wish(self, body, entry=None):
+            nonlocal last_reasoning
             include_enclosure = body.get("include_enclosure", True)
             if not isinstance(include_enclosure, bool):
                 raise TypeError("include_enclosure must be boolean")
@@ -1471,6 +1598,21 @@ def create_server(
                     )
                     answer = delivery_summary(data, title, count, rev)
                     turn = data
+                info = (
+                    workflow.primary_client.reasoning_info()
+                    if mode == "ask"
+                    else result.provider_info
+                )
+                last_reasoning = turn["reasoning"] = {
+                    "model": info.get("model", cfg.redact(cfg.model)),
+                    "vendor": info.get("vendor", cfg.redact(cfg.vendor)),
+                    **{
+                        key: value
+                        for key, value in info.items()
+                        if key.startswith("reasoning_") or key == "http_400_adaptations"
+                    },
+                }
+                data["reasoning"] = turn["reasoning"]
                 turn["live_summary"] = live_summary(state, turn["ok"])
                 turn["elapsed_ms"] = turn["live_summary"]["elapsed_ms"]
             if mode != "ask":
@@ -1501,4 +1643,4 @@ def create_server(
                     projects[folder.name, rev] = download
             return self.send_data(data)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _LocalHTTPServer((host, port), Handler)

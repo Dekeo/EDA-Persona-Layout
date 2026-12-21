@@ -421,6 +421,9 @@ def test_parallel_wishes_separate_progress_and_native_queue(tmp_path, monkeypatc
     if native:
         monkeypatch.delenv("EDA_PERSONA_OFFLINE_ONLY")
     monkeypatch.setattr(server, "discover_lceda_executable", lambda edition: "stub")
+    # Auto selection defers discovery to the orchestrator. Keep the queue test
+    # independent of both the local installation and any active editor.
+    monkeypatch.setattr(orchestrator, "discover_lceda_executable", lambda: "stub")
     monkeypatch.setattr(orchestrator.LcedaCliBridge, "run_mode", lambda self: "HALF_OFFLINE")
     monkeypatch.setattr(orchestrator.NativeLcedaBuilder, "build", build)
     monkeypatch.setattr(orchestrator.PhysicsEnclosurePlacer, "solve", staticmethod(solve))

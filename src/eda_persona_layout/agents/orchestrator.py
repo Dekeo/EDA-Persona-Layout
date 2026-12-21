@@ -12,11 +12,18 @@ from threading import Thread
 from time import perf_counter
 
 from ..core.change_plan import verify_revision
+from ..core.mcu import verify_breakout_routing, write_pinout
 from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
 from ..core.revision_inputs import RevisionInputs, read_revision_files
 from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta
 from ..critic.critic import CriticReport, DesignCritic
-from ..eda.cli_bridge import LcedaCliBridge, discover_lceda_executable, require_closed_in_editors
+from ..eda.cli_bridge import (
+    ClientUnavailable,
+    LcedaCliBridge,
+    discover_lceda_executable,
+    international_fallback,
+    require_closed_in_editors,
+)
 from ..eda.eprj3 import Eprj3IO, publish_files
 from ..eda.library_synth import offline_routing_pads
 from ..eda.native_builder import NativeLcedaBuilder
@@ -30,7 +37,7 @@ from ..persona.schematic_restyler import (
     verify_netlist_equivalence,
     verify_pin_connections,
 )
-from ..placement.autorouter import route_board
+from ..placement.autorouter import route_board, verify_copper_paths
 from ..placement.constraints import EnclosureProfile
 from ..placement.enclosure_handoff import (
     build_enclosure_spec,
@@ -38,6 +45,7 @@ from ..placement.enclosure_handoff import (
     write_enclosure_spec,
 )
 from ..placement.extractor import ConstraintExtractor
+from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .architect import ArchitectAgent, ArchitectureContractError
 from .schemas import AgentStepTrace, DesignBrief, WorkflowResult
@@ -56,10 +64,36 @@ def _native_build_slot(progress):
         eda_cli_lock.release()
 
 
+def _build_client(executable, auto, progress):
+    """Choose once, before mode changes, catalogue access or project writes."""
+    bridge = LcedaCliBridge(executable, dry_run=False)
+    try:
+        mode = bridge.run_mode()
+    except (ValueError, OSError) as exc:
+        other = international_fallback(executable) if auto else None
+        if not other:
+            raise
+        progress(f"大陆版客户端不可用（{exc}），尝试国际版")
+        bridge = LcedaCliBridge(other, dry_run=False)
+        return bridge, bridge.run_mode()
+    if mode == "OFFLINE" and auto and (other := international_fallback(executable)):
+        alternate = LcedaCliBridge(other, dry_run=False)
+        try:
+            other_mode = alternate.run_mode()
+        except (ValueError, OSError):
+            return bridge, mode
+        if other_mode != "OFFLINE":
+            progress("大陆版为全离线，改用国际版尝试加载器件库，保留大陆版运行模式")
+            return alternate, other_mode
+    return bridge, mode
+
+
 def route_offline_design(design: CircuitDesign):
     """Route the synthesized footprints at their final positions."""
-    routed = route_board(design, offline_routing_pads(design), ground_plane=False)
+    pads = offline_routing_pads(design)
+    routed = route_board(design, pads, ground_plane=False)
     design.metadata["routing"] = asdict(routed)
+    design.metadata["silkscreen"] = plan_silkscreen(design, pads, routed.vias)
     return routed
 
 
@@ -309,6 +343,7 @@ class HardwareWorkflowOrchestrator:
         agent = "Style Profiler"
         start = perf_counter()
         advisors = {}
+        active_architect = self.primary_client
 
         def advise(context):
             role = agent.lower().replace(" ", "_")
@@ -336,6 +371,18 @@ class HardwareWorkflowOrchestrator:
                         step.details["advisor_note"] = (
                             note.result() if note.done() else "本次交付前未收到辅助模型建议"
                         )
+            result.provider_info.update(active_architect.reasoning_info())
+            participants = {
+                "primary": self.primary_client,
+                **{f"fallback_{i}": c for i, c in enumerate(self.fallback_clients, 1)},
+                **self.role_clients,
+                "critic": self.critic_client,
+            }
+            result.provider_info["reasoning_roles"] = {
+                role: {"model": self.model_label(client), **client.reasoning_info()}
+                for role, client in participants.items()
+                if client and (client is active_architect or client.request_count)
+            }
 
         def emit(kind, **payload):
             if on_event is not None:
@@ -440,7 +487,9 @@ class HardwareWorkflowOrchestrator:
             else:
 
                 def architect_event(event):
+                    nonlocal active_architect
                     if event.get("type") == "llm_fallback":
+                        active_architect = architect.active_client
                         active = architect.active_client.config
                         labels["architect"] = self.model_label(architect.active_client)
                         result.provider_info.update(
@@ -576,7 +625,7 @@ class HardwareWorkflowOrchestrator:
                 "phase_start",
                 stage_index=5,
                 total_stages=5,
-                message="正在执行 E0–E6 电气审查与自愈校验…",
+                message="正在审查电气连接、MCU 引脚和布局约束…",
             )
             while True:
                 report = DesignCritic.audit(
@@ -682,9 +731,8 @@ class HardwareWorkflowOrchestrator:
             progress(result.warnings[-1])
             return None
 
-        bridge = LcedaCliBridge(executable, dry_run=False)
-        try:
-            if bridge.run_mode() == "OFFLINE":
+        def build(bridge, mode):
+            if mode == "OFFLINE":
                 progress(
                     "检测到客户端为全离线模式，正在自动切换至半离线模式以加载立创器件库与铺铜…"
                 )
@@ -693,7 +741,7 @@ class HardwareWorkflowOrchestrator:
                     if bridge.run_mode() == "OFFLINE":
                         raise ValueError("切换后客户端仍处于全离线模式")
                 except (OSError, ValueError) as exc:
-                    raise ValueError(f"全离线自动切换至半离线模式失败：{exc}") from exc
+                    raise ClientUnavailable(f"全离线自动切换至半离线模式失败：{exc}") from exc
             with TemporaryDirectory(dir=stage.parent) as native_tmp:
                 native_stage = Path(native_tmp)
                 evidence = {}
@@ -718,7 +766,20 @@ class HardwareWorkflowOrchestrator:
                 svg = native_stage / "sch_preview.svg"
                 if svg.exists():
                     files[Path(svg.name)] = svg.read_bytes()
-                project = stage / project.name
+                return stage / project.name, fit, evidence, files
+
+        try:
+            bridge, mode = _build_client(executable, not self.lceda_path, progress)
+            try:
+                project, fit, evidence, files = build(bridge, mode)
+            except ClientUnavailable as exc:
+                # Retry only in a new, isolated workspace. Never replay an editor transaction.
+                other = international_fallback(bridge.executable) if not self.lceda_path else None
+                if not other:
+                    raise
+                progress(f"大陆版未能启动工程或连接中断（{exc}），尝试国际版")
+                bridge, mode = _build_client(other, False, progress)
+                project, fit, evidence, files = build(bridge, mode)
             publish_files(stage, files)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result.delivery["fallback_reason"] = str(exc)
@@ -727,7 +788,10 @@ class HardwareWorkflowOrchestrator:
             return None
         result.placement_result = fit
         result.design = fit.design
+        result.critic_report.layout_metrics = fit.metrics
         result.delivery.update(evidence)
+        if isinstance(edition := getattr(bridge, "edition", None), str):
+            result.delivery["edition"] = edition
         result.delivery["mode"] = "native"
         if result.delivery["erc"]:
             result.warnings.append("原理图 ERC 有检查项，详见 workflow_trace.json")
@@ -772,6 +836,13 @@ class HardwareWorkflowOrchestrator:
                     errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
                     if errors:
                         raise ValueError("Export verification: " + "; ".join(errors))
+                verify_breakout_routing(design, result.delivery)
+                if design.metadata.get("mcu_breakout") and result.delivery["mode"] == "offline":
+                    verify_copper_paths(
+                        written, offline_routing_pads(written), design.metadata["routing"]
+                    )
+                if summary := write_pinout(design, stage / "mcu_pinout.csv"):
+                    result.delivery["mcu_pinout"] = summary
                 (stage / "design_snapshot.json").write_text(
                     design.model_dump_json(), encoding="utf-8"
                 )

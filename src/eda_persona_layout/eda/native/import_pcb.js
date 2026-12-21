@@ -24,7 +24,8 @@ for (const part of parts) {
     for (const [number, pin] of Object.entries(entry.pinInfoMap || {})) {
         if (pin.net) nets[number] = pin.net;
     }
-    output[ref] = {id:part.getState_PrimitiveId(), footprint:fp.name, ...geometries.get(fp.uuid),
+    output[ref] = {id:part.getState_PrimitiveId(), footprint:fp.name, footprintUuid:fp.uuid,
+                   ...geometries.get(fp.uuid),
                    model3d:part.getState_Model3D()?.uuid || null, nets};
 }
 return output;

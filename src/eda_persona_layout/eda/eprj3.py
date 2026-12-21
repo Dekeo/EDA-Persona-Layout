@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
+from math import isfinite
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel
 
+from ..core.copper_diff import compare_copper
 from ..core.models import (
     BoardOutline,
     CircuitDesign,
@@ -31,6 +37,8 @@ from ..core.units import (
     pcb_mil_to_mm,
     sch_unit_to_mm,
 )
+from . import component_dimensions
+from .board_shape import copper_text, mechanical_pads, mechanical_part, require_unique_records
 from .cli_bridge import require_closed_in_editors
 from .eprj3_stream import (
     DocumentBlock,
@@ -45,6 +53,7 @@ from .eprj3_stream import (
 from .library_synth import embed_libraries, global_port
 from .record_defaults import complete_record, mark_schematic_coordinates
 from .sch_connectivity import global_name, resolve_part, trace_sheet
+from .schematic_symbols import label_font_size, power_marks, symbol_captions
 
 Body = dict[str, Any]
 EXT = "edaPersonaLayout"
@@ -134,6 +143,7 @@ class _Project:
     root: Path | None = None
     ports: set[str] = field(default_factory=set)
     anonymous: set[str] = field(default_factory=set)
+    read_hashes: dict[Path, str] = field(default_factory=dict)
 
     def main(self, kind: str) -> DocumentBlock:
         return self.docs[kind][-1]
@@ -159,7 +169,15 @@ def _paths(schematic: str, sheet: str, pcb: str) -> dict[str, Path]:
 
 
 def _load(root: Path) -> tuple[_Project, tuple[str, str, str]]:
-    index = json.loads((root / f"{root.name}.eprj3").read_text(encoding="utf-8-sig"))
+    hashes = {}
+
+    def read_bytes(rel):
+        # Bind downstream checks to the actual bytes consumed by the parser.
+        raw = (root / rel).read_bytes()
+        hashes[rel] = hashlib.sha256(raw).hexdigest()
+        return raw
+
+    index = json.loads(read_bytes(Path(f"{root.name}.eprj3")).decode("utf-8-sig"))
     if not isinstance(index, dict) or index.get("format") != "folder":
         raise Eprj3FormatError('Project index requires format="folder"')
     if index.get("name", root.name) != root.name:
@@ -170,11 +188,11 @@ def _load(root: Path) -> tuple[_Project, tuple[str, str, str]]:
     if sheet.get("schematic_uuid", cfg_id) != cfg_id:
         raise Eprj3FormatError("Sheet references unknown schematic UUID")
     titles = (_name(cfg["name"]), _name(sheet["title"]), _name(pcb["title"]))
-    source = _Project(index, {}, root=root)
+    source = _Project(index, {}, root=root, read_hashes=hashes)
     expected = {"SCH": cfg_id, "SCH_PAGE": sheet_id, "PCB": pcb_id}
     for kind, rel in _paths(*titles).items():
         try:
-            blocks = parse_document_blocks((root / rel).read_bytes().decode("utf-8"))
+            blocks = parse_document_blocks(read_bytes(rel).decode("utf-8"))
             if blocks[-1].doc_type != kind or blocks[-1].uuid != expected[kind]:
                 raise Eprj3FormatError(f"Expected final DOCHEAD {kind} with UUID {expected[kind]}")
             source.docs[kind] = blocks
@@ -182,7 +200,8 @@ def _load(root: Path) -> tuple[_Project, tuple[str, str, str]]:
             raise Eprj3FormatError(f"{rel}: {exc}") from exc
     for pattern in ("panel/*.epan2", "sch/*/*.evar"):
         for path in root.glob(pattern):
-            source.extras[path.relative_to(root)] = path.read_bytes()
+            rel = path.relative_to(root)
+            source.extras[rel] = read_bytes(rel)
     return source, titles
 
 
@@ -278,7 +297,7 @@ def _board(block: DocumentBlock) -> BoardOutline:
             saved = poly.get("metadata", {}).get("edaPersonaBoardMm")
             if saved:
                 original = BoardOutline.model_validate(saved)
-                if _outline_path(original) == path:
+                if _outline_path(original, rounded=len(path) == 7 and bool(path[6])) == path:
                     return original
             return BoardOutline(width_mm=w, height_mm=h, origin=Point2D(x=x, y=top - h))
     raise Eprj3FormatError("Missing rectangular POLY board outline on layer 11")
@@ -351,8 +370,8 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
             components.append(c)
             continue
         if "WidthMm" not in attrs or "HeightMm" not in attrs:
-            source.warnings.append(f"{ref}: missing footprint dimensions, using 1 mm fallback")
-        data = attrs.get(EXT, {})
+            source.warnings.append(component_dimensions.missing_dimensions(ref))
+        data = body.get("metadata", {}).get(EXT, attrs.get(EXT, {}))
         if isinstance(data, str):
             data = json.loads(data)
         sch_attrs = sheet_attrs.get(ref, {})
@@ -388,12 +407,26 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
     for ref in sorted(sch.keys() - set(refs.values())):
         source.errors.append(f"Schematic designator {ref} missing from PCB")
     settings = source.index.get("metadata", {}).get(EXT, {})
-    for _, pad in pcb.active("PAD"):
-        hole = native_parts.get(pad.get("num"), {})
-        if hole.get("role") == "mounting_hole" and pad.get("plated") is False:
+    standalone = set()
+    for ref, pad in mechanical_pads(pcb):
+        if ref in refs.values() or ref in standalone or ref in sch:
+            source.errors.append(f"独立机械孔 {ref} 与已有器件或钻孔重名")
+            continue
+        standalone.add(ref)
+        hole = native_parts.get(ref, {})
+        if hole.get("role") == "mounting_hole":
             c = ComponentSpec.model_validate(hole)
             c.pcb_pos = _point(pad, pcb_mil_to_mm, "centerX", "centerY")
-            components.append(c)
+        else:
+            c = mechanical_part(ref, pad)
+        components.append(c)
+    for ref, hole in native_parts.items():
+        if (
+            hole.get("role") == "mounting_hole"
+            and ref not in standalone
+            and ref not in refs.values()
+        ):
+            source.errors.append(f"{ref} 缺少原生安装孔钻孔记录")
     return CircuitDesign(
         project_name=root.name,
         schematic_title=titles[0],
@@ -417,6 +450,7 @@ def _fresh(design: CircuitDesign) -> _Project:
         "schematics": {cfg: {"uuid": cfg, "board": board, "name": design.schematic_title}},
         "sheets": {sheet: {"uuid": sheet, "schematic_uuid": cfg, "title": design.sheet_title}},
         "pcbs": {pcb: {"uuid": pcb, "title": design.pcb_title, "board": board}},
+        "panels": {},
     }
     for kind, meta in (
         ("SCH", {"title": design.schematic_title, "board": board}),
@@ -424,16 +458,43 @@ def _fresh(design: CircuitDesign) -> _Project:
         ("PCB", {"title": design.pcb_title, "board": board}),
     ):
         _Editor(docs[kind][-1]).add("META", meta, "META")
-    _Editor(docs["PCB"][-1]).add(
+    pcb_editor = _Editor(docs["PCB"][-1])
+    pcb_editor.add(
         "CANVAS",
         {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5},
         "CANVAS",
     )
+    # Desktop 4.1.128 inserts these colors on first save but omits the required
+    # display flag. Seed new PCBs only, leaving imported styles and tombstones alone.
+    for name, color in (
+        ("DRC", "#FFCC00"),
+        ("PROHIBITEDREGION", "#9966FF"),
+        ("PARTITION", "#C0C0C0"),
+    ):
+        pcb_editor.add(
+            "PRIMITIVE", {"display": True, "color": color}, compact(["PRIMITIVE", name, 0])
+        )
     _Editor(docs["SCH_PAGE"][-1]).add("CANVAS", {"originX": 0, "originY": 0}, "CANVAS")
-    return _Project({"format": "folder", "profile": profile, "default_sheet": sheet}, docs)
+    project = _Project({"format": "folder", "profile": profile, "default_sheet": sheet}, docs)
+    if design.components:
+        # Offline folder-project convention. The native editor owns its blank project identity.
+        owner = uuid4().hex
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profile["owner"] = {"uuid": owner}
+        project.index.update(
+            owner_uuid=owner,
+            creator_uuid=owner,
+            modifier_uuid=owner,
+            created_at=now,
+            updated_at=now,
+        )
+        paths = _paths(design.schematic_title, design.sheet_title, design.pcb_title)
+        project.extras[paths["SCH"].with_suffix(".evar")] = b""
+    return project
 
 
-def _outline_path(board: BoardOutline) -> list[str | float]:
+def _outline_path(board: BoardOutline, *, rounded=False) -> list[str | float]:
+    radius = min(1, board.width_mm / 4, board.height_mm / 4) if rounded else 0
     return [
         "R",
         mm_to_pcb_mil(board.origin.x),
@@ -441,7 +502,7 @@ def _outline_path(board: BoardOutline) -> list[str | float]:
         mm_to_pcb_mil(board.width_mm),
         mm_to_pcb_mil(board.height_mm),
         0,
-        0,
+        mm_to_pcb_mil(radius),
     ]
 
 
@@ -475,7 +536,15 @@ def _write_wires(
         editor.add(
             "LINE",
             _coordinates(
-                {"lineGroup": group, "yAxisDirection": "up"},
+                {
+                    "lineGroup": group,
+                    "yAxisDirection": "up",
+                    **(
+                        {"strokeColor": "#257A44", "strokeWidth": 1}
+                        if design.metadata.get("sch_symbols")
+                        else {}
+                    ),
+                },
                 mm_to_sch_unit,
                 startX=wire.start.x,
                 startY=wire.start.y,
@@ -543,8 +612,16 @@ def _write_wires(
                 "value": label.net_name,
                 "valueVisible": True,
                 "parentId": groups[key],
-                "align": "RIGHT_BOTTOM" if label.align_right else "LEFT_BOTTOM",
-                "fontSize": 12 if design.metadata.get("style_profile") else None,
+                "align": "CENTER_BOTTOM"
+                if design.metadata.get("sch_symbols") and power_marks(label.net_name, design)
+                else "RIGHT_BOTTOM"
+                if label.align_right
+                else "LEFT_BOTTOM",
+                "fontSize": label_font_size(label.net_name, design)
+                if design.metadata.get("sch_symbols")
+                else 12
+                if design.metadata.get("style_profile")
+                else None,
                 **_xy(label.pos, mm_to_sch_unit),
                 "rotation": api_angle_to_file_angle(label.rotation),
             },
@@ -573,6 +650,11 @@ def _update_components(
         attrs[attr.get("parentId", "")].append(attr)
     previous = {c.designator: c for c in old.components} if old else {}
     refs: dict[str, str] = {}
+    # Desktop derives a sheet channel prefix from an ID like f123. A random
+    # hex ID can match that pattern and disagree with the PCB's $1I<n>.
+    # Allocate I<n> only for new instances. Reserve deleted IDs as well.
+    occupied = {str(r.header.get("id")) for r in editor.block.records} if not pcb else set()
+    next_instance = 1
     for c in design.components:
         ref = c.designator
         if ref in native_holes:
@@ -583,7 +665,13 @@ def _update_components(
             uid, body = entry
         else:
             body = {}
-            uid = editor.add("COMPONENT", body)
+            instance = None
+            if not pcb:
+                while f"I{next_instance}" in occupied:
+                    next_instance += 1
+                instance = f"I{next_instance}"
+                next_instance += 1
+            uid = editor.add("COMPONENT", body, instance)
         refs[ref] = uid
         if before == c:
             continue
@@ -627,8 +715,28 @@ def _update_components(
                 "plug_clearance_mm",
             }
             extra = c.model_dump(include=extensions)
+            # Both clients compare PCB attrs to the schematic component properties.
+            # Internal layout data and an absent value must stay out of that netlist.
+            separate = EXT in body.get("metadata", {}) or (
+                not entry
+                and (
+                    design.metadata.get("reference_layout")
+                    in ("breath555", "breath555_ring", "stm32f103")
+                    or design.metadata.get("mcu_breakout")
+                )
+            )
             if before is None or before.model_dump(include=extensions) != extra:
-                native[EXT] = compact(extra)
+                if separate:
+                    body.setdefault("metadata", {})[EXT] = extra
+                else:
+                    native[EXT] = compact(extra)
+            if separate and not entry:
+                # Match the schematic supplier key. Empty attributes also cause
+                # an Import Changes difference in a linked client project.
+                if not c.value:
+                    native.pop("Value", None)
+                if supplier := native.pop("LCSC", None):
+                    native["Supplier Part"] = supplier
             if "DeviceName" in native:
                 native["DeviceName"] = compact({"name": c.name})
             if native:
@@ -695,12 +803,16 @@ def _update_components(
 
 def schematic_library_geometry(
     design: CircuitDesign,
+    *,
+    strict: bool = False,
 ) -> tuple[dict[str, dict[str, tuple[float, float, int, int]]], dict[str, tuple[float, float]]]:
     """Local pin hotspots and outward unit vectors at zero component rotation."""
     source = getattr(design, "_eprj3_source", None)
     if source is None:
         return {}, {}
     symbols = {b.uuid: b for b in source.docs["SCH_PAGE"] if b.doc_type == "SYMBOL"}
+    if strict and len(symbols) != sum(b.doc_type == "SYMBOL" for b in source.docs["SCH_PAGE"]):
+        raise Eprj3FormatError("SCH_PAGE 中有重复的 SYMBOL 标识，无法确定实际引脚位置")
     result = {}
     extents = {}
     for instance, body, attrs in _parts(source.main("SCH_PAGE")):
@@ -723,10 +835,27 @@ def schematic_library_geometry(
                 )
         pins = {}
         attributes = _attributes(symbol)
+        seen = set()
+        if strict:
+            numbers = set()
+            for _, attr in symbol.active("ATTR"):
+                if attr.get("key") == "Pin Number":
+                    parent = attr.get("parentId")
+                    if parent in numbers:
+                        raise Eprj3FormatError(f"{ref} 符号引脚 {parent} 的编号属性重复")
+                    numbers.add(parent)
         for uid, pin in symbol.active("PIN"):
             if (pin.get("partId") or selected) != selected:
                 continue
             number = attributes[uid].get("Pin Number")
+            if strict:
+                if not uid or uid in seen:
+                    raise Eprj3FormatError(f"{ref} 符号引脚标识缺失或重复 {uid}")
+                seen.add(uid)
+                if number is None or not str(number).strip() or str(number) in pins:
+                    raise Eprj3FormatError(f"{ref} 符号引脚编号缺失或重复 {number}")
+                if pin.get("yAxisDirection", "up") != "up":
+                    raise Eprj3FormatError(f"{ref}.{number} 符号引脚坐标方向需要原生复核")
             if number is None:
                 continue
             angle = (pin.get("rotation") or 0) % 360
@@ -752,8 +881,34 @@ def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
     if not profile:
         return
     sch.remove(
-        lambda kind, uid, body: kind in ("RECT", "TEXT") and body.get("personaModule") is True
+        lambda kind, uid, body: (
+            kind in ("RECT", "TEXT", "POLY") and body.get("personaModule") is True
+        )
     )
+    symbols = design.metadata.get("sch_symbols", {})
+    if symbols:
+        for label in design.net_labels:
+            anchor = _xy(label.pos, mm_to_sch_unit)
+            for path in power_marks(label.net_name, design):
+                sch.add(
+                    "POLY",
+                    {
+                        "points": [
+                            {"x": anchor["x"] + dx, "y": anchor["y"] + dy} for dx, dy in path
+                        ],
+                        "locked": False,
+                        "zIndex": 1,
+                        "closed": False,
+                        "startShape": None,
+                        "endShape": None,
+                        "strokeColor": "#A43430",
+                        "strokeStyle": "SOLID",
+                        "strokeWidth": 1.3,
+                        "fillColor": None,
+                        "fillStyle": "NONE",
+                        "personaModule": True,
+                    },
+                )
     for name, box in design.metadata.get("module_boxes", {}).items():
         coords = [mm_to_sch_unit(box[key]) for key in ("min_x", "min_y", "max_x", "max_y")]
         x, y, right, top = coords
@@ -774,10 +929,12 @@ def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
             "TEXT",
             {
                 "x": x + 5,
-                "y": top - 12,
+                "y": top - (21 if symbols else 12),
                 "value": name,
                 "personaModule": True,
-                "fontSize": 9,
+                "fontSize": 12 if symbols else 9,
+                "color": "#173D74",
+                "fontWeight": True,
                 "yAxisDirection": "up",
             },
         )
@@ -786,10 +943,11 @@ def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
                 "TEXT",
                 {
                     "x": x + 5,
-                    "y": top - 23,
+                    "y": y + 10 if symbols else top - 23,
                     "value": note,
                     "personaModule": True,
-                    "fontSize": 6,
+                    "fontSize": 9 if symbols else 6,
+                    "color": "#566276",
                     "yAxisDirection": "up",
                 },
             )
@@ -807,6 +965,11 @@ def _style_sheet(design: CircuitDesign, sch: _Editor) -> None:
         ):
             if key in attrs[uid]:
                 attrs[uid][key]["valueVisible"] = show
+                if ref in symbols:
+                    dx, dy, align = symbol_captions(symbols[ref])[int(key == "Value")]
+                    attrs[uid][key].update(
+                        x=body["x"] + dx, y=body["y"] + dy, align=align, fontSize=9, color="#244F9B"
+                    )
             elif value:
                 sch.add(
                     "ATTR",
@@ -872,6 +1035,32 @@ def _pcb_routing(block: DocumentBlock) -> Iterator[tuple[str, Body]]:
                 yield kind, body
 
 
+def saved_copper(pcb):
+    """The editor can merge overlapping runs or split them at branch points on save."""
+    tracks, vias = [], []
+    for kind, body in _pcb_routing(pcb):
+        if kind == "LINE":
+            tracks.append(
+                {
+                    "net": body["netName"],
+                    "layer": body["layerId"],
+                    "start": (pcb_mil_to_mm(body["startX"]), pcb_mil_to_mm(body["startY"])),
+                    "end": (pcb_mil_to_mm(body["endX"]), pcb_mil_to_mm(body["endY"])),
+                    "width": pcb_mil_to_mm(body["width"]),
+                }
+            )
+        else:
+            vias.append(
+                {
+                    "net": body["netName"],
+                    "center": (pcb_mil_to_mm(body["centerX"]), pcb_mil_to_mm(body["centerY"])),
+                    "drill": pcb_mil_to_mm(body["holeDiameter"]),
+                    "diameter": pcb_mil_to_mm(body["viaDiameter"]),
+                }
+            )
+    return {"tracks": tracks, "vias": vias}
+
+
 def _check_routing(block: DocumentBlock, routing: Body) -> None:
     # An editor may reorder records. Preserve multiplicity and all fields, including locks.
     def signature(records):
@@ -897,9 +1086,78 @@ def _write_routing(pcb: _Editor, old: CircuitDesign | None, routing: Body | None
         _check_routing(pcb.block, previous)
         if list(_routing_records(previous)) == list(_routing_records(routing)):
             return
-        pcb.remove(_is_routing)
+
+        # Keep the IDs, order and bodies of unchanged nets in a local revision.
+        def by_net(route):
+            rows = defaultdict(Counter)
+            for kind, body in _routing_records(route):
+                rows[body["netName"]][kind, compact(body)] += 1
+            return rows
+
+        before, after = by_net(previous), by_net(routing)
+        changed = {n for n in before.keys() | after.keys() if before[n] != after[n]}
+        pcb.remove(lambda k, uid, b: _is_routing(k, uid, b) and b["netName"] in changed)
     for kind, body in _routing_records(routing):
-        pcb.add(kind, body)
+        if old is None or body["netName"] in changed:
+            pcb.add(kind, body)
+
+
+def _write_silk(pcb, refs, labels, previous):
+    """Move instance attributes and replace only strings owned by our previous layout."""
+
+    def silk_id(label):
+        fields = ["silk", pcb.block.uuid, label["kind"], label["ref"]]
+        if label["kind"] == "pin":
+            fields.append(label["pin"])
+        key = compact(fields)
+        return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+    owned = {silk_id(label) for label in previous if label["kind"] != "designator"}
+    pcb.remove(lambda kind, uid, body: kind == "STRING" and uid in owned)
+    by_id = {
+        refs[item["ref"]]: item
+        for item in labels
+        if item["kind"] == "designator" and item["ref"] in refs
+    }
+    for _, attr in pcb.block.active("ATTR"):
+        if attr["key"] != "Designator" or attr["parentId"] not in refs.values():
+            continue
+        item = by_id.get(attr["parentId"])
+        attr["valueVisible"] = bool(item)
+        if item:
+            attr.update(
+                x=item["x"],
+                y=item["y"],
+                fontSize=item["size"],
+                strokeWidth=5,
+                origin="CENTER_MIDDLE",
+                angle=item.get("angle", 0) % 360,
+            )
+    for item in labels:
+        if item["kind"] != "designator":
+            pcb.add(
+                "STRING",
+                {
+                    "groupId": 0,
+                    "layerId": 3,
+                    "locked": False,
+                    "zIndex": -1,
+                    "x": item["x"],
+                    "y": item["y"],
+                    "text": item["text"],
+                    "fontFamily": "default",
+                    "fontSize": item["size"],
+                    "strokeWidth": 5,
+                    "bold": False,
+                    "italic": False,
+                    "origin": "CENTER_MIDDLE",
+                    "angle": item.get("angle", 0) % 360,
+                    "reverse": False,
+                    "expansion": 0,
+                    "mirror": False,
+                },
+                silk_id(item),
+            )
 
 
 def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
@@ -963,6 +1221,7 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     }
     native = project.index.get("metadata", {}).get("nativeParts", {})
     native_holes = {r for r, spec in native.items() if spec["role"] == "mounting_hole"}
+    native_holes.update(ref for ref, _ in mechanical_pads(pcb.block))
     offsets = project.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
     sch_refs = _update_components(sch, design, old, False, native_holes=native_holes)
     refs = _update_components(pcb, design, old, True, native_holes=native_holes, offsets=offsets)
@@ -1024,7 +1283,10 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         )
         if legacy:
             outline["polyType"] = "BOARD_OUTLINE"
-        outline["path"] = _outline_path(design.board)
+        outline["path"] = _outline_path(
+            design.board,
+            rounded=design.metadata.get("reference_layout") in ("breath555", "breath555_ring"),
+        )
         outline.setdefault("metadata", {})["edaPersonaBoardMm"] = design.board.model_dump()
         if not outlines:
             pcb.add("POLY", outline)
@@ -1091,6 +1353,10 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
                     body = {}
                 pcb.add("PAD_NET", {**body, "padNet": net.net_name}, uid)
     _write_routing(pcb, old, design.metadata.get("routing"))
+    silk = design.metadata.get("silkscreen")
+    previous_silk = old.metadata.get("silkscreen", []) if old else []
+    if not native and silk is not None and (old is None or silk != previous_silk):
+        _write_silk(pcb, refs, silk, previous_silk)
     files = dict(project.extras)
     for kind, rel in paths.items():
         files[rel] = serialize_document_blocks(project.docs[kind]).encode("utf-8")
@@ -1100,7 +1366,26 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     return files
 
 
-def publish_files(root: Path, files: dict[Path, bytes]) -> None:
+def install_new_directory(stage: Path, root: Path) -> None:
+    """Publish a fresh folder once. Never replace an occupied destination.
+
+    Windows can transiently deny a rename just after the final file is
+    closed. Retry that operation only; never fall back to copying in place.
+    """
+    for delay in (0, 0.01, 0.04, 0.1, 0.24, 0.5):
+        if delay:
+            time.sleep(delay)
+        if os.path.lexists(root):
+            raise FileExistsError("目标目录已被占用，拒绝覆盖 " + root.name)
+        try:
+            stage.rename(root)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or delay == 0.5:
+                raise
+
+
+def publish_files(root: Path, files: dict[Path, bytes], *, create_only=False) -> None:
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root.parent) as temp:
         stage, backup = Path(temp) / "new", Path(temp) / "previous"
@@ -1108,8 +1393,8 @@ def publish_files(root: Path, files: dict[Path, bytes]) -> None:
             path = stage / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        if not root.exists():
-            stage.rename(root)
+        if create_only or not root.exists():
+            install_new_directory(stage, root)
             return
         saved, installed = [], []
         try:
@@ -1249,6 +1534,14 @@ def _encode_sheet(design, project):
     return files
 
 
+def record_written_files(files: dict[Path, bytes], written_hashes: dict[str, str] | None):
+    """Record the encoder's bytes, independent of later reads of the destination."""
+    if written_hashes is not None:
+        written_hashes.update(
+            {rel.as_posix(): hashlib.sha256(raw).hexdigest() for rel, raw in files.items()}
+        )
+
+
 class Eprj3IO:
     @staticmethod
     def project_root(path: Path) -> Path:
@@ -1261,13 +1554,127 @@ class Eprj3IO:
         return path
 
     @staticmethod
-    def verify_offline_routing(written: CircuitDesign, routing: Body | None = None) -> None:
+    def verify_offline_routing(
+        written: CircuitDesign, routing: Body | None = None, *, geometry_only: bool = False
+    ) -> None:
         """Compare saved copper with the generated route, or with its saved index by default."""
         if routing is None:
             if not Eprj3IO.has_offline_routing(written):
                 return
             routing = written._eprj3_source.baseline.metadata["routing"]
+        if geometry_only:
+            evidence = compare_copper(routing, Eprj3IO.read_copper(written))
+            if evidence["changed_nets"] != []:
+                raise Eprj3FormatError("PCB 走线或过孔与工程索引的几何不一致，请核对手工修改")
+            return
         _check_routing(written._eprj3_source.main("PCB"), routing)
+
+    @staticmethod
+    def read_copper(design: CircuitDesign) -> Body:
+        """Read active primitives from the saved PCB, never from index statistics."""
+        return Eprj3IO._linear_copper(design._eprj3_source.main("PCB"))
+
+    @staticmethod
+    def read_native_delivery_copper(design: CircuitDesign, evidence: Body) -> Body:
+        """Read-only manufacturing check for the native builder's two GND planes.
+
+        Ground continuity comes from the desktop inspection of this exact revision.
+        BoardFit edits and revision comparisons still require read_copper().
+        """
+        source = design._eprj3_source
+        hashes = {p.as_posix(): sha for p, sha in source.read_hashes.items()}
+        parts = source.index.get("metadata", {}).get("nativeParts")
+        block = source.main("PCB")
+        if (
+            not hashes
+            or not parts
+            or set(parts) != {c.designator for c in design.components}
+            or evidence.get("native_project_sha256") != hashes
+            or evidence.get("pour_layers") != [1, 2]
+            or evidence.get("poured_regions") != 2
+            or any(
+                evidence.get(k) != [] for k in ("erc", "pcb_drc", "pcb_warnings", "unrouted_pairs")
+            )
+            or any(
+                type(evidence.get(k)) is not int or evidence[k] != 0
+                for k in ("ratline_count", "format_errors")
+            )
+        ):
+            raise Eprj3FormatError("原生工程哈希或覆铜检查证据不符")
+        require_unique_records(block, {"POUR", "POURED"})
+        outlines = [b["path"] for _, b in block.active("POLY") if b.get("layerId") == 11]
+        pours = dict(block.active("POUR"))
+        regions = list(block.active("POURED"))
+        if (
+            len(outlines) != 1
+            or not outlines[0]
+            or len(pours) != 2
+            or len(regions) != 2
+            or {p.get("layerId") for p in pours.values()} != {1, 2}
+            or any(
+                p.get("netName") != "GND"
+                or p.get("path") != outlines
+                or p.get("pourType", {}).get("pourType") != "SOLID"
+                for p in pours.values()
+            )
+            or {tuple(json.loads(uid)) for uid, _ in regions} != {("POURED", uid) for uid in pours}
+            or any(
+                not any(f.get("fill") is True and f.get("path") for f in r["pourFill"])
+                for _, r in regions
+            )
+        ):
+            raise Eprj3FormatError("原生 GND 覆铜与已重建区域不对应")
+        copper = Eprj3IO._linear_copper(block, verified_planes=True)
+        for key, count in (("tracks", "track_segments"), ("vias", "via_count")):
+            if len(copper[key]) != evidence.get(count) or json.dumps(
+                copper[key], sort_keys=True
+            ) != json.dumps(design.metadata["routing"][key], sort_keys=True):
+                raise Eprj3FormatError("原生工程走线或过孔与索引不一致")
+        return copper
+
+    @staticmethod
+    def _linear_copper(block: DocumentBlock, *, verified_planes=False) -> Body:
+        canvases = list(block.active("CANVAS"))
+        if len(canvases) != 1 or canvases[0][1].get("unit") != "mil":
+            raise Eprj3FormatError("PCB 必须有唯一的 CANVAS 且明确单位为 mil")
+        require_unique_records(block, {"LINE", "VIA", "PAD", "COMPONENT", "PAD_NET"})
+        if copper_text(block):
+            raise Eprj3FormatError("铜层文字或属性超出双层直线模型，需原生复核")
+        if (
+            any(
+                b.get("layerId") in (1, 2, 12) or b.get("netName")
+                for kind in ("ARC", "POUR", "FILL", "POLY")
+                if not (verified_planes and kind == "POUR")
+                for _, b in block.active(kind)
+            )
+            or any(
+                type(b.get("layerId")) is not int
+                or b["layerId"] == 12
+                or (b.get("netName") and b["layerId"] not in (1, 2))
+                for _, b in block.active("LINE")
+            )
+            or any(b.get("viaType", "NORMAL") != "NORMAL" for _, b in block.active("VIA"))
+        ):
+            raise Eprj3FormatError("存在面铜、曲线、未知层或特殊过孔，双层直线铜线证据不足")
+        for kind, body in _pcb_routing(block):
+            fields = (
+                ("startX", "startY", "endX", "endY", "width", "layerId")
+                if kind == "LINE"
+                else ("centerX", "centerY", "holeDiameter", "viaDiameter")
+            )
+            if not isinstance(body.get("netName"), str) or not body["netName"].strip():
+                raise Eprj3FormatError("铜线或过孔缺少网络名")
+            if any(type(body.get(k)) not in (float, int) or not isfinite(body[k]) for k in fields):
+                raise Eprj3FormatError("走线或过孔几何字段缺失或格式无效")
+            if kind == "LINE" and (
+                type(body["layerId"]) is not int
+                or body["width"] <= 0
+                or (body["startX"] == body["endX"] and body["startY"] == body["endY"])
+            ):
+                raise Eprj3FormatError("走线层、宽度或端点无效")
+            if kind == "VIA" and not 0 < body["holeDiameter"] < body["viaDiameter"]:
+                raise Eprj3FormatError("过孔尺寸无效")
+        return saved_copper(block)
 
     @staticmethod
     def has_pcb_routing(design: CircuitDesign) -> bool:
@@ -1341,11 +1748,17 @@ class Eprj3IO:
         files[_paths(design.schematic_title, design.sheet_title, design.pcb_title)["PCB"]] = (
             serialize_document_blocks(project.docs["PCB"]).encode("utf-8")
         )
-        publish_files(root, files)
+        publish_files(root, files, create_only=True)
         return root / f"{root.name}.eprj3"
 
     @staticmethod
-    def write(design: CircuitDesign, output_parent_dir: Path) -> Path:
+    def write(
+        design: CircuitDesign,
+        output_parent_dir: Path,
+        *,
+        create_only=False,
+        written_hashes: dict[str, str] | None = None,
+    ) -> Path:
         root = Path(output_parent_dir) / _name(design.project_name)
         source = getattr(design, "_eprj3_source", None)
         project = deepcopy(source) if source else _fresh(design)
@@ -1356,20 +1769,27 @@ class Eprj3IO:
                 raise ValueError("Choose a separate destination for the copy")
             if root.exists():
                 raise ValueError(f"Destination already exists: {root}")
-            publish_files(root, _encode_sheet(design, project))
+            files = _encode_sheet(design, project)
+            publish_files(root, files, create_only=True)
         else:
             files = _encode(design, project)
+            if create_only and os.path.lexists(root):
+                raise FileExistsError("目标工程已存在，拒绝覆盖 " + root.name)
             if any(root.glob("*.eprj3")):
                 require_closed_in_editors(root)
-            publish_files(root, files)
+            publish_files(root, files, create_only=create_only)
+        record_written_files(files, written_hashes)
         return root
 
     @staticmethod
-    def read(project_dir: Path) -> CircuitDesign:
+    def read(project_dir: Path, *, measurements=None) -> CircuitDesign:
         root = Eprj3IO.project_root(project_dir)
         try:
             source, titles = _load(root)
             design = _design(root, source, titles)
+            if measurements is not None or component_dimensions.KEY in design.metadata:
+                attrs = {a.get("Designator"): a for _, _, a in _parts(source.main("PCB"))}
+                component_dimensions.apply_measurements(design, source, attrs, measurements)
         except (KeyError, TypeError, IndexError, AttributeError, ValueError) as exc:
             raise Eprj3FormatError(f"{root.name}: {exc}") from exc
         source.baseline = design.model_copy(deep=True)
@@ -1378,35 +1798,46 @@ class Eprj3IO:
         return design
 
     @staticmethod
-    def validate(project_dir: Path) -> ValidationReport:
-        stats = {"componentCount": 0, "netCount": 0, "overlapCount": 0}
+    def validate(
+        project_dir: Path, *, geometry_only: bool = False, measurements=None
+    ) -> ValidationReport:
+        try:
+            design = Eprj3IO.read(project_dir, measurements=measurements)
+        except (OSError, Eprj3FormatError) as exc:
+            return ValidationReport(
+                is_valid=False,
+                errors=[f"Structure: {exc}"],
+                warnings=[],
+                stats={"componentCount": 0, "netCount": 0, "overlapCount": 0},
+            )
+        return Eprj3IO.validate_loaded(design, geometry_only=geometry_only)
+
+    @staticmethod
+    def validate_loaded(design: CircuitDesign, *, geometry_only: bool = False) -> ValidationReport:
+        """Validate a single disk read so the same records can also drive later gates."""
+        stats = {}
         errors: list[str] = []
         warnings: list[str] = []
+        source = design._eprj3_source
+        errors.extend(f"Integrity: {e}" for e in source.errors + design.validate_integrity())
         try:
-            design = Eprj3IO.read(project_dir)
-        except (OSError, Eprj3FormatError) as exc:
-            errors.append(f"Structure: {exc}")
-        else:
-            source = design._eprj3_source
-            errors.extend(f"Integrity: {e}" for e in source.errors + design.validate_integrity())
-            try:
-                Eprj3IO.verify_offline_routing(design)
-            except Eprj3FormatError as exc:
-                errors.append(f"Integrity: {exc}")
-            warnings.extend(source.warnings)
-            overlaps = design.find_pcb_overlaps()
-            stats.update(
-                componentCount=len(design.components),
-                netCount=len(design.nets),
-                overlapCount=len(overlaps),
-            )
-            for a, b in overlaps:
-                errors.append(f"DFM: overlap between {a} and {b}")
-            spacing = set(design.find_pcb_overlaps(design.dfm.min_component_clearance_mm))
-            for a, b in sorted(spacing - set(overlaps)):
-                errors.append(f"DFM: insufficient clearance between {a} and {b}")
-            for c in design.components:
-                margin = 0 if c.role == "connector" else design.dfm.min_component_to_edge_mm
-                if not design.board.bbox().contains_box(c.pcb_bbox(), margin):
-                    errors.append(f"DFM: {c.designator} violates board edge or margin")
+            Eprj3IO.verify_offline_routing(design, geometry_only=geometry_only)
+        except Eprj3FormatError as exc:
+            errors.append(f"Integrity: {exc}")
+        warnings.extend(source.warnings)
+        overlaps = design.find_pcb_overlaps()
+        stats.update(
+            componentCount=len(design.components),
+            netCount=len(design.nets),
+            overlapCount=len(overlaps),
+        )
+        for a, b in overlaps:
+            errors.append(f"DFM: overlap between {a} and {b}")
+        spacing = set(design.find_pcb_overlaps(design.dfm.min_component_clearance_mm))
+        for a, b in sorted(spacing - set(overlaps)):
+            errors.append(f"DFM: insufficient clearance between {a} and {b}")
+        for c in design.components:
+            margin = 0 if c.role == "connector" else design.dfm.min_component_to_edge_mm
+            if not design.board.bbox().contains_box(c.pcb_bbox(), margin):
+                errors.append(f"DFM: {c.designator} violates board edge or margin")
         return ValidationReport(is_valid=not errors, errors=errors, warnings=warnings, stats=stats)

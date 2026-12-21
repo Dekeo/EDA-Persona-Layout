@@ -1,21 +1,46 @@
-# EDA-Persona & Layout
+# BoardFit AI
 
-**为嘉立创 EDA 专业版打造的多 AI 协作框架（Agent Harness），让新设计沿用你的画图习惯。**
+**按面板设计新板，换板时复用原壳。** 面向嘉立创 EDA 专业版的本地 AI Agent 工作台。
 
-v0.23.0 · Python 3.11+ · [MIT](LICENSE) · #嘉立创EDA AI生态热身赛
+Python 3.11+ · [MIT](LICENSE) · AI Agent 赛道 · #嘉立创EDA AI生态热身赛
 
-从一句话生成 `.eprj3` 工程，或从旧工程提取连线、命名和封装偏好。你可以让不同模型分工规划和审查电路，由本地算法计算器件位置、布线与间距，再对照两个版本决定是否接受改动。
+输入需求，拖动按键、灯窗和接口，审核坐标和锁定范围。确认后，程序把面板位置落实到可编辑的原理图和 PCB。改版时固定原板与原壳规格，比较局部避让和整体重排，在独立副本中逐网回读铜线。保留 `eda_persona_layout` 包、`eda-persona` 命令、原有工程工作流和可选的个人画图偏好。
 
-[快速开始](#快速开始) · [生成示例](#生成一块-555-呼吸灯板) · [已有工程](#按自己的习惯重排) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+[快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+
+**B3 · USB-C 换型，原壳不改**　双击本轮本地交付 `outputs/boardfit-b3/验收入口.html`。从 J1 的旧图纸开始，核对 BF-612 沿边偏移，预览补偿，确认后回读新型号和铜线。试选 BF-613，点击上沿定位高度冲突。BF 系列和焊盘表均为合成演示数据。打开编辑副本前请确认原板、原壳和料号依据。
+
+```powershell
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
+.\.venv\Scripts\eda-persona.exe ui --case B3 --port 0 --output-root outputs/boardfit-b3/workbench
+```
+
+上一轮 `outputs/boardfit/验收入口.html` 保留原始证据。代码变化后，旧复核可能提示版本不同。原案例 **B** 可在「局部」与「留线」之间切换，定位 RAMP 与 C3.1 的交点。**B2** 展示同一位姿下多改的网络。要核对结构余量，打开[四面窄槽案例](docs/boardfit-examples.md#横梁之间的窄槽)，在 PCB 上点 C3 并选择要测量的边。
+
+从头验证可参考[空目录彩排](docs/boardfit-examples.md#在新目录完成本地彩排)。[缺少尺寸的旧工程样例](docs/boardfit-examples.md#旧工程缺失尺寸时)可用于体验导入、补录与原壳冻结。[孔柱避让示例](docs/boardfit-examples.md#用孔柱检验原布线保护)展示器件完全不动时，如何找出必须改变的网络。[文字输入](docs/boardfit-examples.md#用文字调整位置)覆盖灯环定位、限高和原线保护。
 
 ## 快速开始
 
-在项目根目录打开 **Windows PowerShell**。首次安装需要 Python 3.11 或更新版本。已有 `.venv` 可跳过第一行，无需激活。如果只安装了其他受支持版本，请将 `-3.11` 改成对应版本。
+在项目根目录打开 **Windows PowerShell**。本地工作区已有 `.venv` 时，直接执行下面两行。默认使用 Mock，不需要密钥。通过 `Ctrl+C` 结束本次服务，重启后从「评审记录」恢复。
+
+```powershell
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
+.\.venv\Scripts\eda-persona.exe ui --output-root outputs/boardfit/workbench
+```
+
+已有本地交付时，也可以双击 `outputs/boardfit/启动工作台.cmd`。默认地址是 `http://127.0.0.1:8765/`。如果这个端口正在使用，已有服务继续运行。需要另开工作区时可用 `ui --port 0 --output-root outputs/boardfit/another-workbench`，浏览器会打开新分配的本机端口。
+
+<details>
+<summary>仅首次配置 Python 环境时需要</summary>
+
+首次安装需要 Python 3.11 或更新版本。如果只安装了其他受支持版本，请将 `-3.11` 改成对应版本。离线安装需要提前备好依赖。
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
+
+</details>
 
 下面两行在当前 PowerShell 窗口生效。新开窗口时重新执行，后面的示例都用到 `$eda`。
 
@@ -24,17 +49,38 @@ $eda = '.\.venv\Scripts\eda-persona.exe'
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 ```
 
-### 打开本地工作台
+### 五分钟体验
+
+1. [打开工作台](http://127.0.0.1:8765/)，点「保留原壳改版」。查看 70 × 48 mm 原板和横梁，搜索 C3。预览计划，确认并生成。点击表头切换局部与整体方案，点位号、网络或实际走线查看差异。
+2. 选择 B2，横梁下边界改为 18 mm。勾选「增加同位置整板布线对照」，对比保留布线和缩短走线的代价。可选任一通过检查的方案，也可拒绝。本机记录只在主动接受后切换版本。
+3. 选择「面板新建」，拖动灯环中心，或填入「板框 80×50 mm，灯环右移 1 mm」。在单灯示例 C 中依次将 S1 移到 (18.5, 45) 和 (31, 45) mm，体验冲突拦截、修正、接受和回滚。
+4. 本机已有完全离线的嘉立创 EDA 专业版时，在候选下点「在副本上核查 ERC / DRC」。查看客户端报告的规则项、飞线、引脚、器件通道和铜线长度。切换方案时只展示对应记录。[原生检查步骤与边界](docs/boardfit-examples.md#原生检查与回执)说明如何复核异常。
+
+离线验收页提供「立创 EDA 实测」入口时，可从当前候选跳到客户端截图和原始检查记录。直接检查、保存重开和仅几何相同的其他案例分开统计。编辑后需要使用新副本重新检查。
+
+以下命令只操作仓库模板派生的本地副本。可将 `all` 换成 `B`、`B2`、`A`、`C` 单独运行。每份工程应保留整个目录，打开其中同名的 `.eprj3`。
+
+**需要继续编辑时**，在工作台接受方案，切回已接受的那一列，点「生成编辑副本」。把返回的工程索引路径复制到本机编辑器。原板、评审档案和验收页所引用的文件请保持只读。编辑副本与评审分开保存，回滚不会丢掉后续手工修改。详见[另存可编辑工程](docs/boardfit-examples.md#另存可编辑工程)。
+
+验收页中点「打开可编辑示例」可直接找到对应方案的独立工程。若要体验手工修改后的下一次避让，可按[从已编辑的 B 继续改版](docs/boardfit-examples.md#从已编辑的-b-继续改版)导入副本，核对原线、备注和回滚版本。
 
 ```powershell
-& $eda ui
+& $eda boardfit --case all --out outputs/boardfit/replay
 ```
 
-1. 浏览器打开 [本地工作台](http://127.0.0.1:8765/)。选「Mock · 离线生成」和「555 呼吸灯 + Type-C 充电」，第一次运行无需 API 密钥或 EDA 客户端。
-2. 工作台默认生成裸板。需要检查接口开孔、安装孔和限高时，打开「考虑外壳装配」，再点「开始生成」。
+旧壳导入支持本地文件夹工程及原壳 JSON。点击「核对结构尺寸」查阅开孔、支柱和装配余量，筛选待复核项，点击位号定位。两层直线和过孔、实际焊盘、原理图引脚、器件高度等证据完整时才能自动改写副本。复杂铺铜、异形板或特殊焊盘需要额外处理。格式、离线连通性、二维净距、装配几何、原生 ERC/DRC 和实物验证分开记录。
+
+切换候选后点击任一网络，可核对保留原始 ID、属性及顺序的记录数。用[同网钻孔对照](docs/boardfit-examples.md#同网钻孔与保留原记录)体验双层通孔接替旧过孔、保留原线段和禁止改线时的拦截。
+
+在示例 B 里输入「仅允许移动 C3，禁止重布 GND。」可查看沿原线寻找焊盘接点的结果。若只需保持线宽，写「GND 线宽不能改。」即可允许调整线路。选中网络后，差异图用淡蓝色标出保留段、橙色虚线标出移除段、青色标出新增段。详见[保护路径和保留尺寸](docs/boardfit-examples.md#保护路径和保留尺寸)。
+
+### 可选的电路与风格工具
+
+1. 点工作台右上「电路与风格工具」，或打开[原有工作台](http://127.0.0.1:8765/?classic=1)。选「Mock · 离线生成」和「555 呼吸灯 + Type-C 充电」。
+2. 工作台默认生成裸板，可在输入框右侧的推理强度胶囊中切换各厂商模型的推理档位（自动 / 关闭 / 低 / 中 / 高 / 最高），再点「开始生成」。需要按原壳开孔与限高检查时，回到 BoardFit AI 主工作台或使用命令行。
 3. 在右侧查看原理图、PCB 和审查结果。试着输入 **把 USB-C 移到左边缘，板宽增加到 80 mm，并增加测试排针**。预览改板计划，确认范围并生成候选，在「改版对照」中核对差异后再接受。
 
-默认输出到 `outputs/ui/`。用 `Ctrl+C` 停止服务后可继续执行下文命令。端口被占用时运行 `& $eda ui --port 0`，只打印访问地址可加 `--no-browser`。
+`ui` 未指定输出目录时默认使用 `outputs/ui/`。端口占用时运行 `& $eda ui --port 0 --output-root outputs/boardfit/workbench`，只打印地址可加 `--no-browser`。
 
 <details>
 <summary>可选的独立桌面窗口</summary>
@@ -74,6 +120,50 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 
 **离线示例用于验证流程和布局。** 离线工程使用简化符号和封装，缺少原生铺铜。格式校验通过、器件无重叠或未布通数为零都不能替代原生 ERC、DRC 和打样前的人工复核。
 
+### 八灯环与单灯版
+
+在「电路与风格工具」选择「555 八灯环 + Type-C 充电」即可直接生成裸板。也可以沿用快速开始的离线配置，运行下面的命令。
+
+```powershell
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
+$ring = Join-Path '.\outputs' ("ring-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+& $eda wish "555 八灯环呼吸灯" --provider mock --bare-board --out $ring
+$ringProject = Join-Path $ring 'BREATH-555\BREATH-555.eprj3'
+& $eda validate $ringProject
+```
+
+| 离线模板 | 板框 | 器件 / 网络 | 布局 |
+| --- | --- | --- | --- |
+| 555 呼吸灯，命令行默认带安装孔 | 70 × 48 mm | 24 / 14 | 保留单灯电路，D1、D2 和开关在上侧，四角有安装孔 |
+| 555 八灯环，裸板 | 70 × 36 mm | 35 / 22 | 左侧充电与电池接口，右侧以 U2 为中心，LED 和串联电阻分列两圈 |
+
+用默认风格生成时，两套离线原理图都按输入、充电、电池、开关、振荡和驱动分区。安装孔单列在左下方。八灯环中，D1 和 D3 到 D9 以 U2 为中心，每隔 45° 排列在半径 15.5 mm 的外圈。内圈 R8 到 R15 各串联一路 LED。封装和位号沿半径旋转，程序根据焊盘方向让电阻输出端与 LED 阳极相对，间距允许时用一段顶层走线直连。D2 用于指示充电。
+
+离线模板的电阻环半径为 11.5 mm。使用真实器件库时，程序按符号尺寸排版原理图，电阻环半径调整为 10.1 mm，并检查包括焊盘与丝印在内的封装外框间距。八灯环的外框间距下限为 0.8 mm，项目指定更大间距时采用更严格的值。已有工程会保留导入的库和网络。
+
+设计沿用带保护的单节电池接口，串联电阻取示例值。实际亮度、电流和呼吸周期需要结合所选器件验证。
+
+## 生成带 GPIO 排针的 STM32 最小系统板
+
+先执行快速开始里的两条 PowerShell 设置。以下命令使用本地模板和离线封装，保留已有工程。
+
+```powershell
+$run = Join-Path '.\outputs' ("STM32-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+& $eda wish "STM32F103C8T6 最小系统板，Type-C 取电，8 MHz 晶振，SWD，复位键，电源灯，空闲 GPIO 全部引到两排排针" --provider mock --bare-board --out $run
+$project = Join-Path $run 'STM32F103C8T6-Minimal\STM32F103C8T6-Minimal.eprj3'
+& $eda validate $project
+& $eda audit $project --json-out "$run\audit.json"
+Import-Csv "$run\mcu_pinout.csv" | Where-Object 引脚名 -eq PA15
+```
+
+默认参考板为 70 × 48 mm。U2 的 48 个物理脚均联网，J3、J4 各有 20 针，合计引出 33 路 GPIO。PA15 对应 U2 的 38 脚和 J4 的第 10 针。J2 独立引出 SWD、复位、3.3 V 和地。Type-C 仅供电。PA13 / PA14 留给 SWD，PD0 / PD1 留给晶振。使用 PA15、PB3、PB4 前请在固件中核对 JTAG 复用，PB2 兼作 BOOT1。
+
+生成新板时，架构师会按 STM32F103C8T6 或 STM32F030F4P6 的封装脚表补齐空闲 GPIO，保留连接外设的信号。明确指定“不要排针”可关闭自动扩展。其他型号只按可识别的封装脚数和模型声明的端点检查。遇到板宽不足、缺少引脚、调试口缺地等问题时，外部模型会收到具体错误并重试。修订会检查原来要求引出的脚是否仍然接到连接器。
+
+查看工作台的引脚统计和工程包里的 `mcu_pinout.csv`。离线布线逐网检查焊盘、线段和过孔的连通性，原生工程还要求编辑器回读飞线为零。格式校验不验证实物电气性能。投板前按实际采购料号核对焊盘、USB 插座定位、晶振负载、稳压器散热及电源回流路径，再运行客户端 ERC / DRC。
+
+引脚和去耦参考 ST 的 [STM32F103x8/xB 数据手册](https://www.st.com/resource/en/datasheet/stm32f103c8.pdf)、[AN2586 硬件设计指南](https://www.st.com/resource/en/application_note/an2586-getting-started-with-stm32f10xxx-hardware-development-stmicroelectronics.pdf) 和 [STM32F030 数据手册](https://www.st.com/resource/en/datasheet/stm32f030f4.pdf)。
+
 ## 按自己的习惯重排
 
 以下命令沿用上面的变量。处理自己的项目时，把 `$source` 换成已保存的单页工程目录，`$project` 指向其中的同名索引。完整布局和审计还需要对应的 PCB。将输出放在源工程之外，每次重排使用新的目标目录。
@@ -97,11 +187,13 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 
 ## 接入模型与嘉立创 EDA
 
+BoardFit AI 的新工作台默认使用 Mock。已有本机 GGUF 权重与支持 `--offline` 的 llama-server 时，可运行 `& $eda ui --local-model qwen3-vl:4b --output-root outputs/boardfit/workbench`，并在「计划模型」选择本机模型。加载本地文件，不会自动下载。离线开关无法替代供应商选择。下文是「电路与风格工具」的兼容功能，联网供应商和半离线切换均不属于本轮本地复现流程。
+
 | 选择 | 影响 |
 | --- | --- |
 | `--provider mock` | 使用本地模板规划电路，适合复现示例。客户端可用时仍可能尝试原生建图 |
 | `--provider active` | 使用已激活的供应商。工作台还可分别为风格、架构、原理图、布局和审查五个角色指定模型与回退顺序 |
-| `EDA_PERSONA_OFFLINE_ONLY=1` | 停用原生建图、运行模式探测和切换。仍可显式运行官方格式校验，也不会阻止已选的外部模型接收请求 |
+| `EDA_PERSONA_OFFLINE_ONLY=1` | 停用原生建图、运行模式探测和切换。经典工作台仅可用 Mock，仍可显式运行官方格式校验。其他命令行工具的供应商选择独立，离线时须显式使用 Mock 或本机权重 |
 
 供应商与偏好默认保存在 `~/.eda-persona/`。用 `EDA_PERSONA_CONFIG_DIR` 改路径时请选择 Git 仓库外的目录。建议通过 `--api-key-env` 引用密钥，直接填写的密钥会保存在本地配置中。连接外部模型前，请确认允许发送相关设计信息和已启用的 Skill 内容。
 
@@ -115,11 +207,16 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 
 `format-check` 调用官方 CLI 检查 `.esch2`、`.ecfg`、`.epcb2`。后两条命令默认预演，加 `--live` 才会打开工程或执行布局事务。**编辑器打开工程期间，不要从磁盘覆盖同一工程。**
 
+两版均已安装时，运行 `& $eda format-check $ringProject --edition both` 可逐文件查看大陆版和国际版的校验结果。也可指定 `mainland` 或 `international` 只检查其中一版。自动选择模式下，若大陆版首个校验命令无法执行，程序会尝试国际版。官方已返回的格式错误会保留。
+
+原生建图自动选择客户端时，大陆版全离线且国际版已处于半离线或在线模式，会优先用国际版。若大陆版模式查询或工程启动失败，程序也会尝试国际版并使用独立的临时工程。指定了有效的客户端路径时沿用该路径。
+
 要尝试原生建图，先停止工作台，在当前 PowerShell 执行 `Remove-Item Env:EDA_PERSONA_OFFLINE_ONLY -ErrorAction SilentlyContinue` 后重新启动。客户端处于全离线模式时，原生建图会尝试切到半离线。**这个切换影响该客户端的全部窗口，重启后仍生效。** 如需复用本地器件库，见[客户端与模型配置](docs/workflows.md#客户端与模型配置)。
 
 ## 开发检查
 
 ```powershell
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
 .\.venv\Scripts\pytest.exe -q
 .\.venv\Scripts\ruff.exe check src tests
 .\.venv\Scripts\ruff.exe format --check src tests

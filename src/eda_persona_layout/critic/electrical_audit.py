@@ -5,6 +5,7 @@ from collections import defaultdict
 from itertools import product
 from typing import Literal
 
+from ..core.mcu import mcu_issues
 from ..core.models import CircuitDesign, ComponentSpec, Model
 
 
@@ -127,6 +128,9 @@ def run_electrical_audit(
                 auto_fixable=fix,
             )
         )
+
+    for code, ref, message in mcu_issues(design):
+        flag(code, "P1", [ref], [], message, "逐脚核对数据手册、供电、调试和 GPIO 排针")
 
     electrical_pins = {
         (c.designator, p.number): (c, p)

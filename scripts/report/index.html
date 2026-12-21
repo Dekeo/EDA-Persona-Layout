@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>BoardFit AI · 本机验收</title>
+<link rel="stylesheet" href="assets/report.css">
+<link rel="stylesheet" href="assets/dimensions.css">
+<script defer src="assets/evidence.js"></script>
+<script defer src="assets/copper.js"></script>
+<script defer src="assets/dimensions.js"></script>
+<script defer src="assets/report.js"></script>
+</head>
+<body>
+<header id="start"><strong>BoardFit AI</strong><nav aria-label="验收步骤"><a href="#compare">工程对照</a><a href="#cases">复现与截图</a><a href="#proof">测试证据</a></nav><span id="stamp"></span></header>
+<main>
+  <section class="opening">
+    <div>
+      <p class="phase" id="phase"></p>
+      <h1>保留旧壳，避开横梁</h1>
+      <p id="lead"></p>
+      <p class="warning" id="limits"></p>
+      <div class="tabs" id="quick" aria-label="直接查看回读结果"></div>
+      <p class="small" id="launch-tip">本页可直接查看差异。拖动窗口、生成工程请另用 PowerShell 启动工作台。</p>
+    </div>
+    <div id="commands">
+      <div><strong>启动本机工作台</strong><button data-copy="launch">复制</button></div>
+      <pre id="launch"></pre>
+      <div><strong>复现全部案例 · Mock</strong><button data-copy="repeat">复制</button></div>
+      <pre id="repeat"></pre>
+    </div>
+  </section>
+  <section id="compare">
+    <div class="bar"><h2>从原板到候选</h2><div id="cases-nav" class="tabs"></div></div>
+    <div class="work">
+      <div class="graphic">
+        <div class="bar"><div class="tabs" id="modes"></div><div class="tabs">
+          <select id="layer" aria-label="走线层"><option value="0">全部铜层</option><option value="1">顶层</option><option value="2">底层</option></select><button id="fit">全图</button>
+        </div></div>
+        <svg id="drawing" aria-label="PCB 回读实图及铜线差异"></svg>
+        <div class="legend"><span>橙色虚线为移除，青色实线为新增</span><button id="more-info" hidden>查看下方明细</button><span>左下原点 · mm</span><a href="#comparison">切换方案</a><a href="#lookup">继续定位</a></div>
+        <div id="location" tabindex="0" aria-label="器件与网络定位详情" aria-live="polite"></div>
+      </div>
+      <div class="side">
+        <h3 id="case-name"></h3>
+        <div id="comparison"></div>
+        <nav id="case-links" aria-label="当前方案"></nav>
+        <p class="small" id="tradeoff"></p>
+        <form id="lookup"><label for="part">定位器件或网络</label>
+          <div><input id="part" placeholder="输入位号或网络名" list="targets" autocomplete="off" required><datalist id="targets"></datalist><button>定位</button></div>
+          <p id="lookup-note" role="status" class="small"></p>
+        </form>
+        <div id="focus-list"></div>
+        <p class="small" id="scope"></p>
+      </div>
+    </div>
+    <div id="project-files"></div>
+  </section>
+  <section id="cases">
+    <h2>复现步骤与实测结果</h2>
+    <nav id="case-jumps" aria-label="直接查看案例与截图"></nav>
+    <div id="examples"></div>
+  </section>
+  <section id="proof">
+    <h2>测试与验证边界</h2>
+    <nav class="links" id="evidence-nav" aria-label="按证据跳转">
+      <a href="#controls">检错对照</a><a href="#models">模型实测</a><a href="#stress">冲突与恢复</a>
+      <a href="#performance">性能回归</a><a href="#session">浏览器记录</a><a href="#references">交付清单</a>
+    </nav>
+    <div id="checks"></div>
+    <h3>原孔与铜线检错对照</h3>
+    <div id="controls"></div>
+    <h3>模型实测</h3>
+    <div id="models"></div>
+    <h3>变体与失效保护</h3>
+    <div id="stress"></div>
+    <div id="performance"></div>
+    <h3>浏览器操作记录</h3>
+    <div id="session"></div>
+    <div class="links" id="references"><a href="assets/source.json">本轮工程索引</a></div>
+  </section>
+</main>
+<footer>BoardFit AI　·　#嘉立创EDA AI生态热身赛　·　仅本机文件　<a href="#start">回到启动命令</a></footer>
+</body></html>

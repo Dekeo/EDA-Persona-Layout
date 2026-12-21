@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-from .units import normalize_angle_deg
+from .units import normalize_angle_deg, rotated_size
 
 Angle = Annotated[float, AfterValidator(normalize_angle_deg)]
 Role = Literal[
@@ -105,7 +105,8 @@ class ComponentSpec(Model):
     sch_pos: Point2D
     sch_rotation: Angle = 0.0
     pcb_pos: Point2D
-    pcb_rotation: Angle = 0.0
+    # PCB components support arbitrary CCW angles. Only schematic symbols snap to the grid.
+    pcb_rotation: Annotated[float, AfterValidator(lambda angle: angle % 360)] = 0.0
     layer: Literal["top", "bottom"] = "top"
     width_mm: float = Field(gt=0)
     footprint_depth_mm: float = Field(gt=0)
@@ -128,9 +129,7 @@ class ComponentSpec(Model):
         return data
 
     def pcb_bbox(self) -> BBox:
-        w, h = self.width_mm, self.footprint_depth_mm
-        if self.pcb_rotation in (90, 270):
-            w, h = h, w
+        w, h = rotated_size(self.width_mm, self.footprint_depth_mm, self.pcb_rotation)
         x, y = self.pcb_pos.x, self.pcb_pos.y
         return BBox(min_x=x - w / 2, min_y=y - h / 2, max_x=x + w / 2, max_y=y + h / 2)
 

@@ -301,6 +301,142 @@ def test_22_10_manifest_integrity_and_tamper_detection(package, tmp_path):
     assert verify_manifest_integrity(path)["tampered_files"] == [path.name]
 
 
+def test_only_bound_native_ground_pours_can_supply_manufacturing_evidence(monkeypatch):
+    """A native DRC can attest a plane, never turn it into editable linear copper."""
+    from types import SimpleNamespace
+
+    from eda_persona_layout.core.revision_inputs import _read_geometry
+    from eda_persona_layout.eda.eprj3_stream import parse_document_blocks
+
+    path = ["R", 0, 100, 200, 100, 0, 0]
+
+    def record(kind, uid, **values):
+        return json.dumps({"type": kind, "id": uid}) + "||" + json.dumps(values) + "|"
+
+    rows = [
+        record("DOCHEAD", "pcb", docType="PCB", uuid="pcb"),
+        record("CANVAS", "CANVAS", unit="mil"),
+        record("POLY", "outline", layerId=11, polyType="BOARD_OUTLINE", path=path),
+    ]
+    for layer in (1, 2):
+        uid = f"ground{layer}"
+        rows += [
+            record(
+                "POUR",
+                uid,
+                layerId=layer,
+                netName="GND",
+                path=[path],
+                pourType={"pourType": "SOLID"},
+            ),
+            record(
+                "POURED", json.dumps(["POURED", uid]), pourFill=[{"fill": True, "path": [path]}]
+            ),
+        ]
+    rows.append(
+        record(
+            "LINE",
+            "track",
+            layerId=1,
+            netName="SIG",
+            width=10,
+            startX=20,
+            startY=60,
+            endX=100,
+            endY=60,
+        )
+    )
+    (block,) = parse_document_blocks("\n".join(rows))
+    files = {Path("pcb/P.epcb2"): "a" * 64, Path("Demo.eprj3"): "b" * 64}
+    source = SimpleNamespace(
+        read_hashes=files,
+        errors=[],
+        baseline=None,
+        main=lambda key: block,
+        index={"metadata": {"nativeParts": {"R1": {}, "R2": {}}}},
+    )
+    pads = [
+        {
+            "ref": ref,
+            "number": str(number),
+            "net": net,
+            "center": [x * 0.0254, y * 0.0254],
+            "width": 0.25,
+            "height": 0.25,
+            "layers": [1],
+        }
+        for ref, x in [("R1", 20), ("R2", 100)]
+        for number, net, y in [(1, "SIG", 60), (2, "GND", 30)]
+    ]
+    trace = {
+        "native_project_sha256": {p.as_posix(): v for p, v in files.items()},
+        "erc": [],
+        "pcb_drc": [],
+        "pcb_warnings": [],
+        "ratline_count": 0,
+        "format_errors": 0,
+        "unrouted_pairs": [],
+        "pour_layers": [1, 2],
+        "poured_regions": 2,
+        "via_count": 0,
+        "track_segments": 1,
+    }
+    design = SimpleNamespace(
+        _eprj3_source=source,
+        components=[SimpleNamespace(designator=r) for r in ("R1", "R2")],
+        nets=[
+            SimpleNamespace(net_name=n, nodes=[("R1", k), ("R2", k)])
+            for n, k in [("SIG", "1"), ("GND", "2")]
+        ],
+        metadata={
+            "routing_pads": pads,
+            "routing": {
+                "vias": [],
+                "tracks": [
+                    {
+                        "net": "SIG",
+                        "start": [0.508, 1.524],
+                        "end": [2.54, 1.524],
+                        "width": 0.254,
+                        "layer": 1,
+                    }
+                ],
+            },
+        },
+    )
+    monkeypatch.setattr(Eprj3IO, "read", lambda project: design)
+
+    def check(evidence):
+        warnings = []
+        _, copper = _read_geometry(None, 1, warnings, native_delivery=evidence)
+        return warnings, copper
+
+    with pytest.raises(ValueError, match="面铜"):
+        Eprj3IO.read_copper(design)
+    warnings, copper = check(trace)
+    assert not warnings and len(copper["tracks"]) == 1
+    for changes in (
+        {"native_project_sha256": {}},
+        {"pcb_drc": [1]},
+        {"ratline_count": 1},
+        {"poured_regions": 0},
+        {"track_segments": 0},
+        {"erc": None},
+        {"pcb_warnings": ["bad"]},
+    ):
+        assert check({**trace, **changes})[0]
+    assert check(None)[0]
+    pads[-2]["center"] = [4.0, 1.524]
+    warnings, copper = check(trace)
+    assert warnings and copper["disconnected_net"] == "SIG"
+    pads[-2]["center"] = [2.54, 1.524]
+    next(block.active("POURED"))[1]["pourFill"] = []
+    assert check(trace)[0]
+    next(block.active("POURED"))[1]["pourFill"] = [{"fill": True, "path": [path]}]
+    next(block.active("POUR"))[1]["netName"] = "SIG"
+    assert check(trace)[0]
+
+
 INTERNATIONAL = discover_lceda_executable("international")
 
 

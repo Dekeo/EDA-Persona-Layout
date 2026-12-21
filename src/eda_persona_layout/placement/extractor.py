@@ -4,6 +4,8 @@ import re
 from collections import defaultdict
 
 from ..core.models import CircuitDesign, ComponentSpec
+from ..eda.package_geometry import header_length
+from .breath555 import RING_LEDS, RING_RADIUS_MM
 from .constraints import (
     EDGE_ANGLE,
     BoardEdgeConstraint,
@@ -136,6 +138,26 @@ class ConstraintExtractor:
                     if edge == "none":
                         edge = profile.primary_io_edge
                 rotation = EDGE_ANGLE[edge]
+                row = header_length(c)
+                native = bool(design.metadata.get("lcsc_resolution"))
+                if native and design.metadata.get("mcu_breakout") and len(c.pins) >= 2:
+                    ends = {p.number: p.offset for p in c.pins}
+                    if "1" in ends and "2" in ends:
+                        dx = ends["2"].x - ends["1"].x
+                        dy = ends["2"].y - ends["1"].y
+                        if (
+                            abs(max(abs(dx), abs(dy)) - 2.54) < 0.02
+                            and min(abs(dx), abs(dy)) < 0.02
+                        ):
+                            along = 0 if dx > 2 else 180 if dx < -2 else 90 if dy > 2 else 270
+                            rotation = (
+                                {"bottom": 0, "top": 180, "right": 90, "left": 270}[edge] - along
+                            ) % 360
+                elif row and (row >= 5 or design.metadata.get("mcu_breakout")):
+                    # Pin 1 starts at the left of the bottom row, right of the top row.
+                    rotation = {"bottom": 0, "top": 180, "right": 90, "left": 270}[edge]
+                if c.package == "TYPE-C-SMD_TYPE-C-6P_1" and not native:
+                    rotation = (EDGE_ANGLE[edge] - 90) % 360
                 # For a native side-entry USB receptacle the contact row sits at the
                 # rear. Face the mouth outward even when the library uses a different zero.
                 if design.metadata.get("lcsc_resolution") and "usb" in description and c.pins:
@@ -154,6 +176,9 @@ class ConstraintExtractor:
                         edge=edge,
                         setback_mm=max(0.4, design.dfm.min_copper_to_edge_mm)
                         if design.metadata.get("lcsc_resolution")
+                        or row
+                        and row >= 5
+                        or c.package == "TYPE-C-SMD_TYPE-C-6P_1"
                         else 0,
                         expected_rotation=rotation,
                         plug_clearance_mm=c.plug_clearance_mm if include_enclosure else 0,
@@ -192,11 +217,21 @@ class ConstraintExtractor:
                             a.designator,
                         ),
                     )
-                    matching_pins = [
-                        p.number
+                    connected_pins = [
+                        p
                         for p in anchor.pins
                         if p.net in rails & nets[ref] and (p.offset.x or p.offset.y)
                     ]
+                    # RESET/EN can share a rail with VCC but are not supply pins.
+                    supplies = [
+                        p
+                        for p in connected_pins
+                        if re.fullmatch(
+                            r"(?:VCC|VDD|VIN|VDDA|AVDD|AVCC|VBAT)(?:_?\d+)?", p.name.upper()
+                        )
+                    ]
+                    supplies.sort(key=lambda p: p.name.upper() == "VBAT")
+                    matching_pins = [p.number for p in supplies or connected_pins]
                     if matching_pins:
                         key = (anchor.designator, tuple(matching_pins))
                         pin = matching_pins[pin_usage[key] % len(matching_pins)]
@@ -213,7 +248,17 @@ class ConstraintExtractor:
                 signal_parts = [a for a in connected if signals & nets[a.designator]]
                 anchor = next((a for a in signal_parts if a.role == "mcu"), None)
                 if anchor:
-                    cluster(anchor, [c, *(a for a in signal_parts if _capacitor(a))], "crystal", 9)
+                    pin = next(
+                        (
+                            p.number
+                            for p in anchor.pins
+                            if p.net in signals and (p.offset.x or p.offset.y)
+                        ),
+                        None,
+                    )
+                    cluster(
+                        anchor, [c, *(a for a in signal_parts if _capacitor(a))], "crystal", 9, pin
+                    )
             elif c.role == "power":
                 power_nodes = rails | {
                     n for n in nets[ref] if re.search(r"(^|[_\d])(SW|LX|PH)($|[_\d])", n.upper())
@@ -247,6 +292,20 @@ class ConstraintExtractor:
                     and grounds & nets[a.designator]
                 )
                 cluster(c, members, "power_loop", 11)
+        if design.metadata.get("reference_layout") == "breath555_ring" and set(RING_LEDS) <= set(
+            ui
+        ):
+            # The switch and charging indicator still form a straight row at the edge.
+            ui = [ref for ref in ui if ref not in RING_LEDS]
+            result.user_facing_groups.append(
+                UserFacingGroupConstraint(
+                    name="breath555_ring",
+                    designators=list(RING_LEDS),
+                    align_axis="radial",
+                    center_designator="U2",
+                    radius_mm=RING_RADIUS_MM,
+                )
+            )
         if include_enclosure and ui:
             result.user_facing_groups.append(UserFacingGroupConstraint(designators=ui))
         power = [c.designator for c in parts if c.role == "power" or c.module.casefold() == "power"]

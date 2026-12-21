@@ -99,11 +99,14 @@ for (const {net,tip,dx,dy,stub} of branches) {
     line(choice.bend,choice.next,net);
     flagEnds.push({net,end:choice.next,half,sign});
 }
+// Two legal endpoints can be an odd number of 5-unit grid steps apart.
+// Snap only the intermediate bend, never the library pin or its stub.
+const midpoint=(a,b)=>5*Math.round((a+b)/10);
 for (const [net,pins] of tips) {
     if (pins.length!==2 || pins[0].module!==pins[1].module || pins[0].ref===pins[1].ref) continue;
     const [a,b]=pins.map(p=>p.tip);
     if (Math.hypot(a[0]-b[0],a[1]-b[1])>300) continue;
-    const mx=(a[0]+b[0])/2, my=(a[1]+b[1])/2;
+    const mx=midpoint(a[0],b[0]), my=midpoint(a[1],b[1]);
     for (const bends of [[[a[0],b[1]]],[[b[0],a[1]]],[[mx,a[1]],[mx,b[1]]],[[a[0],my],[b[0],my]]]) {
         const points=[a,...bends,b];
         if (!points.slice(1).every((q,i)=>clear(points[i],q,net))) continue;

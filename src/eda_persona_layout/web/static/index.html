@@ -3,11 +3,145 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>EDA Persona Studio · 许愿式硬件工作台</title>
-    <link rel="stylesheet" href="/style.css" />
-    <script defer src="/app.js"></script>
+    <title>BoardFit AI · 本地硬件工作台</title>
+    <script defer src="/entry.js" data-classic="/app.js"></script>
   </head>
-  <body>
+  <body hidden>
+    <template id="bf-ui">
+      <header class="mast">
+        <a class="wordmark" href="/" aria-label="BoardFit AI 首页">
+          <svg viewBox="0 0 36 36" aria-hidden="true">
+            <rect x="1" y="1" width="34" height="34" rx="8" fill="#096868"/>
+            <path d="M8 26V10h14l5 5-4 4H13m0 0 6 7h7" fill="none" stroke="white" stroke-width="2.2" stroke-linejoin="round"/>
+            <g fill="#ffcc70"><circle cx="8" cy="26" r="2.2"/><circle cx="13" cy="19" r="2.2"/><circle cx="26" cy="26" r="2.2"/></g>
+          </svg>
+          BoardFit AI
+        </a>
+        <nav aria-label="工作方式">
+          <button id="bf-new" aria-pressed="true">面板新建</button>
+          <button id="bf-reuse" aria-pressed="false">保留原壳改版</button>
+          <button id="bf-replace" aria-pressed="false">USB-C 换型</button>
+        </nav>
+        <div class="utilities"><span class="local">本机离线</span><button class="link" id="bf-history">评审记录</button><a href="/?classic=1">电路设计与问答</a></div>
+      </header>
+      <dialog id="bf-archive" aria-labelledby="bf-archive-title">
+        <div class="line"><h2 id="bf-archive-title">本机评审记录</h2>
+          <form method="dialog"><button class="link">关闭</button></form>
+        </div>
+        <p class="hint" id="bf-archive-status" aria-live="polite">重新查看已生成的方案。打开记录不会接受改动。</p>
+        <div id="bf-recent"></div>
+      </dialog>
+      <main class="bench">
+        <aside class="source" aria-label="设计输入">
+          <div class="group">
+            <label for="bf-case" class="heading">设计起点</label>
+            <select id="bf-case">
+              <option value="A">A　555 八灯环</option>
+              <option value="B">B　旧壳限高</option>
+              <option value="B2">B2　加宽横梁</option>
+              <option value="B3">B3　USB-C 换型</option>
+              <option value="C">C　单灯与按键</option>
+              <option value="import">导入本地工程</option>
+            </select>
+            <div id="bf-import" hidden>
+              <label for="bf-project">.eprj3 或工程目录</label>
+              <input id="bf-project" placeholder="粘贴本机路径" autocomplete="off">
+              <label for="bf-shell">原壳或开孔清单 JSON</label>
+              <input id="bf-shell" placeholder="缺省时从原板推算" autocomplete="off">
+              <button id="bf-load" class="wide">读取原板</button>
+              <button id="bf-load-b3" class="wide">按原壳评估换型</button>
+            </div>
+            <div class="line"><label for="bf-w">板框尺寸 · mm</label><button id="bf-resize" class="link">更新</button></div>
+            <div class="pair">
+              <input id="bf-w" type="number" min="10" max="300" value="70" aria-label="板宽">
+              <span>×</span><input id="bf-h" type="number" min="10" max="300" value="48" aria-label="板高">
+            </div>
+            <div id="bf-info" class="hint"></div>
+            <button id="bf-dimensions" class="wide" hidden>核对结构尺寸</button>
+            <form id="bf-find-form" class="line">
+              <input id="bf-find" list="bf-suggestions" aria-label="查找位号或网络" placeholder="位号或网络" autocomplete="off">
+              <datalist id="bf-suggestions"></datalist>
+              <button type="submit" class="link">定位</button>
+            </form>
+          </div>
+          <div class="group inventory">
+            <div class="line"><h2>结构件</h2><span id="bf-count"></span></div>
+            <div class="list-head"><span>位号</span><span>X</span><span>Y</span></div>
+            <div id="bf-items"></div>
+          </div>
+          <details class="group" id="bf-sources">
+            <summary>尺寸来源与基准</summary>
+            <div id="bf-origin"></div>
+          </details>
+        </aside>
+        <section class="canvas" aria-label="板框与 PCB">
+          <div class="tools">
+            <div class="views">
+              <button id="bf-panel" aria-pressed="true">面板</button>
+              <button id="bf-baseline" aria-pressed="false">原板</button>
+              <button id="bf-after" aria-pressed="false" hidden>候选</button>
+              <button id="bf-delta" aria-pressed="false" hidden>差异</button>
+            </div>
+            <div class="tools-end"><button id="bf-undo" title="撤销 Ctrl+Z">撤销</button>
+              <select id="bf-layer" aria-label="显示铜层" hidden>
+                <option value="0">双层</option><option value="1">顶层</option><option value="2">底层</option>
+              </select>
+              <button id="bf-fit" title="适合窗口">全图</button>
+            </div>
+          </div>
+          <div id="bf-stage">
+            <svg id="bf-board" aria-label="交互式 PCB 面板，左下原点，Y 向上" role="group"></svg>
+            <div id="bf-withheld" role="status" hidden>
+              <strong>评审文件未通过核对</strong>
+              <p>本组方案的 PCB 图与统计已隐藏。<br>恢复原文件后，可重读评审记录。</p>
+            </div>
+            <div id="bf-busy" role="status" hidden></div>
+          </div>
+          <div class="readout"><span id="bf-caption">左下原点　Y ↑</span><span id="bf-cursor">mm</span></div>
+          <div id="bf-edit">
+            <div class="line"><strong id="bf-ref">选择结构件</strong><span id="bf-kind" class="hint"></span></div>
+            <div class="coords">
+              <label>X <input id="bf-x" type="number" step="0.05"></label>
+              <label>Y <input id="bf-y" type="number" step="0.05"></label>
+              <button id="bf-place">定位</button><button id="bf-lock">锁定</button>
+              <label id="bf-grouplabel"><input type="checkbox" id="bf-group" checked>整组移动</label>
+            </div>
+          </div>
+          <div id="bf-inspect" hidden></div>
+        </section>
+        <aside class="plan" aria-label="设计计划和评审">
+          <div id="bf-input">
+            <div id="bf-connector" class="group" hidden></div>
+            <div class="group">
+              <div class="line"><label class="heading" for="bf-wish">设计要求</label><select id="bf-model" aria-label="计划模型"><option value="mock">Mock 离线</option></select></div>
+              <textarea id="bf-wish" rows="4" maxlength="4000"></textarea>
+              <div id="bf-tip" class="hint"></div>
+            </div>
+            <div class="group">
+              <div class="line" id="bf-limit-title"><h2>限高区</h2><button id="bf-add" class="link">＋ 添加</button></div>
+              <h2 id="bf-freeze" hidden>换型保护范围</h2>
+              <div id="bf-zones"></div>
+              <label for="bf-locked">额外锁定的位号</label>
+              <input id="bf-locked" placeholder="例如 U1、R3">
+              <label for="bf-protected">禁止改线的网络</label>
+              <input id="bf-protected" placeholder="例如 LEDK、BAT">
+              <label class="net-lock"><input type="checkbox" id="bf-preserve">锁定与初始冲突无关的布线</label>
+              <label class="net-lock"><input type="checkbox" id="bf-retrace">增加同位置整板布线对照</label>
+            </div>
+            <div class="group">
+              <div class="line"><label for="bf-tol">中心偏差上限 · mm</label>
+                <input id="bf-tol" type="number" min="0.001" max="1" step="0.01" value="0.1"></div>
+              <p class="hint">确认计划后才生成独立工程。原板与原壳文件始终只读。</p>
+            </div>
+          </div>
+          <div id="bf-output" hidden></div>
+          <div class="actions">
+            <div id="bf-error" role="alert" hidden></div>
+            <div id="bf-buttons"><button id="bf-plan" class="primary wide">预览设计计划</button></div>
+          </div>
+        </aside>
+      </main>
+    </template>
     <!-- Icon sprite: referenced through <use href="#i-…">; no external fonts or CDNs. -->
     <svg class="sprite" aria-hidden="true" focusable="false">
       <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3" /><path d="M9.5 4.5v15" /></symbol>
@@ -48,7 +182,7 @@
             </button>
             <span class="brand">
               <svg class="ic brand-ic"><use href="#i-chip" /></svg>
-              <strong>EDA Persona</strong><span class="studio">STUDIO</span>
+              <a href="/" title="返回面板工作台"><strong>BoardFit AI</strong></a>
             </span>
           </div>
 
@@ -57,9 +191,6 @@
           </button>
 
           <nav class="side-nav" aria-label="功能导航">
-            <button type="button" data-view="persona" class="nav-feature">
-              <svg class="ic"><use href="#i-spark" /></svg>个人风格与重排<span class="nav-new">NEW</span>
-            </button>
             <button type="button" data-view="providers">
               <svg class="ic"><use href="#i-plug" /></svg>供应商管理
             </button>
@@ -119,7 +250,7 @@
             <span id="topbar-tags" class="topbar-tags"></span>
           </div>
           <div class="topbar-right">
-            <button type="button" class="btn ghost" id="topbar-new" hidden>
+            <button type="button" class="btn ghost" id="topbar-new" aria-label="新建设计" hidden>
               <svg class="ic"><use href="#i-plus" /></svg>新建
             </button>
             <button type="button" class="btn ghost" id="close-wish-result" hidden>
@@ -140,7 +271,7 @@
               <div class="hero">
                 <svg class="ic hero-ic"><use href="#i-chip" /></svg>
                 <h1>许愿式硬件工作台</h1>
-                <span class="ver-badge">v0.23.0</span>
+                <span class="ver-badge">v0.24.0</span>
               </div>
 
               <form id="wish-form" class="wish-form" novalidate>
@@ -184,18 +315,13 @@
                           <option value="mode:mock">🧪 Mock · 离线生成</option>
                         </optgroup>
                       </select>
-                      <div class="composer-switches">
-                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图，关闭时使用所选风格预设">
-                          <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
-                        </button>
-                        <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
-                          <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">考虑外壳装配</span>
-                        </button>
-                      </div>
-                      <span class="persona-state" data-persona-state></span>
                     </div>
                     <div class="composer-right">
                       <span id="model-hint" class="model-hint ellipsis">Mock 离线</span>
+                      <button type="button" class="reasoning-trigger" data-reasoning-trigger data-effort="auto"
+                        aria-label="推理强度，自动" aria-haspopup="dialog" aria-controls="reasoning-card" aria-expanded="false">
+                        <svg class="ic" aria-hidden="true"><use href="#i-bolt" /></svg><span>自动</span>
+                      </button>
                       <button type="submit" id="send" class="send" aria-label="开始生成" title="开始生成 (Enter)">
                         <svg class="ic"><use href="#i-up" /></svg>
                         <span class="spinner" aria-hidden="true"></span>
@@ -203,158 +329,13 @@
                     </div>
                   </div>
                 </div>
-                <p class="composer-tip">Enter 发送 · Shift + Enter 换行 · 默认生成裸板 Demo，开启「考虑外壳装配」可同时生成板壳预览</p>
+                <p class="composer-tip">Enter 发送 · Shift + Enter 换行</p>
               </form>
 
               <div id="eda-float" class="eda-float"><span id="eda-float-dot" class="dot"></span><span id="eda-float-text">检测中…</span></div>
             </div>
 
             <div id="wish-result" class="wish-result" hidden></div>
-          </section>
-
-          <!-- 个人风格与旧图重排 -->
-          <section id="persona" class="view page persona-page" hidden>
-            <div class="page-head ps-hero">
-              <div>
-                <span class="ps-eyebrow"><svg class="ic"><use href="#i-spark" /></svg>核心能力 · 懂你的画图习惯</span>
-                <h2>个人风格与旧图重排</h2>
-                <p>从工程师旧图学习画图习惯，在陌生新图上零断网复现，并从手动改图中持续学习。</p>
-              </div>
-              <button type="button" class="btn" id="ps-reset"><svg class="ic"><use href="#i-undo" /></svg>重置为默认配置</button>
-            </div>
-
-            <div class="ps-tabs" role="tablist" aria-label="个人风格分页">
-              <button type="button" role="tab" id="ps-tab-habits" data-ps-tab="habits" aria-controls="ps-habits" aria-selected="true"><span class="ps-num">1</span>个人习惯配置</button>
-              <button type="button" role="tab" id="ps-tab-restyle" data-ps-tab="restyle" aria-controls="ps-restyle" aria-selected="false" tabindex="-1"><span class="ps-num">2</span>重排陌生工程</button>
-              <button type="button" role="tab" id="ps-tab-learn" data-ps-tab="learn" aria-controls="ps-learn" aria-selected="false" tabindex="-1"><span class="ps-num">3</span>从手改中学习</button>
-            </div>
-
-            <!-- Tab 1 -->
-            <div class="ps-panel" id="ps-habits" role="tabpanel" aria-labelledby="ps-tab-habits">
-              <article class="set-card">
-                <header class="set-card-head">
-                  <h3>导入历史工程</h3>
-                  <p>添加 1 个或多个本地嘉立创EDA专业版工程目录（含 .eprj3），系统逐项统计你的画图习惯与证据，原工程只读。</p>
-                </header>
-                <div class="ps-body">
-                  <div class="path-row">
-                    <input id="ps-hist-input" class="set-input mono" type="text" spellcheck="false" placeholder="粘贴或选择工程目录，例如 D:\boards\old_board" aria-label="历史工程目录" />
-                    <button type="button" class="btn" id="ps-hist-pick"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
-                    <button type="button" class="btn" id="ps-hist-add"><svg class="ic"><use href="#i-plus" /></svg>添加到列表</button>
-                  </div>
-                  <div id="ps-hist-list" class="ps-chips" aria-live="polite"></div>
-                  <div class="ps-actions">
-                    <button type="button" class="btn" id="ps-extract-preview">预览提取结果</button>
-                    <button type="button" class="btn primary" id="ps-extract-save"><svg class="ic"><use href="#i-check" /></svg>提取并保存为个人配置</button>
-                  </div>
-                </div>
-              </article>
-
-              <article class="set-card">
-                <header class="set-card-head ps-card-head">
-                  <div>
-                    <h3>逐项习惯清单</h3>
-                    <p>每一项都可单独关闭或微调；修改即时保存到本机个人配置，重启后自动生效。</p>
-                  </div>
-                  <span id="ps-pref-summary" class="badge"></span>
-                </header>
-                <div id="ps-preview-banner" class="ps-banner" hidden></div>
-                <div id="ps-pref-list" class="ps-prefs"></div>
-              </article>
-
-              <div class="ps-foot">
-                <span class="muted">个人配置保存在本机 ~/.eda-persona/personal_style.json</span>
-                <button type="button" class="btn danger" id="ps-reset-bottom">恢复默认配置</button>
-              </div>
-            </div>
-
-            <!-- Tab 2 -->
-            <div class="ps-panel" id="ps-restyle" role="tabpanel" aria-labelledby="ps-tab-restyle" hidden>
-              <article class="set-card">
-                <header class="set-card-head">
-                  <h3>重排陌生工程</h3>
-                  <p>只读原图，在独立副本中按所选风格重排单页原理图，并用独立逐脚网表复核连接关系；PCB 文件保持不变。</p>
-                </header>
-                <div class="ps-body">
-                  <label class="ps-field" for="ps-src">目标单页工程目录</label>
-                  <div class="path-row">
-                    <input id="ps-src" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\target" />
-                    <button type="button" class="btn" data-pick-into="ps-src"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
-                  </div>
-                  <label class="ps-field" for="ps-out">副本输出目录<small>（留空自动生成独立副本，绝不覆盖原图）</small></label>
-                  <div class="path-row">
-                    <input id="ps-out" class="set-input mono" type="text" spellcheck="false" placeholder="留空 = 默认工作区下自动新建副本目录" />
-                    <button type="button" class="btn" data-pick-into="ps-out"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
-                  </div>
-                  <div class="ps-options">
-                    <button type="button" class="pill-toggle" role="switch" aria-checked="true" id="ps-use-personal">
-                      <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">使用已确认个人风格</span>
-                    </button>
-                    <label class="chip ps-preset" id="ps-preset-wrap" hidden title="原理图风格预设">
-                      <svg class="ic"><use href="#i-folder" /></svg>
-                      <select id="ps-preset" aria-label="重排风格预设"></select>
-                    </label>
-                    <label class="check"><input type="checkbox" id="ps-preserve" checked /><span>默认保留原网络名</span></label>
-                  </div>
-                  <div class="ps-actions">
-                    <span id="ps-restyle-progress" class="ps-progress" hidden><span class="mon-dot"></span><span id="ps-restyle-msg">正在重排…</span><span class="mono" id="ps-restyle-timer">0.0 s</span></span>
-                    <button type="button" class="btn primary" id="ps-restyle-run"><svg class="ic"><use href="#i-spark" /></svg>开始风格重排并逐脚复核</button>
-                  </div>
-                </div>
-              </article>
-              <div id="ps-restyle-result" class="ps-result" aria-live="polite"></div>
-            </div>
-
-            <!-- Tab 3 -->
-            <div class="ps-panel" id="ps-learn" role="tabpanel" aria-labelledby="ps-tab-learn" hidden>
-              <article class="set-card">
-                <header class="set-card-head">
-                  <h3>从手动修改中学习</h3>
-                  <p>对比工具生成的工程与你手改后的工程，提取可复用的习惯差异，逐条由你决定是否采纳。</p>
-                </header>
-                <div class="ps-body">
-                  <label class="ps-field" for="ps-gen">工具生成的原工程目录</label>
-                  <div class="path-row">
-                    <input id="ps-gen" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\draft" />
-                    <button type="button" class="btn" data-pick-into="ps-gen"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
-                  </div>
-                  <label class="ps-field" for="ps-edit">工程师手改后的工程目录</label>
-                  <div class="path-row">
-                    <input id="ps-edit" class="set-input mono" type="text" spellcheck="false" placeholder="例如 D:\boards\revised" />
-                    <button type="button" class="btn" data-pick-into="ps-edit"><svg class="ic"><use href="#i-folder" /></svg>选择文件夹…</button>
-                  </div>
-                  <div class="ps-actions">
-                    <button type="button" class="btn primary" id="ps-learn-run"><svg class="ic"><use href="#i-search" /></svg>分析手改差异</button>
-                  </div>
-                </div>
-              </article>
-
-              <article class="set-card" id="ps-cand-card" hidden>
-                <header class="set-card-head ps-card-head">
-                  <div>
-                    <h3>候选偏好审核</h3>
-                    <p>「仅本次」只作用于下一次开启「参考个人工程」的出图或重排；「保存」写入个人配置，可随时撤销。</p>
-                  </div>
-                  <span id="ps-cand-count" class="badge"></span>
-                </header>
-                <div id="ps-cand-warn" class="ps-warns"></div>
-                <div id="ps-cand-list" class="ps-cands"></div>
-                <div class="ps-card-foot">
-                  <button type="button" class="btn primary" id="ps-learn-apply"><svg class="ic"><use href="#i-check" /></svg>确认应用所选决策</button>
-                </div>
-              </article>
-
-              <article class="set-card">
-                <header class="set-card-head ps-card-head">
-                  <div>
-                    <h3>最近学习记录</h3>
-                    <p>每次「保存到个人配置」都会生成一条记录，撤销时按批次恢复到学习前的值。</p>
-                  </div>
-                  <button type="button" class="btn sm" id="ps-learn-undo"><svg class="ic"><use href="#i-undo" /></svg>撤销上次保存的学习项</button>
-                </header>
-                <div id="ps-history" class="ps-history"></div>
-              </article>
-            </div>
           </section>
 
           <!-- 供应商管理 -->
@@ -522,7 +503,7 @@
                       <p>配置本机嘉立创EDA专业版客户端与自愈策略。</p>
                     </header>
                     <div class="set-row stack" data-keywords="lceda_edition EDA 客户端版本 大陆版 国际版 嘉立创EDA EasyEDA Pro 自动检测">
-                      <div class="set-label"><strong>EDA 客户端版本</strong><small>lceda_edition · 决定建图、重排复核、制造导出与「在立创EDA中打开」调用哪个客户端</small></div>
+                      <div class="set-label"><strong>EDA 客户端版本</strong><small>lceda_edition · 决定建图、制造导出与「在立创EDA中打开」调用哪个客户端</small></div>
                       <div class="set-control grow wrap edition-control">
                         <div class="segmented pill-seg" id="lceda-edition" role="radiogroup" aria-label="EDA 客户端版本">
                           <button type="button" role="radio" data-edition="auto" aria-checked="false">自动检测</button>
@@ -684,18 +665,13 @@ prices/demo.json</pre>
                 </div>
                 <select id="chat-model-choice" class="mini-select" aria-label="模型与调度方式"></select>
                 <button type="button" id="plan-preview" class="btn sm" aria-expanded="false" aria-controls="change-plan">预览改板计划</button>
-                <div class="composer-switches">
-                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-persona-toggle title="开启后按已保存的个人画图习惯出图，关闭时使用所选风格预设">
-                    <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">参考个人工程</span>
-                  </button>
-                  <button type="button" class="pill-toggle" role="switch" aria-checked="false" data-enclosure-toggle title="默认生成裸板 Demo，开启后考虑装配约束并生成外壳文件">
-                    <span class="pill-track" aria-hidden="true"><span class="pill-knob"></span></span><span class="pill-label">考虑外壳装配</span>
-                  </button>
-                </div>
-                <span class="persona-state" data-persona-state></span>
               </div>
               <div class="composer-right">
                 <span id="chat-model-hint" class="model-hint ellipsis"></span>
+                <button type="button" class="reasoning-trigger" data-reasoning-trigger data-effort="auto"
+                  aria-label="推理强度，自动" aria-haspopup="dialog" aria-controls="reasoning-card" aria-expanded="false">
+                  <svg class="ic" aria-hidden="true"><use href="#i-bolt" /></svg><span>自动</span>
+                </button>
                 <button type="submit" id="chat-send" class="send" aria-label="发送" title="发送 (Enter)">
                   <svg class="ic"><use href="#i-up" /></svg>
                   <span class="spinner" aria-hidden="true"></span>
@@ -757,6 +733,75 @@ prices/demo.json</pre>
       </aside>
         <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       </main>
+    </div>
+
+    <section id="reasoning-card" class="reasoning-card" role="dialog" aria-label="推理强度" hidden>
+      <header>
+        <svg class="ic" aria-hidden="true"><use href="#i-bolt" /></svg>
+        <strong id="reasoning-title" aria-live="polite">自动 Auto</strong>
+        <button type="button" id="reasoning-reset" aria-label="恢复自动推理" title="恢复自动">↺</button>
+      </header>
+      <p id="reasoning-model"></p>
+      <p id="reasoning-hint"></p>
+      <div class="reasoning-controls">
+        <div class="reasoning-scale">
+          <div class="reasoning-track" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <input id="reasoning-slider" type="range" min="0" max="4" step="1" value="2"
+            aria-label="手动推理强度" aria-describedby="reasoning-hint" />
+          <div class="reasoning-labels" role="group" aria-label="手动档位快捷选择">
+            <button type="button" tabindex="-1" data-effort-step="off">关</button>
+            <button type="button" tabindex="-1" data-effort-step="low">低</button>
+            <button type="button" tabindex="-1" data-effort-step="medium">中</button>
+            <button type="button" tabindex="-1" data-effort-step="high">高</button>
+            <button type="button" tabindex="-1" data-effort-step="max">极高</button>
+          </div>
+        </div>
+        <button type="button" id="reasoning-auto" aria-label="自动推理" title="自动" aria-pressed="true">∞</button>
+      </div>
+    </section>
+
+    <!-- Retired view. Keep its public fragment IDs inert for older integrations. -->
+    <div id="persona" hidden inert>
+      <span id="ps-reset"></span>
+      <span id="ps-tab-habits"></span>
+      <span id="ps-tab-restyle"></span>
+      <span id="ps-tab-learn"></span>
+      <span id="ps-habits"></span>
+      <span id="ps-hist-input"></span>
+      <span id="ps-hist-pick"></span>
+      <span id="ps-hist-add"></span>
+      <span id="ps-hist-list"></span>
+      <span id="ps-extract-preview"></span>
+      <span id="ps-extract-save"></span>
+      <span id="ps-pref-summary"></span>
+      <span id="ps-preview-banner"></span>
+      <span id="ps-pref-list"></span>
+      <span id="ps-reset-bottom"></span>
+      <span id="ps-restyle"></span>
+      <span id="ps-src"></span>
+      <span id="ps-out"></span>
+      <span id="ps-use-personal"></span>
+      <span id="ps-preset-wrap"></span>
+      <span id="ps-preset"></span>
+      <span id="ps-preserve"></span>
+      <span id="ps-restyle-progress"></span>
+      <span id="ps-restyle-msg"></span>
+      <span id="ps-restyle-timer"></span>
+      <span id="ps-restyle-run"></span>
+      <span id="ps-restyle-result"></span>
+      <span id="ps-learn"></span>
+      <span id="ps-gen"></span>
+      <span id="ps-edit"></span>
+      <span id="ps-learn-run"></span>
+      <span id="ps-cand-card"></span>
+      <span id="ps-cand-count"></span>
+      <span id="ps-cand-warn"></span>
+      <span id="ps-cand-list"></span>
+      <span id="ps-learn-apply"></span>
+      <span id="ps-learn-undo"></span>
+      <span id="ps-history"></span>
     </div>
 
     <dialog id="extension-preview" class="extension-dialog" aria-labelledby="extension-title">

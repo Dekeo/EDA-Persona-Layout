@@ -31,7 +31,7 @@ from .core.models import (
 )
 from .core.revision_diff import compare_revisions, load_revision_inputs
 from .critic.critic import CriticReport, DesignCritic
-from .eda.cli_bridge import LcedaCliBridge
+from .eda.cli_bridge import LcedaCliBridge, client_edition, discover_lceda_executable
 from .eda.eprj3 import Eprj3IO
 from .eda.svg_preview import (
     render_comparison_svg,
@@ -380,7 +380,10 @@ def eval_models_command(
 
 
 @app.command("format-check")
-def format_check(project_dir: Path):
+def format_check(
+    project_dir: Path,
+    edition: Annotated[str, typer.Option(help="auto, mainland, international or both")] = "auto",
+):
     """Run the official validator on every schematic, configuration and PCB stream."""
     root = (
         project_dir.parent
@@ -388,13 +391,23 @@ def format_check(project_dir: Path):
         else project_dir
     )
     try:
-        results = LcedaCliBridge(dry_run=False).validate_project_official(root)
+        results = []
+        for name in ("mainland", "international") if edition == "both" else (edition,):
+            executable = None
+            if name != "auto":
+                executable = discover_lceda_executable(name)
+                if not executable:
+                    raise ValueError(f"未检测到指定版本的 EDA 客户端 ({name})")
+            results.extend(
+                LcedaCliBridge(executable, dry_run=False).validate_project_official(root)
+            )
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    table = Table("File", "Result", "error", "warning", "info")
+    table = Table("Edition", "File", "Result", "error", "warning", "info")
     for path, r in results:
         summary = r.format_summary
         table.add_row(
+            client_edition(r.command[0]),
             str(path.relative_to(root)),
             "PASS" if r.ok else "FAIL",
             *(str(summary.get(k, "—")) for k in ("error", "warning", "info")),
@@ -631,7 +644,7 @@ def desktop(
     width: Annotated[int, typer.Option(min=1)] = 1360,
     height: Annotated[int, typer.Option(min=1)] = 860,
 ):
-    """Open EDA Persona Studio in a native desktop window."""
+    """Open BoardFit AI in a native desktop window."""
     from .desktop import launch_desktop_app
 
     try:
@@ -641,27 +654,98 @@ def desktop(
 
 
 @app.command()
+def boardfit(
+    case: Annotated[
+        str, typer.Option("--case", help="A / B / B2 / B3 / C / all（原四例）")
+    ] = "all",
+    out: Path | None = None,
+    local_model: Annotated[str, typer.Option(help="mock、qwen3-vl:4b 或本机 GGUF 路径")] = "mock",
+):
+    """BoardFit AI 本地复现，在独立示例副本上运行。"""
+    from .boardfit.cases import run_cases
+    from .llm.local_gguf import offline_model
+
+    def log(result):
+        run = result["run"]
+        console.print(f"案例 {result['case']} · {run['plan']['model']} · {run['seconds']} s")
+        for name, row in run["candidates"].items():
+            console.print(
+                f"  {name}  移动 {len(row['moved'])} 件  变化 {len(row['changed_nets'])} 网  "
+                f"其他 {len(row['other_nets'])} 网  {row['track_length_mm']:.3f} mm  "
+                f"过孔 {row['via_count']}  未布通 {row['checks']['unrouted_pairs']}"
+            )
+        console.print(str(Path(run["baseline"]["spec"]).parents[1] / "case.json"), soft_wrap=True)
+        if result["case"] == "B3":
+            console.print("本地合成夹具 · 仅在生成的示例上模拟确认，原工程已复核")
+            for group, item in result["evidence"]["groups"].items():
+                console.print(f"  {group}  {item['model']}  {item['outcome']}")
+            console.print("偏移补偿可编辑工程", soft_wrap=True)
+            console.print(
+                result["evidence"]["groups"]["shift"]["editable"]["project"], soft_wrap=True
+            )
+
+    try:
+        if case.upper() == "B3" and local_model != "mock":
+            raise ValueError("B3 命令使用结构化测试夹具。实际图片推理请在工作台点选本机读图")
+        with offline_model(local_model) as model:
+            default = "boardfit-b3" if case.upper() == "B3" else "boardfit"
+            run_cases(out or Path("outputs") / default / "examples", case, model=model, on_case=log)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
+@app.command("boardfit-recheck")
+def boardfit_recheck(review: Path, project: Path | None = None):
+    """只读复算 B3 评审。可通过 --project 指定另存的工程目录或 .eprj3。"""
+    from .boardfit.port_audit import audit_replacement
+    from .boardfit.store import ReviewStorageError
+
+    try:
+        result = audit_replacement(review, project)
+    except (ValueError, OSError, ReviewStorageError) as exc:
+        result = {"passed": False, "issues": [str(exc)]}
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    if not result["passed"]:
+        raise typer.Exit(1)
+
+
+@app.command()
 def ui(
     host: str = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
     no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+    case: Annotated[str, typer.Option("--case", help="工作台启动案例 A、B、B2、B3 或 C")] = "",
+    output_root: Path = Path("outputs/ui"),
+    local_model: Annotated[str, typer.Option(help="mock、qwen3-vl:4b 或本机 GGUF 路径")] = "mock",
 ):
-    """Start the local provider and hardware console."""
+    """Start BoardFit AI on the local loopback interface."""
+    from .llm.local_gguf import offline_model
     from .web.server import create_server
 
+    if case and case.upper() not in {"A", "B", "B2", "B3", "C"}:
+        raise typer.BadParameter("工作台启动案例仅支持 A、B、B2、B3 或 C")
     try:
-        server = create_server(host, port)
+        with (
+            offline_model(local_model) as model,
+            create_server(
+                host,
+                port,
+                output_root=output_root,
+                boardfit_model=model,
+                offline_models=os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
+            ) as server,
+        ):
+            url = f"http://{host}:{server.server_port}/"
+            if case:
+                url += "?case=" + case.upper()
+            console.print(url, markup=False)
+            if not no_browser:
+                webbrowser.open(url)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        pass
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
-    with server:
-        url = f"http://{host}:{server.server_port}/"
-        console.print(url, markup=False)
-        if not no_browser:
-            webbrowser.open(url)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
 
 
 @app.command()
@@ -711,16 +795,22 @@ def wish(
     base_url: Annotated[str | None, typer.Option("--base-url")] = None,
     critic_provider: Annotated[str | None, typer.Option("--critic-provider")] = None,
     enclosure: Annotated[Path | None, typer.Option()] = None,
+    bare_board: Annotated[
+        bool, typer.Option("--bare-board", help="Omit enclosure and mounting holes")
+    ] = False,
     allow_dual_side: Annotated[bool, typer.Option("--allow-dual-side")] = False,
 ) -> None:
     """Generate a reviewed project and enclosure handoff from a design brief."""
     try:
+        if bare_board and enclosure:
+            raise typer.BadParameter("--bare-board and --enclosure cannot be combined")
         primary = UnifiedLLMClient(resolve_provider(provider, model, base_url))
         reviewer = UnifiedLLMClient(resolve_provider(critic_provider)) if critic_provider else None
         brief = DesignBrief(
             wish_text=wish_text,
             style_preset=profile,
             reference_projects=ref or [],
+            include_enclosure=not bare_board,
             enclosure=_enclosure(enclosure),
             allow_dual_side_fallback=allow_dual_side,
         )
