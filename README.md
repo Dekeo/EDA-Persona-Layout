@@ -4,6 +4,12 @@
 
 Python 3.11+ · [MIT](LICENSE) · AI Agent 赛道 · #嘉立创EDA AI生态热身赛
 
+[快速开始](#快速开始) · [B5–B8 开发历程与实测](docs/development.md) · [555 工作台操作指南](docs/boardfit-b8.md) · [目标验收表](docs/acceptance/boardfit.md)
+
+![面板驱动的 555 八灯环，工作台同时显示 PCB 走线和两种候选方案](docs/images/boardfit/panel-ring.png)
+
+在 70 × 48 mm 的 555 样板上拖动灯环，工作台按八个灯窗重新布置主灯。图中两种方案都完成了布线，右侧可以直接比较移动器件数、改动网络数、线长和过孔。
+
 | 工作台案例 | 操作 | 如何核对 |
 | --- | --- | --- |
 | A · 555 八灯环 | 在「面板新建」拖动灯环 | 回读 PCB，检查八颗 LED 与灯窗的偏差、器件重叠和未布通对数 |
@@ -12,7 +18,11 @@ Python 3.11+ · [MIT](LICENSE) · AI Agent 赛道 · #嘉立创EDA AI生态热�
 
 工作台在独立副本上生成可编辑的原理图和 PCB。Python 包名 `eda_persona_layout` 和启动命令 `eda-persona` 保持兼容。
 
-[B6 原壳限移与补证](docs/boardfit-b6.md) · [B5 两分钟走查](docs/boardfit-b5.md) · [快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+## B8 · 从一句设计要求查到板上的器件
+
+打开「555 核对」，载入「单灯与充电指示」，选「单颗主灯」。核对方案并确认生成新副本后，点「从盘上重读」。选中原话里的主灯要求，就能在逻辑网表、原理图、PCB 和物料表中对照 D1，再切到 D2 查看充电指示支路。选择八灯环时，工作台单独统计八颗呼吸主灯和一颗充电指示灯。
+
+[查看图纸、焊盘和网络的操作步骤](docs/boardfit-b8.md) · [查看本机模型生成与参数追溯](docs/development.md#b8)
 
 ## B7 · 什么时候能换型，哪条线值得保留？
 
@@ -253,6 +263,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ## 进阶阅读
 
+- [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
 - [插件、Skill 与并行设计](docs/workflows.md#插件与-skill) · [宿主 Agent 命令手册](skills/eda-persona-layout/SKILL.md) · [评测案例与复现](benchmarks/boardfit_cases.md)
 - [交付与成本](docs/workflows.md#交付与成本) · [单极点 RC 仿真](docs/workflows.md#单极点-rc-仿真) · [STM32 固件核对](docs/workflows.md#固件核对)
 - [项目架构](docs/architecture.md) · [当前验收标准](docs/acceptance/boardfit.md)
