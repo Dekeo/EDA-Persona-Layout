@@ -2,7 +2,7 @@
 
 import re
 
-from .b5_brief import check_limits, normalize_wording
+from .b5_brief import EDGE_PREFIX, check_limits, normalize_wording
 from .brief_dimensions import record_dimensions
 from .brief_evidence import Brief
 from .planner import DENY, EMPHASIS, ITEM, MOVE
@@ -17,9 +17,9 @@ _AT_MOST = r"(?:至多|最多|最大)(?:只)?(?:允许|可以?|能)?"
 _COMPARATOR = r"(?:(?:不得|不能|不可|不许|不)(?:超[过出]?|大于|高于|多于)|小于等于|≤|<=)"
 _UPPER_BOUND = rf"(?:(?:{_AT_MOST}值?|上限|限值)(?:{_COMPARATOR})?|{_COMPARATOR}|限于)"
 _MOTION = rf"(?:{_TRANSLATE}|动|移|让出?(?![A-Z]+\d|这个|该|其|其他))"
-_ALONG_EDGE = r"(?:沿着?|顺着)(?:PCB|壳体|原板|电路板)?(?:板边缘?|边缘|边)(?:方向)?"
+_ALONG_EDGE = rf"{EDGE_PREFIX}(?:板边缘?|边缘|边)(?:方向)?"
 _BUDGET = re.compile(
-    rf"(?:{_TRANSLATE}{_DISTANCE}的?[,，]?(?:但|必须|务必|要求)?{_UPPER_BOUND}"
+    rf"(?:(?:{_TRANSLATE}|移){_DISTANCE}的?[,，]?(?:但|必须|务必|要求)?{_UPPER_BOUND}"
     rf"(?!(?:允许|可以?|能|只能|只可)?{_MOTION})"
     rf"|{_AT_MOST}(?:{_ALONG_EDGE})?{_MOTION}{_DISTANCE}(?:{_COMPARATOR})?"
     rf"|(?:{DENY}|不){_TRANSLATE}(?:超过|超出|大于|高于|多于)"
@@ -88,7 +88,8 @@ _STILL = (
     r"(?:改变|变化|变动|更改|修改|改动?|移动|调整|挪动?|变|动|偏移|平移|偏差))"
 )
 _RESTRICT = (
-    r"(?:(?:只|仅)(?:能|许|准|允许|可|限于?)?|必须|(?<!不)(?<!不再)(?<!没有)要求|务必|"
+    r"(?:(?:只|仅)(?:能|许|准|允许|可|限于?)?|(?<![不无局])(?<!没有)限(?:于|定为?|制在)?|"
+    r"必须|(?<!不)(?<!不再)(?<!没有)要求|务必|"
     r"(?<!不)一定要?|(?<!无)须|应当?)"
 )
 _AXIS_JOIN = r"(?:和|与|及|、|,|/|&)?"
@@ -139,11 +140,11 @@ _PORT = r"(?:新(?:的)?)?(?:(?:USB(?:-?C)?)?接口|连接器|接插件|插座|�
 _UNSPECIFIED = r"(?:那个|某个|某一|某)(?:器件|元件|零件|东西|部件|物体)?|这里|该处|它|其"
 _OBJECT = re.compile(
     rf"(?P<subject>{_FIXED}|{_PORT}|(?<![A-Z0-9_])[A-Z]+\d+|{_UNSPECIFIED})"
-    r"(?:的|也|都|均|仍然?|一直|始终|依旧|要|须|必须|请|可|可以|允许|只能|只许|保持|保留|维持|限制|原有|原来){0,5}$",
+    r"(?:的|也|都|均|一并|一起|仍然?|一直|始终|依旧|要|须|必须|请|可|可以|允许|只能|只许|保持|保留|维持|限制|原有|原来){0,5}$",
     re.IGNORECASE,
 )
 _OPTIONAL = re.compile(
-    r"(?:无需|无须|不必|不用|不需要|不要求|不强求|不一定|不强制|不(?:局限|限定|限制|限|拘泥)于?|"
+    r"(?:无需|无须|不必|不用|不需要|不要求|不强求|不一定|不强制|(?:不|没有|无)(?:局限|限定|限制|限|拘泥)(?:于|在|为)?|"
     r"并非|而非|不是|不再要求|没有要求|没有|没有?必要|允许不|可以不)"
     r"(?:再|让|使|必须|一定|只能|要|在|按|保持|严格){0,3}(?:这[个只枚]|该|此)?$"
 )
@@ -241,7 +242,7 @@ def _owner(prefix, ref, refs, *, new_action=False):
         if re.search(rf"(?:{re.escape(ref)}|{_PORT})[,;](?:与|和|及)$", previous, re.IGNORECASE):
             return "port"
         group = re.search(
-            rf"(?:{re.escape(ref)}|{_PORT})(?:(?:和|与|及|、)(?:{_FIXED}))*(?:和|与|及|、)$",
+            rf"(?:{re.escape(ref)}|{_PORT})(?:(?:和|与|以及|及|、)(?:{_FIXED}))*(?:和|与|以及|及|、)$",
             previous,
             re.IGNORECASE,
         )
@@ -303,6 +304,12 @@ def _position_terms(compact, ref):
     motion = r"(?:移动|平移|挪动?|挪走|偏移|移位|移走)"
     move = rf"(?:{DENY}|不){motion}"
     end = r"(?=$|[,，。;；、!！?？]|并|且|但|同时|也|再)"
+    # The board edge describes the axis of travel, not an independent
+    # structure lock. A comparator after the verb belongs to the budget pass.
+    edge = (
+        rf"(?:{_ALONG_EDGE}{_OBLIGATION}(?:{DENY}|不)(?:再)?|(?:{DENY}|不)(?:再)?{_ALONG_EDGE})"
+        rf"(?:{motion}|动|位移|补偿){end}"
+    )
     # Distinguish a displacement predicate from a general part lock. The
     # right boundary leaves "偏移超过 0.3 mm" for the numeric parser.
     named += (
@@ -313,8 +320,12 @@ def _position_terms(compact, ref):
     )
     bare = rf"(?:^|(?<=[,，。;；、!！?？])){move}{end}"
     if re.search(rf"{_EXCHANGE}(?!前)", compact):
+        # “都不能动” can qualify files as well as physical parts. A shared
+        # position veto must actually name the port in its subject list.
+        group = rf"{target}(?:(?:和|与|及|以及|、)(?:{_FIXED}|{target}|[A-Z]{{1,12}}\d{{1,8}}))*"
         bare = (
             rf"{move}(?:(?:这|该|此)(?:个|枚|只)?)?(?P<recipient>{target}|它)?{end}"
+            rf"|(?P<grouped>{group})[均都](?:{DENY}|不)动{end}"
             rf"|(?:{DENY}|不)(?:把|将)(?P<moved>{target}|它){motion}{end}"
             rf"|(?:{DENY}|不)(?:让|使)(?P<actor>{target}){motion}{end}"
         )
@@ -342,6 +353,12 @@ def _position_terms(compact, ref):
     waived = rf"{_ORIGINAL}(?={_NOT_REQUIRED.pattern})"
     inquiry = rf"(?P<inquiry>{_ORIGINAL}(?:能不能|是否可以|能否|可不可以){_EXCHANGE})"
     stated = rf"(?:还|仍然?)?在{_ORIGINAL}{end}"
+    # A chosen option fixes the part, while a bare proposal remains
+    # unresolved. Never choose a position from a question or a proposal list.
+    chosen = (
+        rf"(?:已经?|现已|正式|明确)?(?:确认|批准|同意|采用|选定|决定采用|敲定)(?:了|过|采用)?"
+        rf"(?:本次|这个|该)?{_ORIGINAL}(?:{_EXCHANGE})?(?:方案|选项|方式){end}"
+    )
     # A single coordinate is not a radial limit. Keep both the noun and
     # the predicate in one span so “横坐标不动” never becomes “坐标不动”.
     coord = r"(?:(?<![A-Z_])[XY](?:轴|方向|向)?(?:坐标)?(?![A-Z0-9_])|[横纵]坐标)"
@@ -353,7 +370,7 @@ def _position_terms(compact, ref):
     )
     # A bare noun is evidence only if an adjacent modal explicitly waives it.
     phrases = (
-        rf"{departure}|{named}|{pair}|{local}|{condition}|{inquiry}|{_ORIGIN_ONLY.pattern}|{axis}|{bare}|"
+        rf"{departure}|{named}|{pair}|{local}|{condition}|{inquiry}|{chosen}|{edge}|{_ORIGIN_ONLY.pattern}|{axis}|{bare}|"
         rf"{waived}|{stated}|(?P<bare>{_ORIGINAL})"
     )
     return (
@@ -380,7 +397,7 @@ def _max_shift(text, ref, refs, brief):
     consumed = list(brief.file_actions)
     consumed.extend(record_dimensions(brief, ref))
     for term in _position_terms(compact, ref):
-        prefix = compact[: term.start()]
+        prefix = _EDGE_DIRECTION.sub("", compact[: term.start()])
         if term["structure"] or term["others"]:
             subject = term["structure"] or term["others"] + "位置"
             brief.record(
@@ -639,6 +656,13 @@ def _movement_phrases(text, ref):
     """Separate two complete instructions without dropping a second designator."""
     text = re.sub(rf"(?:(?:允许|可以){MOVE}的?只有|(?:移动|改动)范围仅限(?:于)?)", "只能移动", text)
     text = re.sub(r"(安装孔|指示灯|按键)(?:必须|务必|一定)不变", r"\1禁止移动", text)
+    # Only an unqualified translation ban is a lock. A destination or
+    # displacement after the verb still goes to the shared conflict check.
+    text = re.sub(
+        rf"(安装孔|指示灯|按键)\s*{DENY}\s*平移(?=\s*[,，。；;！!\n]|$)",
+        r"\1禁止移动",
+        text,
+    )
     target = rf"(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])"
     # An excluded model has its own object. Do not also turn the topic
     # ("J1 禁止换成 …") into a ban on all exchanges by the legacy planner.

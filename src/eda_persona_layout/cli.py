@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import webbrowser
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -281,6 +282,79 @@ def export_mfg_command(project: Path):
         raise typer.Exit(1) from exc
 
 
+_LocalModel = Annotated[
+    str | None,
+    typer.Option("--local-model", help="仅本机 qwen3-vl:4b 或 GGUF 文件，须指定 --generation"),
+]
+_Generation = Annotated[
+    str | None,
+    typer.Option(
+        "--generation",
+        help="modules 由模型选模块，terminals 固定器件、模型逐脚选网，direct 由模型生成元件与引脚",
+    ),
+]
+_LocalTimeout = Annotated[
+    float | None, typer.Option("--local-timeout", help="本机单次推理秒数，默认组合 480、直接 900")
+]
+_ReviewTerminals = Annotated[
+    bool,
+    typer.Option(
+        "--review-terminals", help="逐脚模式下，允许模型对功能检查失败的端子组额外复查一次"
+    ),
+]
+
+
+def _local_progress(phase, entry):
+    if phase == "start":
+        console.print(f"本机 {entry['mode']} · 第 {entry['request']} 次请求")
+    elif phase == "end":
+        status = entry.get("error") or "收到 JSON，待电气和回读复验"
+        console.print(f"{entry['seconds']:.2f} s · {status}", markup=False)
+
+
+@contextmanager
+def _generation_session(
+    provider,
+    model,
+    base_url,
+    local_model,
+    generation,
+    timeout,
+    out,
+    *,
+    critic=None,
+    review_terminals=False,
+):
+    if review_terminals and (local_model is None or generation != "terminals"):
+        raise ValueError("仅本机逐脚选网模式 --generation terminals 支持端子复查")
+    if local_model is None:
+        if generation is not None or timeout is not None:
+            raise ValueError("请同时指定 --local-model 和 --generation")
+        yield UnifiedLLMClient(resolve_provider(provider, model, base_url)), out
+        return
+    if provider != "mock" or any(p is not None for p in (model, base_url, critic)):
+        raise ValueError("本机生成不允许额外指定服务、地址、模型或评审模型")
+    if generation not in {"direct", "modules", "terminals"}:
+        raise ValueError("--local-model 需要 --generation modules、terminals 或 direct")
+    from .boardfit.store import output_path
+    from .llm.circuit_gguf import circuit_model
+
+    target = output_path(out)
+    if target.exists():
+        raise ValueError("为保留已有结果，本机生成请指定尚不存在的新输出目录")
+    if timeout is None:
+        timeout = 900 if generation == "direct" else 480
+    with circuit_model(
+        local_model,
+        generation,
+        timeout=timeout,
+        on_record=_local_progress,
+        **({"terminal_review": True} if review_terminals else {}),
+    ) as client:
+        console.print("本机权重 SHA-256 " + client.settings["weight_sha256"], soft_wrap=True)
+        yield client, target
+
+
 @app.command("run-cases")
 def run_cases_command(
     cases_dir: Path = Path("cases"),
@@ -290,17 +364,35 @@ def run_cases_command(
     model: str | None = None,
     base_url: str | None = None,
     skip_official_validate: bool = False,
+    local_model: _LocalModel = None,
+    generation: _Generation = None,
+    local_timeout: _LocalTimeout = None,
+    review_terminals: _ReviewTerminals = False,
 ):
     """Run the selected standard acceptance cases and write suite_report.json."""
     try:
-        client = UnifiedLLMClient(resolve_provider(provider, model, base_url))
-        report = run_all_cases(
-            cases_dir,
+        if local_model is not None:
+            from .boardfit.store import local_path
+            from .eval.cases import resolve_cases_dir
+
+            cases_dir = local_path(resolve_cases_dir(cases_dir))
+        with _generation_session(
+            provider,
+            model,
+            base_url,
+            local_model,
+            generation,
+            local_timeout,
             out,
-            client,
-            case_ids=case_ids,
-            verify_official_format=not skip_official_validate,
-        )
+            review_terminals=review_terminals,
+        ) as (client, target):
+            report = run_all_cases(
+                cases_dir,
+                target,
+                client,
+                case_ids=case_ids,
+                verify_official_format=not skip_official_validate,
+            )
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     table = Table("Case", "Kind", "Result", "Exit", "Official", "ms")
@@ -321,6 +413,11 @@ def run_cases_command(
     console.print(
         f"{passed}/{len(report.results)} passed · {out / 'suite_report.json'}", markup=False
     )
+    if local_model is not None:
+        console.print(
+            f"流程通过 {passed}/{len(report.results)} · 生成任务 {report.generation_tasks} · "
+            f"本机模型实际采用且通过 {report.model_successes} · 请求 {client.request_count}"
+        )
     if passed != len(report.results):
         raise typer.Exit(1)
 
@@ -824,6 +921,51 @@ def boardfit_inspect(
     typer.echo(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
 
 
+@app.command("boardfit-check-generation")
+def boardfit_check_generation(
+    folder: Path,
+    wish_text: Annotated[str, typer.Option("--wish-text", help="生成时的完整需求，保留空格和标点")],
+    require_local: Annotated[
+        bool, typer.Option("--require-local", help="还须有本机自启进程记录和逐字节可复核的回复")
+    ] = False,
+    compare_with: Annotated[
+        Path | None,
+        typer.Option("--compare-with", help="第二份新板输出目录，按前一份到这一份计算变化"),
+    ] = None,
+    other_wish_text: Annotated[
+        str | None, typer.Option("--other-wish-text", help="第二份的完整需求，省略时沿用第一份原文")
+    ] = None,
+    brief: Annotated[
+        bool, typer.Option("--brief", help="显示便于现场阅读的中文摘要，默认输出 JSON")
+    ] = False,
+):
+    """只读核对模块或逐脚生成的输出，可比较两次结果。无须加载权重，不运行推理。"""
+    from .boardfit.generation_check import check_generation
+
+    if compare_with is not None:
+        from .boardfit.generation_delta import compare_generations
+
+        result = compare_generations(
+            folder,
+            wish_text,
+            compare_with,
+            wish_text if other_wish_text is None else other_wish_text,
+            require_local=require_local,
+        )
+    else:
+        if other_wish_text is not None:
+            raise typer.BadParameter("--other-wish-text 需要同时给出 --compare-with")
+        result = check_generation(folder, wish_text, require_local=require_local)
+    if brief:
+        from .boardfit.generation_brief import generation_brief
+
+        typer.echo(generation_brief(result))
+    else:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    if not result["passed"]:
+        raise typer.Exit(1)
+
+
 @app.command("boardfit-recheck")
 def boardfit_recheck(
     review: Path,
@@ -936,20 +1078,52 @@ def wish(
         bool, typer.Option("--bare-board", help="Omit enclosure and mounting holes")
     ] = False,
     allow_dual_side: Annotated[bool, typer.Option("--allow-dual-side")] = False,
+    local_model: _LocalModel = None,
+    generation: _Generation = None,
+    local_timeout: _LocalTimeout = None,
+    review_terminals: _ReviewTerminals = False,
 ) -> None:
     """Generate a reviewed project and enclosure handoff from a design brief."""
     try:
         if bare_board and enclosure:
             raise typer.BadParameter("--bare-board and --enclosure cannot be combined")
-        primary = UnifiedLLMClient(resolve_provider(provider, model, base_url))
-        reviewer = UnifiedLLMClient(resolve_provider(critic_provider)) if critic_provider else None
+        if local_model is not None and enclosure:
+            from .boardfit.store import local_path
+
+            enclosure = local_path(enclosure)
         brief = DesignBrief(
             wish_text=wish_text,
             include_enclosure=not bare_board,
             enclosure=_enclosure(enclosure),
             allow_dual_side_fallback=allow_dual_side,
         )
-        result = HardwareWorkflowOrchestrator(primary, reviewer).run_wish(brief, out)
+        if local_model is not None:
+            from .agents.functional_plan import module_messages
+            from .agents.generation_scope import require_generation_request
+
+            if generation == "modules":
+                module_messages(brief)
+            elif generation == "terminals":
+                from .agents.terminal_plan import terminal_messages
+
+                terminal_messages(brief)
+            else:
+                require_generation_request(brief)
+        with _generation_session(
+            provider,
+            model,
+            base_url,
+            local_model,
+            generation,
+            local_timeout,
+            out,
+            critic=critic_provider,
+            review_terminals=review_terminals,
+        ) as (primary, target):
+            reviewer = (
+                UnifiedLLMClient(resolve_provider(critic_provider)) if critic_provider else None
+            )
+            result = HardwareWorkflowOrchestrator(primary, reviewer).run_wish(brief, target)
     except (ValueError, OSError) as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(3) from exc

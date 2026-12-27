@@ -5,8 +5,16 @@ can narrow the permitted work, never grant write access or choose a part.
 """
 
 import re
-import unicodedata
 
+from .brief_approval import (
+    approval_holds,
+    current_copy_request,
+    not_a_hold,
+    question_with_order,
+    source_only,
+    waived,
+)
+from .brief_layout import normalized_chunks
 from .planner import DENY
 
 _BOUNDARY = r"(?<![a-zA-Z0-9_+./-])"
@@ -107,6 +115,7 @@ _DOCUMENT_NOUN = (
     r"报告|结论|清单|建议|结果|说明|方案|意见|问题|列表|文档|表格|"
     r"(?:核对|核验|比对|对比|对照|检查|评估|风险|建议|验证|统计|汇总|比较|数据|尺寸)表|"
     r"纪要|提示|反馈|摘要|汇总|评估|分析|核验|比较|对比|判断|检查|验证|核对|"
+    r"原理图|电路图|接线图|示意图|设计思路|可行性|原理说明|接线说明|"
     r"答复|回复|记录|计划书|(?:评审|核查|检查|核对|评估|反馈|建议)单"
 )
 _DOCUMENT = (
@@ -125,7 +134,7 @@ _DELIVERY = (
 _INSPECT = (
     rf"{_DESCRIPTION}{_TOPIC}{{0,3}}(?:看看?|知道|你?告诉我|回答|答复|了解|对比|比较|判断|评审|核算|列出|试算|测算|"
     r"查看|评估|分析|检查|核对|核查|预览|预演|验证|参考|演示|模拟|比选|排查|评判|审查|诊断|检测|"
-    r"(?:内部|技术|方案)?讨论|问(?:可行性|兼容性|风险|能否|是否|能不能))"
+    r"(?:内部|技术|方案)?讨论|谈谈?|聊聊?|讲解?|解释|问(?:可行性|兼容性|风险|能否|是否|能不能))"
 )
 # A stopping point is a limit on the current hand-off. The subject can
 # include a qualifier such as compatibility, without naming a document.
@@ -140,7 +149,7 @@ _PURPOSE = r"(?:(?:为|为了)(?:本次|这次|此次|当前|本轮)?(?:评估|�
 _LOCAL_PART = (
     r"板框|开孔|侧孔|孔位|孔口|安装孔|螺丝孔|支柱|螺柱|板厚|按键|按钮|开关|灯窗|灯位|指示灯|面板|外壳|壳体|原壳|旧壳|机壳|"
     r"走线|铜线|布线|网络|条线|根线|铜箔|铜皮|(?:铺铜|覆铜)(?:区域?)?|原件|器件|元件|接口|连接器|位置|坐标|落点|"
-    r"定位点|安装点|[XY](?:轴|方向)"
+    r"定位点|安装点|线宽|过孔(?:外径|内径|孔径|尺寸|规格)?|[XY](?:轴|方向)"
 )
 _BOARD = (
     r"(?:(?:这|那|该|当前|现有|新旧|新的?|另存的?)(?:一?[块份个])?)?(?:(?:PCB(?:板子?)?|原理图)(?:文件)?|电路板|板子|板卡|(?<!面)板|"
@@ -239,7 +248,7 @@ _WAIT = (
     rf"|(?:必须|须|需|要)(?:先|等)?(?:由|经|得到)?{_CONFIRM}"
     r"|(?:必须|须|需|要)(?:先|等|另行|另外)?(?:征询|询问|问过?)(?:我|用户|客户|本人)"
     r"|(?:未经|须经|要经)(?:我|用户|本人)的?允许"
-    rf"|{_CONFIRM}{_AFTER}(?={_MODIFIERS}(?:可以?|允许|动|改|修改|更改|更换|换型|写|存|保存|另存|生成|执行|操作|做)))"
+    rf"|{_CONFIRM}{_AFTER})"
 )
 # Include only a directly governed board action in this span. A following
 # command to enlarge a cutout or move another part is still checked normally.
@@ -265,6 +274,8 @@ _READ_ONLY = re.compile(
     rf"|(?:落实|实施|应用)(?:到|在){_QUANTITY}{_BOARD}"
     rf"|(?:把|将){_QUANTITY}{_CHANGE}(?:内容)?{_WRITE}(?!(?:到|至|在|入)?{_ORIGINAL_FILE})"
     rf"|(?:产生|建立|新建|创建|写出|拷贝){_QUANTITY}{_BOARD}"
+    rf"|(?:做出?|给出?|输出|交付|提供|画|绘制){_QUANTITY}(?:PCB|电路板|工程文件|工程副本)"
+    r"(?=$|[。;,!?]|并|且|和|或|了|就)"
     rf"|(?:做|进行|执行|实施){_MODIFIERS}落板(?:操作)?"
     rf"|(?:{_EXECUTE})?(?:{_CHANGE}|动|改|碰|{_WRITE})(?:到|至|入)?{_QUANTITY}{_WITH_COPY}"
     rf"|(?:{_EXECUTE})?{_WRITE}(?!(?:到|至|在|入)?{_ORIGINAL_FILE}|{_REPORT})"
@@ -307,6 +318,18 @@ _FIRST_LOOK = re.compile(
 
 def read_only_matches(compact, *, preliminary=False):
     """Yield positive evidence in compact NFKC text for both policy and highlighting."""
+    literal = [
+        m
+        for m in _literal_limits(compact, preliminary=preliminary)
+        if not source_only(compact, m) and not not_a_hold(compact, m)
+    ]
+    yield from literal
+    for gate in approval_holds(compact):
+        if not any(m.start() <= gate.start() and gate.end() <= m.end() for m in literal):
+            yield gate
+
+
+def _literal_limits(compact, *, preliminary):
     for match in _READ_ONLY.finditer(compact):
         before = compact[: match.start()]
         if match["exclusive"] and _NEGATED.search(before):
@@ -334,6 +357,14 @@ def read_only_matches(compact, *, preliminary=False):
         ):
             continue
         if match["deny"] and before.endswith(("并非", "不是")):
+            continue
+        if (
+            match["deny"]
+            and before.endswith("能")
+            and match[0].startswith("不能")
+            and question_with_order(compact, match.start() - 1)
+        ):
+            # “能不能” asks a question. Preserve every separate prohibition.
             continue
         if (
             match["deny"]
@@ -368,9 +399,7 @@ def read_only_matches(compact, *, preliminary=False):
         ):
             continue
         if match["deferred"]:
-            if match[0].startswith("要") and before.endswith(("不", "不需", "没必")):
-                continue
-            if re.search(r"(?:无须|无需|不用|不必|不需要|不要|已|已经|现已|均已)$", before):
+            if waived(before, match[0]) or re.search(r"(?:不要|已|已经|现已|均已)$", before):
                 continue
             if re.match(
                 rf"(?:先|请|暂时)?(?:{_DENY}|不)(?:对|在|改动?|动|修改|覆盖|写入|写回){_ORIGINAL_FILE}",
@@ -398,6 +427,12 @@ def read_only_matches(compact, *, preliminary=False):
         yield match
     if preliminary:
         for match in _FIRST_LOOK.finditer(compact):
+            if (
+                match[0] in ("先看", "先看看")
+                and re.match(r"(?:原位|原地)(?:能不能|是否可以|能否)换", compact[match.end() :])
+                and current_copy_request(compact[match.end() :])
+            ):
+                continue
             if not _NEGATED.search(compact[: match.start()]):
                 yield match
 
@@ -411,7 +446,7 @@ def preview_only(text, *, preliminary=False, confirm_copy=False):
     A named approver, a wait, a board action or any separate restriction
     remains a deferral. The B5 evidence path always uses every match.
     """
-    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    compact = re.sub(r"\s+", "", "".join(normalized_chunks(text)))
     for match in read_only_matches(compact, preliminary=preliminary):
         if (
             confirm_copy

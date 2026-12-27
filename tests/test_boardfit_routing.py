@@ -196,6 +196,18 @@ def test_placement_without_nets_does_not_invalidate_the_version(tmp_path):
     design = template("single")
     design.nets = []
     design.metadata.pop("routing", None)
+    with pytest.raises(ValueError, match=r"Netlist missing J1\.A5"):
+        Eprj3IO.write(design, tmp_path)
+    assert not list(tmp_path.iterdir())
+    # A placement-only project has no copper or electrical assignments at
+    # either endpoint. Preserve the physical pin inventory.
+    for part in design.components:
+        for pin in part.pins:
+            pin.net = None
+    design.power_rails = []
+    design.wires = []
+    design.net_labels = []
+    assert not design.validate_integrity()
     Eprj3IO.write(design, tmp_path)
     saved = load_revision_inputs(tmp_path, 1, direct=True)
     assert not saved.integrity_warnings

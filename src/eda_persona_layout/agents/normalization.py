@@ -5,6 +5,7 @@ from collections import defaultdict
 from copy import deepcopy
 
 from ..core.passives import passive_kind, passive_value
+from ..core.pin_identity import check_model_pins, pin_number
 
 _ROLES = {
     "resistor": "passive",
@@ -112,7 +113,7 @@ def _normalize_part(part):
     role = part["role"] = _ROLES.get(role, role)
     if "polarity" in part:
         part["polarity"] = _normalize_polarity(part["polarity"], part.get("pins"))
-    if role == "mounting_hole":
+    if role == "mounting_hole" and not part.get("pins"):
         part.update(name="M3 mounting hole", package="NPTH-3.2", pins=[])
     package = re.sub("[^A-Z0-9]", "", str(part.get("package", "")).upper())
     size = next(
@@ -126,8 +127,8 @@ def _normalize_part(part):
             part[field] = {"x": 0, "y": 0}
     if isinstance(part.get("pins"), list):
         for pin in part["pins"]:
-            if isinstance(pin, dict) and isinstance(pin.get("number"), (str, int)):
-                pin["number"] = str(pin["number"]).strip()
+            if isinstance(pin, dict):
+                pin["number"] = pin_number(pin["number"])
                 pin.setdefault("name", pin["number"])
 
 
@@ -189,20 +190,28 @@ def _normalize_nets(nets, pin_nodes, renamed):
         nodes = net.setdefault("nodes", [])
         if isinstance(nodes, list):
             for i, pair in enumerate(nodes):
-                if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                    ref, pin = _ref(pair[0]), pair[1]
-                    if isinstance(ref, str) and isinstance(pin, (str, int)):
-                        nodes[i] = [renamed.get(ref, ref), str(pin).strip()]
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise ValueError(
+                        f"Net {name}.nodes[{i}]: expected [designator, pin], got {pair!r}"
+                    )
+                ref, pin = _ref(pair[0]), pair[1]
+                number = pin_number(pin)
+                if not isinstance(ref, str) or not ref or number is None:
+                    raise ValueError(f"Net {name}.nodes[{i}]: invalid pin {ref}.{pin!r}")
+                nodes[i] = [renamed.get(ref, ref), number]
             nodes.extend(node for node in pin_nodes[name] if node not in nodes)
     nets.extend({"net_name": n, "nodes": pins} for n, pins in pin_nodes.items() if n not in seen)
     return nets
 
 
 def normalize_plan(raw):
+    if not isinstance(raw, dict):
+        raise TypeError("Expected a circuit topology object")
     plan = deepcopy(raw)
     parts = plan.get("components")
     if not isinstance(parts, list):
         return plan
+    check_model_pins(parts)
     pin_nodes = defaultdict(list)
     renamed = _short_references(parts)
     unique = []

@@ -6,7 +6,7 @@ Footprint and component origins are distinct for native exports.
 
 from collections import defaultdict
 from dataclasses import dataclass
-from math import isfinite
+from math import isclose, isfinite
 
 from ..core.units import oriented_offset, pcb_mil_to_mm
 from ..placement.autorouter import Pad
@@ -138,7 +138,7 @@ class Footprints:
         return [pad.placed(parts[pad.ref]) for pad in self.pads]
 
     @classmethod
-    def read(cls, design):
+    def read(cls, design, *, require_bindings=False):
         source = design._eprj3_source
         pcb = source.main("PCB")
         radius = corner_radius(pcb)
@@ -169,6 +169,17 @@ class Footprints:
         bindings = {}
         for uid, body in pcb.active("PAD_NET"):
             fields = _compound_id(uid)
+            if (
+                require_bindings
+                and body.get("padNet")
+                and (
+                    len(fields) != 4
+                    or fields[0] != "PAD_NET"
+                    or not isinstance(fields[3], str)
+                    or not fields[3].strip()
+                )
+            ):
+                raise ValueError(f"生成板缺少 PAD_NET 实体焊盘标识 {uid}")
             if body.get("padNet") and len(fields) >= 4 and fields[3]:
                 bindings[fields[1], str(fields[2])] = str(fields[3])
         offsets = source.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
@@ -247,3 +258,28 @@ class Footprints:
             ):
                 raise ValueError(f"{ref} 钻孔直径超过安装禁区，请复核机械孔实测值")
         return cls(tuple(land_list), tuple(holes), radius)
+
+    def check_generated_kit(self, design):
+        """Compare the specific offline kit to its saved lands, including unconnected pads.
+
+        These one-to-one surface-mount parts are not a general rule for imported libraries.
+        """
+        from .library_synth import _pad_geometry, offline_routing_pads
+
+        desired = {(p.ref, p.number): p for p in offline_routing_pads(design)}
+        actual = self(design)
+        if len(actual) != len(desired):
+            raise ValueError("保存的焊盘数与生成方案不一致")
+        for pad in actual:
+            if desired.pop((pad.ref, pad.number), None) != pad:
+                raise ValueError(f"{pad.ref}.{pad.number} 封装焊盘与生成方案不一致")
+        holes = dict(self.holes)
+        for part in design.components:
+            if part.role == "mounting_hole":
+                (row,) = _pad_geometry(part, [], design.dfm.min_copper_to_edge_mm)
+                if not isclose(
+                    holes.pop(part.designator, -1), pcb_mil_to_mm(row[-1]), abs_tol=1e-6
+                ):
+                    raise ValueError(f"{part.designator} 安装钻孔与生成方案不一致")
+        if holes:
+            raise ValueError("封装存在额外安装孔")

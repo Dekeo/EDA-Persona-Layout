@@ -92,7 +92,7 @@ def official(project):
     return [validate(path) for path in files]
 
 
-def verify_saved_design(design):
+def verify_saved_design(design, *, generated_kit=False):
     source = design._eprj3_source
     if source.errors:
         raise ValueError(" / ".join(source.errors))
@@ -111,7 +111,11 @@ def verify_saved_design(design):
     nets = {net.net_name for net in design.nets}
     if any(t["net"] not in nets for t in [*copper["tracks"], *copper["vias"]]):
         raise ValueError("铜线或过孔缺少可核对的网络归属")
-    footprints = Footprints.read(design)
+    if generated_kit:
+        footprints = Footprints.read(design, require_bindings=True)
+        footprints.check_generated_kit(design)
+    else:
+        footprints = Footprints.read(design)
     pads = footprints(design)
     verify_copper_paths(design, pads, copper)
     copper["clearance"] = require_clearance(
@@ -122,6 +126,14 @@ def verify_saved_design(design):
     copper["unrouted_pairs"] = []
     copper["schematic"] = verify_saved_sheet(design)
     return copper
+
+
+def verify_kit_readback(design):
+    """Use saved copper, embedded sheet symbols and footprint records before publishing."""
+    copper = verify_saved_design(design, generated_kit=True)
+    return {
+        k: copper[k] for k in ("saved_pad_count", "mounting_drills_mm", "schematic", "clearance")
+    }
 
 
 def read_verified(project, *, measurements=None):

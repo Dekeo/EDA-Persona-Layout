@@ -112,9 +112,9 @@
     } else {
       line(cx, b - 13, cx, b + h + 23, tone, 2.2, "5 4");
     }
-    path("M" + cx + " " + (cy + 14) + "l32 29 h134", tone, 1.7);
+    path("M" + cx + " " + (cy + 14) + "l32 29 h163", tone, 1.7);
     const axis = ["left", "right"].includes(next.edge) ? "Y" : "X";
-    text(cx + 43, cy + 34, "Δ" + axis + "  " + signed(next.along_error_mm), tone, 19, "start", true);
+    text(cx + 40, cy + 34, axis + " 对中偏差  " + signed(next.along_error_mm), tone, 18, "start", true);
     axes(38, 385, axis, "Z");
     // Use a second, calibrated scale for offsets too small to see on the face.
     const zoom = Math.min(338, 222 / Math.max(Math.abs(next.along_error_mm), 0.01));

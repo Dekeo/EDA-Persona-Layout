@@ -506,7 +506,10 @@ return {componentCount, netCount, ratlineCount, drcLeafCount, ok};
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            output = (exc.stdout or b"").decode("utf-8", errors="replace")
+            # Windows may supply text after draining the pipe. Other platforms
+            # can include an incomplete UTF-8 sequence in a byte buffer.
+            partial = exc.stdout or ""
+            output = partial if isinstance(partial, str) else partial.decode("utf-8", "replace")
             return CliExecResult(False, cmd, 124, output, f"Timed out after {timeout}s", False)
         except OSError as exc:
             return CliExecResult(False, cmd, 127, "", str(exc), False)

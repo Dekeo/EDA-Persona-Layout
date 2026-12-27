@@ -81,8 +81,11 @@ def review_view(studio, rid):
     view.update(audit=audit)
     if not audit["passed"]:
         view["stale"] = True
+        view["historical_only"] = True
         return view
     before, after = verify_review(run)
+    if "amendment" in run["plan"]:
+        view["amendment"] = run["plan"]["amendment"]
     if "b5_advice" in run["plan"]:
         from ..boardfit.b5_reading import frozen_reading
 
@@ -119,6 +122,60 @@ class Session:
     review_digest: str
     preview: str | None = None
     edited: bool = False
+    amending: str | None = None
+
+    def editing_state(self):
+        return {"amending": self.amending} if self.amending else {}
+
+    def begin_edit(self, change):
+        """Remember the server's prior order even when the page loses its draft."""
+        self.check_comparison(restoring=True)
+        was_amending = self.amending
+        scope = self.ranking["scope"]
+        approval = scope["approval"]
+        pending = [e for e in approval["events"] if e["timing"] in ("pending", "denied")]
+        authority = (
+            bool(pending)
+            and not scope["locked"]
+            and not scope["clarifications"]
+            and not any(e["timing"] == "analysis" for e in approval["events"])
+        )
+        if (
+            not self.amending
+            and authority
+            and (
+                approval.get("prerequisites")
+                or any(
+                    e.get("medium")
+                    or e["actor"] not in (None, "我", "我方", "本人")
+                    or e.get("actors")
+                    for e in pending
+                )
+            )
+        ):
+            # Ordinary typing must not downgrade a named or documentary
+            # requirement into an anonymous renewal after reloading.
+            self.amending = "authority"
+        if change is None:
+            return
+        _fields(change, {"kind", "review_digest"})
+        if change["review_digest"] != self.review_digest:
+            raise StalePlan("补充条件对应的原话已失效，请重新比选。")
+        kind = change["kind"]
+        if kind == "restore" and was_amending:
+            return kind
+        if self.amending and kind != self.amending:
+            raise ValueError("请先完成或撤回当前补充，不能切换核对对象。")
+        if not ((kind == "authority" and authority) or (kind == "connector" and approval["edge"])):
+            raise ValueError("上次比选没有对应的待核对条件。")
+        self.amending = kind
+
+    def replace_ranking(self, ranking):
+        self.ranking = ranking
+        self.review_digest = ranking["review_digest"]
+        self.edited = False
+        self.amending = None
+        self.revision = uuid4().hex
 
     def check_comparison(self, *, restoring=False):
         if self.edited and not restoring:
@@ -185,7 +242,11 @@ class B5Workspace:
             # reference on reload, but never use it for a new authorization.
             session.edited = True
         try:
-            _fields(body, common | allowed[action])
+            _fields(
+                body,
+                common | allowed[action],
+                {"amend"} if action in ("b5-rank", "b5-edit") else (),
+            )
         except ValueError:
             if (
                 action in ("b5-save", "b5-discard")
@@ -196,8 +257,33 @@ class B5Workspace:
                 session.preview = None
             raise
         if action == "b5-edit":
+            if "amend" in body and not isinstance(body["amend"], dict):
+                raise ValueError("请提供补充类型和当前比选摘要。")
+            if session.begin_edit(body.get("amend")) == "restore":
+                validate_ranking(draft, session.ranking)
+                original = session.ranking
+                ranking = rank_fixture(
+                    self.studio,
+                    draft,
+                    original["scope"]["text"],
+                    protected=original["protected"],
+                    locked=original["locked"],
+                    comparison_id=uuid4().hex,
+                )
+                session.replace_ranking(ranking)
+                return {
+                    "session": body["session"],
+                    "revision": session.revision,
+                    "requires_rank": False,
+                    "ranking": ranking,
+                }
             session.revision = uuid4().hex
-            return {"session": body["session"], "revision": session.revision, "requires_rank": True}
+            return {
+                "session": body["session"],
+                "revision": session.revision,
+                "requires_rank": True,
+                **session.editing_state(),
+            }
         if action == "b5-refresh":
             # Recover only the last submitted comparison. Neither confirmation
             # survives a reload, and the browser supplies no scope or plan.
@@ -210,8 +296,20 @@ class B5Workspace:
                 "revision": session.revision,
                 "ranking": session.ranking,
                 "requires_rank": session.edited,
+                **session.editing_state(),
             }
         if action == "b5-rank":
+            update = None
+            if session.amending and "amend" not in body:
+                raise ValueError("原条件仍有效。请补齐依据并重新比选，或撤回补充恢复原话。")
+            if "amend" in body:
+                # API clients can submit an amendment directly, without the
+                # editor's initial notification. Bind it before checking the
+                # proposed text so a failed retry cannot shed its constraints.
+                change = body["amend"]
+                if not isinstance(change, dict) or session.begin_edit(change) == "restore":
+                    raise ValueError("请提供补充类型和比选摘要。撤回补充只能恢复原文。")
+                update = change["kind"], session.ranking
             if not isinstance(body["protected"], list) or type(body["use_model"]) is not bool:
                 raise TypeError("请提供保护网络数组和明确的本机模型选择")
             if body["use_model"] and not isinstance(self.studio.model, LocalGGUF):
@@ -223,11 +321,9 @@ class B5Workspace:
                 protected=body["protected"],
                 use_model=body["use_model"],
                 comparison_id=uuid4().hex,
+                update=update,
             )
-            session.ranking = ranking
-            session.review_digest = ranking["review_digest"]
-            session.edited = False
-            session.revision = uuid4().hex
+            session.replace_ranking(ranking)
             return {"session": body["session"], "revision": session.revision, "ranking": ranking}
         if action in ("b5-sample", "b5-preview"):
             session.check_comparison()
@@ -262,6 +358,8 @@ class B5Workspace:
                 "id": plan["id"],
                 "approval_digest": plan["approval_digest"],
                 "authorization_version": auth["version"],
+                "approval": auth["approval"],
+                **({"amendment": plan["amendment"]} if "amendment" in plan else {}),
                 "basis_digest": auth["basis_digest"],
                 "operation": auth["operation"],
                 "review_digest": session.review_digest,
@@ -308,6 +406,11 @@ class B5Workspace:
         if type(gen) is not int or gen != run["generation"] or run["stale"]:
             raise StalePlan("这份评审已失效或被另一窗口处理，请重新回读。")
         if action == "b5-copy":
+            # Verify the saved interpretation before creating a handoff
+            # directory. The transactional store also rechecks the receipt.
+            audit = audit_replacement(self.studio.root / rid)
+            if not audit["passed"]:
+                raise StalePlan("历史评审仅供查阅 · " + " / ".join(audit["issues"]))
             item = self.studio.store.editable_copy(rid, gen, "local")
             audit = audit_handoff(self.studio.root / rid, item)
             return {**item, "rechecked": True, "handoff": audit["handoff"]}

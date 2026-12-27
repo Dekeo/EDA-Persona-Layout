@@ -27,6 +27,12 @@ _INLINE = re.compile(
 _WORD = re.compile(
     r"(?:[\u3400-\u9fff][\u3400-\u9fffA-Za-z ]*|[0-9]+(?:\.[0-9]+)? *(?:mm|毫米))", re.IGNORECASE
 )
+# Quotation marks around a complete request can delimit reported speech.
+# Formatting around a single field, role, unit or constraint still compacts.
+_UTTERANCE = re.compile(
+    r"(?:同意|允许|授权|批准|准许|许[可准]|可[以否]|获批|获准|放行|请)"
+    r".*(?:换[型件料]|更换|替换|改[版动板]|修改|写入|写盘|保存|另存|副本|拷贝)"
+)
 # A bullet must introduce prose, never a number or a signed offset.
 _BULLET = re.compile(
     r"(?m)^[ \t]*(?P<mark>[-•·#]|[①-⑳]|[（(]\d{1,2}[）)]|\d{1,2}[.、])"
@@ -53,6 +59,8 @@ def normalized_chunks(text):
         if _PAIR[item["open"]] != item["close"]:
             continue
         body = unicodedata.normalize("NFKC", item["body"]).strip()
+        if item["open"] in ("“", "「") and _UTTERANCE.search(re.sub(r"\s+", "", body)):
+            continue
         if not _WORD.fullmatch(body) or body in ("毫米", "厘米", "公厘", "英寸", "微米"):
             continue
         for key in ("open", "close"):

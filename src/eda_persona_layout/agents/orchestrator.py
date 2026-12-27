@@ -1,5 +1,6 @@
 """Coordinate deterministic design, bounded repairs and transactional project delivery."""
 
+import csv
 import json
 import os
 import threading
@@ -15,7 +16,8 @@ from ..core.change_plan import verify_revision
 from ..core.mcu import verify_breakout_routing, write_pinout
 from ..core.models import CircuitDesign, ComponentSpec, PinDef, origin
 from ..core.revision_inputs import RevisionInputs, read_revision_files
-from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta
+from ..core.revision_meta import META_FILE, RevisionContext, build_revision_meta, digest, sha256
+from ..critic.breathing import requests_breathing
 from ..critic.critic import CriticReport, DesignCritic
 from ..eda.cli_bridge import (
     ClientUnavailable,
@@ -29,6 +31,7 @@ from ..eda.library_synth import offline_routing_pads
 from ..eda.native_builder import NativeLcedaBuilder
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
 from ..extensions.skills import workflow_skills
+from ..llm.circuit_gguf import CircuitGGUF
 from ..llm.provider import LLMMessage, UnifiedLLMClient
 from ..persona.profile import get_builtin_profile, get_profile
 from ..persona.schematic_restyler import (
@@ -47,6 +50,8 @@ from ..placement.extractor import ConstraintExtractor
 from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .architect import ArchitectAgent, ArchitectureContractError
+from .functional_plan import parts_and_terminals
+from .repair_review import ReviewBaseline, repair_scope_errors, topology_id
 from .schemas import WORKFLOW_STAGES, AgentStepTrace, DesignBrief, WorkflowResult
 
 eda_cli_lock = threading.Lock()
@@ -98,6 +103,71 @@ def route_offline_design(design: CircuitDesign):
 
 def _directory(path):
     return path.parent if path.is_file() and path.suffix.lower() == ".eprj3" else path
+
+
+def _generation_receipt(stage, project, result, proposal, observed):
+    """Link the adopted response to actual files and the parts read back from them."""
+    local = result.provider_info.get("local_generation", {})
+    calls = local.get("calls", ())
+    reviewed = proposal.get("terminal_review")
+    adopted_digest = (
+        reviewed["patch_sha256"] if reviewed else proposal["assembly"]["selection_sha256"]
+    )
+    adopted = [
+        c
+        for c in calls
+        if c["request"] == proposal["request"]
+        and c["response_sha256"] == proposal["response_sha256"]
+        and c.get("json_sha256") == adopted_digest
+        and c["valid_json"]
+        and not c["truncated"]
+    ]
+    if local and (len(adopted) != 1 or not adopted[0].get("response_json")):
+        raise ValueError("未能把本次本机回复与生成选择对应")
+    if reviewed and not (
+        len(calls) == 2
+        and calls[1] == adopted[0]
+        and calls[0].get("response_json")
+        and calls[0]["json_sha256"] == reviewed["initial_selection_sha256"]
+        and reviewed["status"] == "verified"
+        and reviewed["effective_sha256"] == proposal["assembly"]["selection_sha256"]
+        and calls[0]["selection"] | calls[1]["selection"] == proposal["assembly"]["choices"]
+    ):
+        raise ValueError("无法将两次端子回复与复核后的全部选择对应")
+    prefix = {"modules": "module", "terminals": "terminal"}[proposal["method"]]
+    record = {
+        "version": 3 if reviewed else 2,
+        **({"initial_call": calls[0]} if reviewed else {}),
+        "input_sha256": result.provider_info["generation"]["wish_sha256"],
+        "method": proposal["method"],
+        "settings": local.get("settings"),
+        "model_call": adopted[0] if adopted else None,
+        "proposal": proposal,
+        "readback": observed,
+        "files": {
+            p.relative_to(stage).as_posix(): sha256(p.read_bytes())
+            for p in sorted(project.rglob("*"))
+            if p.is_file()
+        },
+    }
+    (stage / f"{prefix}_origin.json").write_text(
+        json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+    )
+    with (stage / f"{prefix}_bom.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        csv_out = csv.writer(stream)
+        csv_out.writerow(["位号", "名称", "数值", "封装", "模型选择项", "读回的逻辑接线"])
+        for ref, part in observed.items():
+            links = proposal["assembly"]["links"]
+            csv_out.writerow(
+                [
+                    ref,
+                    part["name"],
+                    part["value"],
+                    part["package"],
+                    "、".join(k for k in links if ref in links[k]),
+                    " ".join(f"{p}={net}" for p, net in part["pins"].items() if net),
+                ]
+            )
 
 
 def _repair_connections(design, actions, package):
@@ -175,6 +245,10 @@ class HardwareWorkflowOrchestrator:
         native_lcsc_build: bool = True,
         lceda_path: str | None = None,
     ):
+        if isinstance(primary_client, CircuitGGUF):
+            if critic_client or fallback_clients or role_clients:
+                raise ValueError("本机电路生成不支持额外模型或回退")
+            native_lcsc_build = False
         self.native_lcsc_build = native_lcsc_build
         self.lceda_path = lceda_path
         self.primary_client = primary_client
@@ -325,6 +399,8 @@ class HardwareWorkflowOrchestrator:
         start = perf_counter()
         advisors = {}
         active_architect = self.primary_client
+        architect = None
+        initial_requests = getattr(self.primary_client, "request_count", 0)
 
         def advise(context):
             role = agent.lower()
@@ -353,6 +429,25 @@ class HardwareWorkflowOrchestrator:
                             note.result() if note.done() else "本次交付前未收到辅助模型建议"
                         )
             result.provider_info.update(active_architect.reasoning_info())
+            proposals = architect.proposals if architect else []
+            result.provider_info["generation"] = {
+                "method": proposals[-1]["method"]
+                if proposals
+                else "incomplete"
+                if not source
+                else "rules",
+                "wish_sha256": sha256(brief.wish_text.encode()),
+                "proposals": proposals,
+                "adopted": bool(result.ok and proposals),
+                "final_topology_sha256": topology_id(result.design) if result.ok else None,
+            }
+            if architect and architect.terminal_review is not None:
+                result.provider_info["generation"]["terminal_review"] = architect.terminal_review
+            if isinstance(self.primary_client, CircuitGGUF):
+                result.provider_info["local_generation"] = {
+                    "settings": self.primary_client.settings,
+                    "calls": self.primary_client.records[initial_requests:],
+                }
             participants = {
                 "primary": self.primary_client,
                 **{f"fallback_{i}": c for i, c in enumerate(self.fallback_clients, 1)},
@@ -453,6 +548,7 @@ class HardwareWorkflowOrchestrator:
                 if current_design is not None
                 else "架构师正在规划电路拓扑与选型…",
             )
+            callback = on_event
             if source:
                 design = Eprj3IO.read(source)
                 if source.is_relative_to((out / design.project_name).resolve()):
@@ -480,9 +576,23 @@ class HardwareWorkflowOrchestrator:
 
                 callback = architect_event if self.fallback_clients or on_event else None
                 if current_design is None:
-                    _, design = architect.plan_from_wish(
-                        brief, result.style_profile, on_event=callback
-                    )
+                    try:
+                        _, design = architect.plan_from_wish(
+                            brief, result.style_profile, on_event=callback
+                        )
+                    finally:
+                        if (review := architect.terminal_review) is not None:
+                            result.repair_rounds += 1
+                            outcome = {"verified": "ok", "rejected": "warning"}.get(
+                                review["status"], review["status"]
+                            )
+                            trace(
+                                outcome,
+                                "端子复查已通过全图功能核对"
+                                if review["status"] == "verified"
+                                else "端子复查未通过，不生成工程",
+                                terminal_review=review,
+                            )
                 else:
                     _, design = architect.revise_design(
                         current_design,
@@ -501,10 +611,13 @@ class HardwareWorkflowOrchestrator:
                 components=len(design.components),
                 warnings=warnings,
             )
-            llm_repaired = False
+            llm_requested = False
+            pending_review = None
+            attempted = set()
+            check_functions = result.mode == "wish" and requests_breathing(brief.wish_text)
 
             def electrical_revision(report):
-                nonlocal llm_repaired
+                nonlocal llm_requested, pending_review
                 findings = [
                     f
                     for f in report.electrical_findings
@@ -512,12 +625,13 @@ class HardwareWorkflowOrchestrator:
                 ]
                 if (
                     not findings
-                    or llm_repaired
-                    or cfg.api_style == "mock"
+                    or llm_requested
+                    or active_architect.config.api_style == "mock"
+                    or getattr(active_architect, "generation_mode", "") in {"modules", "terminals"}
                     or result.repair_rounds >= brief.max_repair_rounds
                 ):
                     return None
-                llm_repaired = True
+                llm_requested = True
                 codes = ", ".join(sorted({f.code for f in findings}))
                 emit(
                     "repair_start",
@@ -527,10 +641,28 @@ class HardwareWorkflowOrchestrator:
                     f.model_dump_json() for f in findings
                 )
                 _, revised = architect.revise_design(
-                    result.design, instruction, brief, result.style_profile, on_event=on_event
+                    result.design, instruction, brief, result.style_profile, on_event=callback
                 )
                 revised.board = result.design.board.model_copy(deep=True)
                 result.repair_rounds += 1
+                pending_review = ReviewBaseline.capture(result.design, report, "architect")
+                trace(
+                    "proposed",
+                    "已收到电气修改方案，等待独立复验",
+                    round=result.repair_rounds,
+                    before_topology=pending_review.topology,
+                )
+                if conflicts := repair_scope_errors(result.design, revised):
+                    blocked = report.model_copy(deep=True)
+                    blocked.passed = False
+                    blocked.exit_code = 1
+                    blocked.summary_by_severity["P1"] += len(conflicts)
+                    blocked.findings_by_designator.setdefault("project", []).extend(
+                        {"severity": "P1", "code": "REPAIR_SCOPE", "message": conflict}
+                        for conflict in conflicts
+                    )
+                    trace("regressed", "修改超出电气修复范围", conflicts=conflicts)
+                    raise _Halt(blocked)
                 return revised
 
             input_actions = []
@@ -549,6 +681,33 @@ class HardwareWorkflowOrchestrator:
                     design = electrical_revision(original)
                     if design is None or design.validate_integrity():
                         raise _Halt(original)
+            if check_functions:
+                agent = "Critic"
+                initial, evidence = DesignCritic.check_breathing(design)
+                result.delivery["functional_review"] = evidence
+                if not initial.passed:
+                    result.critic_report = initial
+                    trace(
+                        "warning",
+                        "布局前的功能与连接检查未通过",
+                        findings=initial.findings_by_designator,
+                    )
+                    candidate = electrical_revision(initial)
+                    if candidate is None:
+                        raise _Halt(initial)
+                    checked, evidence = DesignCritic.check_breathing(candidate)
+                    result.delivery["functional_review"] = evidence
+                    result.design = design = candidate
+                    if not checked.passed:
+                        status, note, comparison = pending_review.compare(candidate, checked)
+                        trace(
+                            status,
+                            note,
+                            round=result.repair_rounds,
+                            findings=checked.findings_by_designator,
+                            reassessment=comparison,
+                        )
+                        raise _Halt(checked)
             agent = "Schematic"
             emit(
                 "phase_start",
@@ -563,7 +722,13 @@ class HardwareWorkflowOrchestrator:
                 a.model_dump() for a in input_actions if a.action_type == "restyle_schematic"
             ]
             trace(
-                "repaired" if restyled else "ok",
+                "repaired"
+                if restyled
+                and styled.equivalence.is_equivalent
+                and not styled.title_block_intrusions
+                else "warning"
+                if restyled
+                else "ok",
                 "Laid out schematic",
                 actions=restyled,
                 equivalent=styled.equivalence.is_equivalent,
@@ -603,24 +768,31 @@ class HardwareWorkflowOrchestrator:
                     result.style_profile,
                     self.critic_client,
                     skill_context=review_skills,
+                    require_breathing=check_functions,
                 )
                 result.critic_report = report
-                trace(
-                    "ok" if report.passed else "warning",
-                    "Deterministic audit",
-                    round=result.repair_rounds,
-                    findings=report.findings_by_designator,
-                )
+                if pending_review:
+                    status, note, comparison = pending_review.compare(result.design, report)
+                    trace(
+                        status,
+                        note,
+                        round=result.repair_rounds,
+                        findings=report.findings_by_designator,
+                        reassessment=comparison,
+                    )
+                    pending_review = None
+                else:
+                    trace(
+                        "ok" if report.passed else "warning",
+                        "Deterministic audit",
+                        round=result.repair_rounds,
+                        findings=report.findings_by_designator,
+                    )
                 if report.passed:
                     break
                 if report.exit_code != 2 and (candidate := electrical_revision(report)) is not None:
                     styled = SchematicRestyler.apply(candidate, result.style_profile)
                     result.design = place(styled.design)
-                    trace(
-                        "repaired",
-                        "Architect revised electrical connections",
-                        round=result.repair_rounds,
-                    )
                     continue
                 if (
                     not report.repair_actions
@@ -629,6 +801,11 @@ class HardwareWorkflowOrchestrator:
                 ):
                     raise _Halt(report)
                 actions = report.repair_actions
+                pending_review = ReviewBaseline.capture(result.design, report, "rules")
+                if pending_review in attempted:
+                    trace("stalled", "相同拓扑和阻断项已尝试修复，停止重复操作")
+                    raise _Halt(report)
+                attempted.add(pending_review)
                 # Keep the last audited design intact if the proposed repair cannot be placed.
                 candidate = result.design.model_copy(deep=True)
                 _repair_connections(
@@ -639,9 +816,10 @@ class HardwareWorkflowOrchestrator:
                 result.design = place(candidate)
                 result.repair_rounds += 1
                 trace(
-                    "repaired",
-                    "Applied repairs and regenerated dependent geometry",
+                    "proposed",
+                    "规则修复已生成，等待独立复验",
                     round=result.repair_rounds,
+                    before_topology=pending_review.topology,
                     actions=[a.model_dump() for a in actions],
                 )
             result.ok, result.exit_code = True, 0
@@ -778,6 +956,7 @@ class HardwareWorkflowOrchestrator:
         with TemporaryDirectory() as tmp:
             stage = Path(tmp)
             if result.ok:
+                result.design.require_integrity()
                 project = self._native_delivery(result, stage, brief, on_event, locked_poses)
                 design = result.design
                 if project is None:
@@ -797,8 +976,33 @@ class HardwareWorkflowOrchestrator:
                             )
                     project = Eprj3IO.write(design, stage)
                     written = Eprj3IO.read(project)
+                    written.require_integrity()
                     if reroute:
                         Eprj3IO.verify_offline_routing(written, design.metadata["routing"])
+                    if "functional_review" in result.delivery:
+                        checked, evidence = DesignCritic.check_breathing(written)
+                        result.delivery["disk_functions"] = evidence
+                        if not checked.passed:
+                            raise ValueError("导出回读未能证实供电、充电、定时与驱动连接")
+                        if not reroute or result.delivery["unrouted_pairs"]:
+                            raise ValueError("未确认全部焊盘的铜连接，停止生成完整工程")
+                        verify_copper_paths(
+                            written, offline_routing_pads(written), written.metadata["routing"]
+                        )
+                        result.delivery["copper_verified"] = True
+                    generation = result.provider_info["generation"]
+                    if generation["method"] in {"modules", "terminals"}:
+                        from ..boardfit.verification import verify_kit_readback
+
+                        result.delivery["saved_geometry"] = verify_kit_readback(written)
+                        proposal = generation["proposals"][-1]
+                        observed = parts_and_terminals(written)
+                        if (
+                            digest(observed) != proposal["assembly"]["parts_sha256"]
+                            or topology_id(written) != proposal["topology_sha256"]
+                        ):
+                            raise ValueError("读回的器件、参数或引脚与本次模型选择不一致")
+                        _generation_receipt(stage, project, result, proposal, observed)
                     equivalent = verify_netlist_equivalence(design, written, {})
                     errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
                     if errors:

@@ -44,6 +44,8 @@ class ModelRun(Model):
     reported_models: list[str]
     repro_command: str
     cases: list[CaseRunResult]
+    generation_tasks: int = 0
+    model_successes: int = 0
 
 
 class MatrixReport(Model):
@@ -125,14 +127,18 @@ def _markdown(report, run_dir):
                 "",
                 f"逐案记录与产物路径见 `{(run_dir / (_vendor_file(m.vendor) + '.json')).as_posix()}`。",
                 "",
-                "| 案例 | 结果 | 退出码 | 官方格式校验 | 模型请求 |",
-                "| --- | --- | ---: | --- | ---: |",
+                f"流程通过 {m.passed_cases}/{m.total_cases}。真实生成通过 {m.model_successes}/{m.generation_tasks}。无生成任务时不计模型成绩。",
+                "",
+                "| 案例 | 结果 | 退出码 | 官方格式校验 | 模型请求 | 来源 | 模型生成通过 |",
+                "| --- | --- | ---: | --- | ---: | --- | --- |",
             ]
         )
         for r in m.cases:
             validation = {True: "通过", False: "失败", None: "未执行"}[r.official_validate_ok]
             lines.append(
-                f"| `{r.case_id}` | {'通过' if r.passed else '失败'} | {r.exit_code} | {validation} | {r.metrics['model_requests']} |"
+                f"| `{r.case_id}` | {'通过' if r.passed else '失败'} | {r.exit_code} | {validation} | "
+                f"{r.metrics['model_requests']} | {r.metrics.get('generation_source', '待核')} | "
+                f"{'是' if r.metrics.get('model_success') else '未计入'} |"
             )
         lines.extend(["", "复现命令（PowerShell）", "", "```powershell", m.repro_command, "```"])
     return "\n".join(lines) + "\n"
@@ -224,6 +230,8 @@ class ModelMatrixEvaluator:
                 total_cases=len(cases),
                 total_latency_ms=round(sum(r.duration_ms for r in results), 2),
                 model_requests=client.request_count,
+                generation_tasks=sum(r.metrics.get("generation_task", False) for r in results),
+                model_successes=sum(r.metrics.get("model_success", False) for r in results),
                 total_prompt_tokens=client.total_prompt_tokens,
                 total_completion_tokens=client.total_completion_tokens,
                 reported_models=sorted(client.reported_models),
@@ -261,7 +269,9 @@ class ModelMatrixEvaluator:
                 {
                     r.vendor.lower()
                     for r in runs
-                    if r.passed_all and r.model_requests and r.api_style != "mock"
+                    if r.passed_all
+                    and r.model_successes
+                    and r.model_successes == r.generation_tasks
                 }
             ),
             models=runs,

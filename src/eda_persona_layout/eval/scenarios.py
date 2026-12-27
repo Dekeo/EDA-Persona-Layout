@@ -38,6 +38,17 @@ def _workflow(result, record):
 
 def wish(case, out, workflow, record):
     result = workflow.run_wish(DesignBrief(**case.input, project_name="555-Breathing-Light"), out)
+    record.metrics.update(
+        generation=result.provider_info.get("generation", {}),
+        local_generation=result.provider_info.get("local_generation"),
+        stages=[
+            {"agent": t.agent, "status": t.status, "summary": t.summary} for t in result.traces
+        ],
+        functional_review=result.delivery.get("functional_review"),
+        disk_functions=result.delivery.get("disk_functions"),
+        copper_verified=result.delivery.get("copper_verified"),
+        unrouted_pairs=result.delivery.get("unrouted_pairs"),
+    )
     _workflow(result, record)
     record.metrics.update(
         delivery_mode=result.delivery.get("mode"),

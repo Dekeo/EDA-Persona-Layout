@@ -101,6 +101,23 @@ def plain(tmp_path_factory):
     return index, shell, rows
 
 
+def test_detached_solver_keeps_only_verified_pad_assignments(plain):
+    index, _, rows = plain
+    original, _ = read_verified(index, measurements=rows)
+    copy = original.layout_copy()
+    assert not copy.validate_integrity()
+    assert not getattr(copy, "_eprj3_source", None)
+    assert not copy.get_component("J1").pins
+    assert copy.model_dump() == original.model_dump()
+    net = next(n for n in copy.nets if n.net_name == "CC1")
+    net.nodes.append(("J1", "X900"))
+    assert any("J1.X900" in e for e in copy.validate_integrity())
+    net.nodes[-1] = ("J1", "B5")
+    assert any("J1.B5" in e for e in copy.validate_integrity())
+    assert not original.validate_integrity()
+    assert type(copy).model_validate(original.model_dump()).validate_integrity()
+
+
 def test_plain_project_asks_for_body_sizes_before_assuming_pad_roles(plain, tmp_path):
     project, _, rows = plain
     studio = Studio(tmp_path / "state")

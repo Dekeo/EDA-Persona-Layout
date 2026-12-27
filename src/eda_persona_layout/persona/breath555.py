@@ -68,6 +68,14 @@ def draw_reference(design, profile):
             parts[c.designator] = ("hole", 80 + 100 * i, 110)
     if set(parts) != {c.designator for c in design.components} or len(holes) > 4:
         return None
+    # Both horizontal symbols have the same 60-unit pin span. Place the
+    # supply-side element first, without changing the PCB or panel openings.
+    indicator = {
+        ref: {p.number: p.net for p in design.get_component(ref).pins} for ref in ("R4", "D2")
+    }
+    if indicator == {"R4": {"1": "IND", "2": "CHG"}, "D2": {"2": "VBUS", "1": "IND"}}:
+        parts["D2"] = ("led", 440, 630)
+        parts["R4"] = ("resistor", 510, 630)
 
     def point(x, y):
         return Point2D(x=mm(x), y=mm(y))

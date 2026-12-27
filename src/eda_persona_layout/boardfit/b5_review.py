@@ -10,6 +10,8 @@ from .b5_brief import FIXTURES, mentioned, read_advice
 from .b5_examples import B5_TEXT, DRAWINGS, demo_record
 from .b5_margins import B5_CENTER_LIMIT_MM, independent_margins
 from .b5_reading import explain
+from .brief_approval import approval_record
+from .brief_update import amendment
 from .replacement import READY, SourceBundle, _scope, assess
 from .store import StalePlan
 
@@ -157,6 +159,7 @@ def describe_scope(draft, scope, text, ref):
         "intent": scope["intent"],
         "locked": scope["user_locked"] or scope["file_locked"],
         "preview_only": scope["preview_only"],
+        "approval": approval_record(text, scope),
         "clarifications": scope["clarifications"],
         "basis": scope["basis"],
         "coverage_gaps": scope["coverage_gaps"],
@@ -173,7 +176,15 @@ def describe_scope(draft, scope, text, ref):
 
 
 def rank_fixture(
-    studio, draft, text=B5_TEXT, *, protected=(), locked=(), use_model=False, comparison_id=None
+    studio,
+    draft,
+    text=B5_TEXT,
+    *,
+    protected=(),
+    locked=(),
+    use_model=False,
+    comparison_id=None,
+    update=None,
 ):
     """Never remember an approval, allocate an ID, or write candidate files while ranking."""
     from .b5_intake import InspectionSheet, example_sheet
@@ -183,6 +194,20 @@ def rank_fixture(
     studio._guard(draft)
     scope = _scope(draft, ref, text, locked, protected, anchored=True)
     scope_card = describe_scope(draft, scope, text, ref)
+    change = None
+    if update is not None:
+        kind, prior = update
+        validate_ranking(draft, prior)
+        previous = prior["scope"]["text"]
+        old = _scope(draft, ref, previous, prior["locked"], prior["protected"], anchored=True)
+        change = amendment(
+            kind,
+            prior["review_digest"],
+            (previous, old),
+            (text, scope),
+            locked=prior["locked"],
+            protected=prior["protected"],
+        )
     advice = explain(scope_card, read_advice(text, studio.model if use_model else None))
     source = None
     cards = []
@@ -250,6 +275,8 @@ def rank_fixture(
         # In the workbench a new submission must supersede the previous page
         # even if the user edited a field and then typed the original text.
         frozen["comparison_id"] = comparison_id
+    if change:
+        frozen["amendment"] = change
     reviewed = digest(frozen)
     studio.finish_comparison(draft, ticket, reviewed, choices)
     return {**frozen, "review_digest": reviewed, "advice": advice}
@@ -307,6 +334,7 @@ def select_fixture(studio, draft, ranking, key, *, approve_scope):
         protected=ranking["protected"],
         b5_advice=ranking["advice"],
         comparison_digest=reviewed,
+        amendment=ranking.get("amendment"),
     )
     observed = card(key, plan["replacement"], [n.net_name for n in draft.design.nets])
     if not plan.get("id") or digest(selected) != digest(observed):

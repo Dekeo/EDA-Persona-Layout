@@ -53,7 +53,10 @@ const ROLES = Object.keys(ROLE_NAMES);
 const STAGES = Object.values(ROLE_NAMES);
 const STAGE_OF = Object.fromEntries(STAGES.map((name, i) => [name, i]));
 STAGE_OF.Delivery = STAGES.length - 1;
-const SEVERITY_RANK = { ok: 0, repaired: 1, warning: 2, failed: 3 };
+const SEVERITY_RANK = {
+  ok: 0, repaired: 1, warning: 2, failed: 3,
+  proposed: 2, improved: 2, stalled: 2, regressed: 2,
+};
 
 /* ------------------------------------------------------------------ helpers */
 function el(tag, text, cls) {
@@ -843,11 +846,18 @@ function writePane(pre, text, placeholder, cursor) {
 }
 function renderSteps(m, live, traces, state, roleModels) {
   const agg = STAGES.map(() => ({ ms: 0, rank: -1, n: 0 }));
+  const reviewLabels = { proposed: "待复验", improved: "部分改善", stalled: "未改善", regressed: "出现新问题" };
   for (const t of traces || []) {
     const i = STAGE_OF[t.agent];
     if (i === undefined) continue;
     agg[i].ms += Number(t.duration_ms) || 0;
     agg[i].rank = Math.max(agg[i].rank, SEVERITY_RANK[t.status] ?? 0);
+    if (reviewLabels[t.status]) agg[i].review = reviewLabels[t.status];
+    if (t.agent === "Critic" && t.status === "repaired") {
+      const checked = t.details?.reassessment?.recheck_passed === true;
+      agg[i].review = checked ? "复验通过" : "缺少复验记录";
+      if (agg[i].rank < 3) agg[i].rank = checked ? 1 : 2;
+    }
     agg[i].n++;
   }
   const active = live ? Math.max(0, Math.min(STAGES.length - 1, (live.stage_index || 1) - 1)) : 0;
@@ -865,7 +875,7 @@ function renderSteps(m, live, traces, state, roleModels) {
     } else if (a.n) {
       cls = ["done", "done repaired", "warn", "fail"][a.rank];
       mark = a.rank === 3 ? "✕" : a.rank === 2 ? "!" : "✓";
-      time = (a.rank === 1 ? "已修复 · " : "") + fmtMs(a.ms);
+      time = (a.review ? a.review + " · " : a.rank === 1 ? "已修复 · " : "") + fmtMs(a.ms);
     } else if (state === "running") {
       cls = "done";
       mark = "✓";

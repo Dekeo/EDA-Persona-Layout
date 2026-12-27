@@ -131,6 +131,20 @@ def project_hash(path):
     return digest(project_files(path))
 
 
+def require_write_instruction(plan):
+    """The general revision workflow has no B5 receipt. Read its actual text."""
+    from .port_brief import preview_only
+
+    info = plan.get("replacement")
+    if isinstance(info, dict) and info.get("anchored"):
+        return  # Enforced separately against the captured scope and disk receipt.
+    text = plan.get("instruction")
+    if plan.get("preview_only") or (
+        isinstance(text, str) and preview_only(text, confirm_copy="replacement" in plan)
+    ):
+        raise StalePlan("原话限制为仅分析或仍需批准。请先更新需求并重新比选。")
+
+
 def verify_readback(design, manifest):
     """A concurrent edit can be undone before the next directory hash is taken."""
     expected = {Path(key): value for key, value in manifest.items()}
@@ -820,6 +834,7 @@ class ReviewStore:
             or run["generation"] != generation
         ):
             raise StalePlan("仅能为当前已接受的方案生成编辑副本。")
+        require_write_instruction(run["plan"])
         verified = verify_review(run)
         if run["plan"].get("replacement", {}).get("anchored"):
             from .b5_authorization import require_saved_exchange
@@ -925,6 +940,7 @@ class ReviewStore:
                 if action == "accept":
                     if choice not in run["candidates"]:
                         raise ValueError("请选择已经回读的可行方案")
+                    require_write_instruction(run["plan"])
                     if run["plan"].get("replacement", {}).get("anchored"):
                         from .b5_authorization import require_saved_exchange
 

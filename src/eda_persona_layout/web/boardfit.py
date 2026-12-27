@@ -6,9 +6,10 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from ..boardfit.contrast import compare_candidates
 from ..boardfit.dimensions import dimensions
 from ..boardfit.native_check import previous_native, verify_native
-from ..boardfit.store import evidence_bytes, verify_readback, verify_review
+from ..boardfit.store import StalePlan, evidence_bytes, verify_readback, verify_review
 from ..boardfit.workflow import Studio
 from ..core.revision_meta import digest
 from ..eda.board_shape import outline_radius
@@ -208,6 +209,7 @@ class PanelWorkspace:
                 protected=body.get("protected_nets", []),
                 protect_others=body.get("protect_others", False),
                 compare_routing=body.get("compare_routing", False),
+                balance_contacts=body.get("balance_contacts", False),
                 tolerance=body.get("tolerance", 0.1),
                 model=body.get("model") == "local",
             )
@@ -260,6 +262,26 @@ class PanelWorkspace:
             return self.studio.store.resume(rid, include_events=True)
         if action == "events":
             return self.studio.store.earlier_events(rid, body.get("before"))
+        if action == "contrast":
+            if set(body) != {"id", "generation", "left", "right"}:
+                raise ValueError("方案对比只接受评审编号、版本和两个候选名称")
+            run = self.studio.store.get(rid)
+            pair, left, right = compare_candidates(
+                run, body["generation"], body["left"], body["right"]
+            )
+            state = self.studio.store.detail_state(rid)["review"]
+            if (
+                state["generation"] != run["generation"]
+                or state["status"] != run["status"]
+                or state["choice"] != run.get("choice")
+            ):
+                raise StalePlan("对比期间评审已改变，请刷新。")
+            pair.update(
+                review=state,
+                before=board_view(left, copper=True),
+                after=board_view(right, copper=True),
+            )
+            return pair
         if action == "detail":
             run = self.studio.store.get(rid)
             kind = body.get("choice")

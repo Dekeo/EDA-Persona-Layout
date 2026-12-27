@@ -31,8 +31,11 @@ window.BoardFitScope = (ctx, ranking, capLabel, lastSubmitted) => {
   const motionGaps = unclear.filter(x => x.action === "shift");
   const pending = s.clarifications?.length > 0 || s.coverage_gaps?.length > 0;
   const held = s.preview_only || s.locked || pending;
-  const permission = s.preview_only ? "仅分析" : s.locked ? "禁止换型" :
-    pending ? "待澄清 · 暂停写入" : staticView ? "合成副本 · 存档" : "可改合成副本 · 需确认";
+  const approval = s.approval;
+  const permission = s.locked ? "仅分析 · 禁止换型" :
+    approval?.state === "pending" ? "等待批准 · 仅分析" : s.preview_only ? "仅分析" :
+    pending ? (approval?.edge ? "对象待澄清" : "待澄清 · 暂停写入") :
+    staticView ? "合成副本 · 存档" : "可申请副本预览";
   const known = cap === 0 ? "仅原位 · " + capLabel(0) :
     cap != null ? "位移上限 " + capLabel(cap) : "";
   const motion = motionGaps.length ? (known && known + " · ") + "位移待澄清" :
@@ -74,15 +77,20 @@ window.BoardFitScope = (ctx, ranking, capLabel, lastSubmitted) => {
   const copy = basis.filter(x => x.effect === "copy_request");
   const selection = basis.filter(x => x.action === "target");
   const readings = basis.filter(x => x.action === "measure");
-  const allow = s.preview_only ? veto : s.locked ? locks : pending ? [...unclear, ...readings] : copy;
-  const reason = s.preview_only ? "允许比较与试算。原话禁止本次改板或要求等后续确认。" :
-    s.locked ? s.ref + " 已锁定。请核对禁止更换的要求和原板锁定。" :
-    pending ? names(s.clarifications) : staticView ? "存档只读，所列范围对应当时的合成演示。" :
+  const events = approval?.events || [];
+  const allow = s.locked ? locks : s.preview_only ? veto :
+    pending ? (approval?.edge ? [approval.edge] : [...unclear, ...readings]) :
+    [...events, ...copy].sort((a,b) => a.start - b.start || b.end - a.end);
+  const reason = s.locked ? s.ref + " 已锁定。请核对禁止更换的要求和原板锁定。" :
+    approval?.state === "pending" ? "批准条件尚未满足。可核对几何、试算位移，当前不能生成写入计划。" :
+    s.preview_only ? "许可范围不含本次副本换型。可以继续比较与试算。" :
+    approval?.edge ? "板边与接口是两个对象。明确移动的是接口后，才能把这个上限用于 J1。" :
+    pending ? s.clarifications.join(" ") : staticView ? "存档只读，所列范围对应当时的合成演示。" :
     "只评估合成副本。候选通过硬约束后，还须确认允许范围与具体计划。原工程始终只读。";
   const winning = motionGaps.length ? motionGaps :
     cap == null ? basis.filter(x => x.effect === "not_required")
     : caps.filter(x => x.value === cap);
-  const distance = motionGaps.length ? names(s.clarifications) :
+  const distance = motionGaps.length ? s.clarifications.join(" ") :
     cap != null ? (caps.length > 1 ? "多项限制取最严。" : "") +
       "以冻结的原板位置为基准，" + s.ref + " 二维位移不得超过 " + capLabel(cap) + "。" :
       "原话未另设数值上限。仍须满足原壳、板边、接触和布线要求。";
@@ -110,6 +118,17 @@ window.BoardFitScope = (ctx, ranking, capLabel, lastSubmitted) => {
       link("reading", report?.readings ? "模型漏判时怎么办？ ↗" : "原文与规则 ↗", "quiet")),
     explanation,
     details("scope-basis", "原文依据与固定范围" + (basis.length ? " · " + basis.length + " 处" : ""),
+      events.length > 0 && div("approval-events", events.map((event,i) => {
+        const timing = event.physical ? "待核对" :
+          {pending:"等待批准", denied:"未获许可", analysis:"仅分析", stated:"原话声明"}[event.timing];
+        const action = event.action ? event.action.text : "未指定动作";
+        const destination = {original:"原件", copy:"副本", analysis:"分析材料", unspecified:"未指定文件"}[event.destination];
+        const meaning = [event.physical ? "工程条件" : event.actors?.join("、") || event.actor || "未指明审批人", event.medium, timing,
+          event.object, action, destination].filter(Boolean).join(" · ");
+        return cite("approval-" + i, [bold("「" + event.text + "」"), el("span", "", meaning)],
+          [event, event.action].filter(Boolean).sort((a,b) => a.start - b.start),
+          "第 " + (event.start + 1) + " 至 " + event.end + " 字。" + meaning + "。原文声明仍须核对。", "literal-term");
+      })),
       basis.length ? div("literal-index", basis.map((row, i) => {
         const meaning = row.subject + " · " + summary(row);
         return cite("term-" + i, [el("span", "", "「" + row.text + "」"), bold(meaning)], [row],

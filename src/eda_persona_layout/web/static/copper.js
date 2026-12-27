@@ -249,7 +249,53 @@
         title(g,p.ref+"   "+fmt(p.x)+", "+fmt(p.y)+" mm"+(p.locked?" · 已锁定":""));
       }
     }
-    if(measure) {
+    if(zoom&&focus?.landing&&["baseline","after"].includes(mode)) {
+      const m=focus.landing;
+      const land=(board.pads[m.ref]||[]).find(p=>m.ref+"."+p.number===m.pad&&p.net===m.net&&p.layers.includes(m.layer));
+      if(!land) return;
+      const x=land.x,y=H-land.y;
+      const h=Math.max(land.h,land.w)*1.65,w=h*1.45;
+      const left=x-.27*w,top=y-h/2,info=left+.765*w;
+      svg.setAttribute("viewBox",[left,top,w,h].join(" "));
+      const g=node(svg,"g",{"pointer-events":"none","data-contact":m.pad,"data-reserve":m.reserve_mm});
+      const size=h/unit,ink=m.reserve_mm>0?colors.fresh:colors.old;
+      const n=v=>String(Number(v.toFixed(7)));
+      // A normal outline is wider than a near-edge contact. Draw the land
+      // and the full-width touching tracks at PCB scale in this inspection.
+      rect(g,left-5*w,top-5*h,11*w,11*h,"#12313e");
+      rect(g,x-land.w/2,y-land.h/2,land.w,land.h,"#836339");
+      const clamp=(p,a,b)=>Math.max(Math.min(a,b),Math.min(Math.max(a,b),p));
+      let mark=null;
+      if(!layer||m.layer===Number(layer)) for(const t of board.copper.tracks) {
+        if(t.net!==m.net||t.layer!==m.layer) continue;
+        const [a,b]=t.start,[u,v]=t.end;
+        if(a!==u&&b!==v) continue;
+        const px=clamp(x,a,u),py=clamp(land.y,b,v);
+        const inset=Math.min(land.w/2-Math.abs(x-px),land.h/2-Math.abs(land.y-py));
+        if(inset< -1e-7) continue;
+        line(g,a,H-b,u,H-v,ink,t.width,{"data-true-width":t.width});
+        line(g,a,H-b,u,H-v,"#12313e",h/285,{"stroke-dasharray":h/55+" "+h/70});
+        if(!mark&&Math.abs(inset-m.inset_mm)<1e-6&&t.width===m.width_mm) mark=[px,H-py];
+      }
+      rect(g,x-land.w/2,y-land.h/2,land.w,land.h,"none",{stroke:colors.gold,"stroke-width":h/340});
+      if(mark) circle(g,mark[0],mark[1],h/85,"#12313e",{stroke:"white","stroke-width":h/280});
+      rect(g,left-5*w,top-5*h,11*w,h*5.167,"#12313e");
+      rect(g,left-5*w,top+.84*h,11*w,h*5.2,"#12313e");
+      rect(g,left+.54*w,top-5*h,6*w,h*11,"#102b39");
+      label(g,x,top+.138*h,m.pad+"  ·  "+(m.layer===1?"顶层":"底层"),colors.gold,size*.047,{"font-weight":600});
+      label(g,x,top+.91*h,n(land.w)+" × "+n(land.h)+" mm",colors.pale,size*.04);
+      label(g,info,top+.19*h,m.pad+"  /  "+m.net,colors.pale,size*.052,{"font-weight":600});
+      if(!mark) {
+        label(g,info,top+.53*h,"该层未显示相应线段",colors.gold,size*.044);
+        return;
+      }
+      label(g,info,top+.34*h,"线中心距边    "+n(m.inset_mm)+" mm",colors.pale,size*.041);
+      label(g,info,top+.43*h,"减去半线宽    "+n(m.width_mm/2)+" mm",colors.pale,size*.041);
+      line(g,info-w*.17,top+.49*h,info+w*.17,top+.49*h,"#48626d",h/450);
+      label(g,info,top+.6*h,"线边余量",colors.pale,size*.044);
+      label(g,info,top+.73*h,(m.reserve_mm>0?"+":"")+n(m.reserve_mm)+" mm",ink,size*.083,{"font-weight":650});
+      label(g,info,top+.86*h,m.reserve_mm>0?"测点处线宽在盘内":"焊盘边缘需复核",ink,size*.044);
+    } else if(measure) {
       const [x,y]=measure.body_point_mm,[u,v]=measure.zone_point_mm;
       const [x0,y0,x1,y1]=measure.body_mm;
       const cx=(x+u)/2,cy=H-(y+v)/2;

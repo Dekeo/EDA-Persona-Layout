@@ -12,13 +12,14 @@ from uuid import uuid4
 
 from ..agents.orchestrator import route_offline_design
 from ..core.copper_diff import compare_copper
-from ..core.models import CircuitDesign, Point2D
+from ..core.models import Point2D
 from ..core.revision_meta import digest, sha256
-from ..eda.board_copy import file_locks, write_board_copy
+from ..eda.board_copy import copper_records, file_locks, write_board_copy
 from ..eda.component_dimensions import KEY as MEASUREMENTS
 from ..eda.eprj3 import Eprj3IO
 from ..eda.saved_pads import Footprints
 from ..mechanical.assembly import check_assembly
+from ..placement.contact_balance import balance_placement, landing_measurements
 from ..placement.copper_clearance import mounting_frame, nearby_copper
 from ..placement.enclosure_handoff import EnclosureSpec, build_enclosure_spec
 from ..placement.extractor import ConstraintExtractor
@@ -55,6 +56,7 @@ from .panel import (
     validate_zone,
 )
 from .planner import board_size, design_template, extract
+from .port_brief import preview_only
 from .port_records import verify_transcription
 from .replacement import READY, SourceBundle, assess, exchange_for, route_exchange
 from .replacement import preview as replacement_preview
@@ -67,6 +69,7 @@ from .store import (
     local_path,
     output_path,
     project_hash,
+    require_write_instruction,
     verify_artifact,
     verify_project,
     verify_readback,
@@ -198,6 +201,7 @@ class Studio:
         self._plans = {}
         self._inflight = {}
         self._comparisons = {}
+        self._read_only_revisions = {}
         self._lock = Lock()
         self.model = model
 
@@ -344,6 +348,7 @@ class Studio:
         protected=(),
         protect_others=False,
         compare_routing=False,
+        balance_contacts=False,
     ):
         self._guard(draft)
         if type(tolerance) not in (int, float) or not 0 < tolerance <= 1:
@@ -355,12 +360,26 @@ class Studio:
                 raise ValueError(f"{label}必须是名称列表")
         if any(type(flag) is not bool for flag in (model, protect_others, compare_routing)):
             raise ValueError("模型选择、无关网络保护和布线对照应使用布尔开关")
+        if type(balance_contacts) is not bool or (balance_contacts and draft.mode != "reuse"):
+            raise ValueError("留线微调是原壳改版的可选布尔开关")
         if not isinstance(zones, (list, tuple)):
             raise TypeError("限高区必须是矩形列表")
         if model and self.model is None:
             raise ValueError("尚未连接完全离线的模型，请使用 Mock")
         if not isinstance(text, str) or not 0 < len(text.strip()) or len(text) > 4000:
             raise ValueError("请输入不超过 4000 字的设计要求")
+        restricted = preview_only(text)
+        with self._lock:
+            if restricted:
+                # A read-only instruction also revokes the prior draft during
+                # a slow model call. Other projects and alternatives are independent.
+                self._read_only_revisions[draft.key] = object()
+                self._drop_replacements(draft)
+                self._comparisons.pop(draft.key, None)
+                for plan_id, (prior, *_) in list(self._plans.items()):
+                    if prior.key == draft.key:
+                        del self._plans[plan_id]
+            revision = self._read_only_revisions.get(draft.key)
         requested = board_size(text)
         selected = design_template(text)
         switching = bool(selected and draft.template_name and selected != draft.template_name)
@@ -605,9 +624,7 @@ class Studio:
                     k: [round(p["x"] - origin.x, 6), round(p["y"] - origin.y, 6)]
                     for k, p in (("from", old), ("to", target))
                 }
-        rid = uuid4().hex
         preview = {
-            "id": rid,
             "mode": draft.mode,
             "generation": draft.generation,
             "model": self.model.config.model if model else "Mock",
@@ -632,6 +649,7 @@ class Studio:
             "items": items,
             "internal_targets": targets,
             "compare_routing": bool(compare_routing),
+            "balance_contacts": balance_contacts,
             "board_size_mm": list(spec.board_size_mm),
             "zones": [z.model_dump() for z in inputs],
             "frozen_zone_count": len(draft.zones),
@@ -679,28 +697,32 @@ class Studio:
             preview["allowed"].append("先按窗口尽量少移动器件，另试一版让环内未锁定器件一起平移")
         if compare_routing:
             preview["must_do"].append("保持首选局部位姿，再试一次整板布线并比较净影响")
+        if balance_contacts:
+            preview["allowed"].append(
+                "若保留线从焊盘边缘穿过，另试微调同一未锁定的两脚器件。保持该案全部铜线与过孔，核对两个焊盘。"
+            )
         preview["allowed"].append(
             "若移动后部分直连网络仍接通，比较保留与重接两种走线。保护网络保持不动。"
         )
         # Model extraction can take seconds. Do not hand out a usable preview
         # for a source or active revision changed during that call.
-        self._remember(draft, preview, spec, rules, locks, {})
+        if restricted:
+            self._guard(draft)
+            preview["preview_only"] = True
+            preview["pending"].insert(0, "仅分析。审批或写入条件尚未满足，请按实际授权更新原话。")
+            return preview
+        preview["id"] = uuid4().hex
+        self._remember(draft, preview, spec, rules, locks, {}, revision=revision)
         return preview
 
-    def _remember(self, draft, preview, spec, rules, locks, files, *, request=None):
+    def _remember(self, draft, preview, spec, rules, locks, files, *, request=None, revision=None):
         self._guard(draft)
         with self._lock:
             if request is not None and self._inflight.get(draft.key) is not request:
                 raise StalePlan("试算期间需求已更新或取消，未签发旧计划。")
-            if "comparison_digest" in preview:
-                approved = self._require_comparison(draft, preview["comparison_digest"])
-                result = preview["replacement"]
-                if (
-                    not result.get("anchored")
-                    or comparison_choice(result, draft.generation, preview["instruction"])
-                    not in approved
-                ):
-                    raise StalePlan("本次原话、保护范围或候选与比选结果不一致。")
+            if request is None and self._read_only_revisions.get(draft.key) is not revision:
+                raise StalePlan("分析期间收到只读要求，请重新核对。")
+            self._check_choice(draft, preview)
 
             def cost(blobs):
                 return sum(map(len, blobs.values()))
@@ -758,6 +780,18 @@ class Studio:
             raise StalePlan("本次比选已失效，请按新要求重新比选。")
         return bound[1]
 
+    def _check_choice(self, draft, plan):
+        """Caller holds the Studio lock at issue or final consumption."""
+        if "comparison_digest" not in plan:
+            return
+        choices = self._require_comparison(draft, plan["comparison_digest"])
+        result = plan["replacement"]
+        if (
+            not result.get("anchored")
+            or comparison_choice(result, draft.generation, plan["instruction"]) not in choices
+        ):
+            raise StalePlan("本次原话、保护范围或候选与比选结果不一致。")
+
     def _drop_replacements(self, draft, plan_id=None):
         if plan_id is None:
             self._inflight.pop(draft.key, None)
@@ -806,6 +840,7 @@ class Studio:
         original_assignment=None,
         b5_advice=None,
         comparison_digest=None,
+        amendment=None,
     ):
         """Assessment is read-only. A usable ID requires a reviewed, bounded exchange."""
         with self._assessing_replacement(draft, comparison_digest) as request:
@@ -845,6 +880,11 @@ class Studio:
                     require_authorization(result, original=draft.design, spec=draft.spec)
                 if comparison_digest is not None:
                     plan["comparison_digest"] = comparison_digest
+                if amendment is not None:
+                    from .brief_update import verify_amendment
+
+                    plan["amendment"] = deepcopy(amendment)
+                    verify_amendment(plan)
                 # This stays outside the engineering result. Seal the display-only
                 # transcript for this very instruction in the one-use approval.
                 if b5_advice is not None:
@@ -864,6 +904,7 @@ class Studio:
             if rid not in self._plans:
                 raise ValueError("计划已使用或失效，请重新预览")
             draft, plan, spec, rules, locks, issued, files = self._plans.pop(rid)
+        require_write_instruction(plan)
         replacement = plan.get("replacement")
         exchange = None
         inputs = _inputs(draft)
@@ -895,6 +936,10 @@ class Studio:
                     raise StalePlan("原壳证据不完整 · " + " / ".join(missing))
                 exchange = bind_confirmed_write(exchange, auth)
         self._guard(draft)
+        if "comparison_digest" in plan:
+            with self._lock:
+                self._check_choice(draft, plan)
+                self._comparisons.pop(draft.key, None)
         start = perf_counter()
         folder = output_path(self.root) / rid
         folder.mkdir(parents=True, exist_ok=False)
@@ -980,7 +1025,7 @@ class Studio:
         )
         verify_artifact(baseline)
         before = revision(1, original, draft.spec, baseline["hash"], copper)
-        base = CircuitDesign.model_validate(original.model_dump())
+        base = original.layout_copy()
         run = {
             "id": rid,
             "key": draft.key,
@@ -1024,6 +1069,8 @@ class Studio:
             modes.append("radial")
         if plan["compare_routing"]:
             modes.append("retrace")
+        if plan.get("balance_contacts") and draft.mode == "reuse":
+            modes.append("balance")
         if exchange:
             modes = ["local"]
         diagnostics = []
@@ -1033,6 +1080,7 @@ class Studio:
             try:
                 extra = {}
                 routed = None
+                parent, parent_files = original, source_files
                 if exchange:
                     if replacement.get("anchored"):
                         require_plan(plan, locks)
@@ -1090,13 +1138,46 @@ class Studio:
                         continue
                     reference, preserved = _read_candidate(first)
                     extra.update(routing_strategy="selected", reference_kind=modes[0])
+                elif kind == "balance":
+                    first = next(
+                        (
+                            r
+                            for k in ("keep", "local")
+                            if (r := run["candidates"].get(k))
+                            and len(r["moved"]) == 1
+                            and r["moved"][0] not in locks
+                            and len(r["checks"]["contact_review"]) == 1
+                        ),
+                        None,
+                    )
+                    if not first:
+                        run["balance_omitted"] = (
+                            "没有只移动一个未锁定器件且有一处留线边缘搭接的方案。"
+                        )
+                        continue
+                    reference, preserved = _read_candidate(first)
+                    parent = reference
+                    parent_files = verify_project(first["project"], first["hash"])
+                    new, landing = balance_placement(
+                        reference,
+                        preserved,
+                        first["checks"]["contact_review"][0],
+                        footprints,
+                        rules,
+                        lambda trial: geometry(trial, spec, rules, plan["tolerance_mm"])[0],
+                    )
+                    extra.update(
+                        reference_kind=first["kind"],
+                        routing_strategy="fixed_copper",
+                        landing=landing,
+                    )
                 elif kind == "retrace":
                     first = run["candidates"].get(modes[0])
                     if not first:
                         run["omitted"] = "没有可用的局部位姿，未进行同位置重布"
                         continue
                     reference, preserved = _read_candidate(first)
-                    new = CircuitDesign.model_validate(reference.model_dump())
+                    new = reference.layout_copy()
                     routed = redraw(new)
                     delta = compare_copper(preserved, new.metadata["routing"])
                     if delta["changed_nets"] == []:
@@ -1136,7 +1217,7 @@ class Studio:
                 created_here = True
                 written = {}
                 options = {"exchange": exchange} if exchange else {}
-                saved = write_board_copy(original, new, target, written_hashes=written, **options)
+                saved = write_board_copy(parent, new, target, written_hashes=written, **options)
                 report = check_candidate(
                     kind,
                     target,
@@ -1148,12 +1229,29 @@ class Studio:
                     plan["tolerance_mm"],
                     protected=plan["protected_nets"],
                     gauges=gauges,
-                    expected_hash=_copy_hash(source_files, written),
+                    expected_hash=_copy_hash(parent_files, written),
                     replacement=replacement,
                     zones=draft.zones if replacement else (),
                 )
                 report.update(extra, seconds=round(perf_counter() - t, 3))
                 proofs = report.pop("evidence")
+                if kind == "balance":
+                    actual, checked = _read_candidate(report)
+                    ref = landing["ref"]
+                    records = copper_records(
+                        reference, actual, {n.net_name for n in reference.nets}
+                    )
+                    if (
+                        report["moved"] != first["moved"]
+                        or report["changed_nets"] != first["changed_nets"]
+                        or report["checks"]["contact_review"]
+                        or compare_copper(preserved, checked)["changed_nets"] != []
+                        or landing_measurements(ref, footprints(actual), checked["tracks"])
+                        != landing["after"]
+                    ):
+                        raise ValueError("微调后位移、铜线或焊盘接触与试算不符")
+                    landing.update(same_copper=True, records=records)
+                    proofs["landing.json"] = save(target / "landing.json", landing)
                 if kind in ("retrace", "keep", "rejoin"):
                     actual, rerouted = _read_candidate(report)
                     if any(

@@ -138,6 +138,59 @@ summary::marker { color:var(--teal) }
 .compare tr>:first-child { text-align:left; color:var(--sub) }
 .compare .picked { background:#e5f5f3; color:#064f50; font-weight:650 }
 .compare button { font-size:13px; padding:4px 7px }
+.trade { margin:12px 0; font-size:13px; font-variant-numeric:tabular-nums }
+.trade-heading,.trade-priority { display:flex; justify-content:space-between; align-items:center; gap:6px }
+.trade-heading strong { font-size:14px }
+.trade-selects,.trade-jumps,.trade-view { display:grid; gap:7px; align-items:end; margin:8px 0 }
+.trade-selects { grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) }
+.trade-selects label { margin:0; font-size:12px }
+.trade-selects select { display:block; margin:3px 0 0; font-size:14px; font-weight:650; height:35px; padding:5px 8px; color:var(--ink) }
+#bf-pair-swap { width:38px; height:35px; padding:0; font-size:20px; line-height:1; color:var(--teal) }
+#bf-output .trade-summary { font-size:14px; font-weight:600; line-height:1.65; margin:10px 0 7px; text-wrap:balance }
+.trade-strip { display:grid; grid-template-columns:1fr 1fr 1.5fr 1fr; padding:10px 0; background:var(--soft); border-radius:7px }
+.trade-strip div { display:grid; text-align:center; gap:2px; padding:0 2px; min-width:0; color:var(--sub); font-size:12px }
+.trade-strip div+div { border-left:1px solid var(--edge) }
+.trade-strip b { color:var(--ink); font-weight:650; font-size:13px }
+.trade-jumps,.trade-view { grid-template-columns:repeat(auto-fit,minmax(94px,1fr)) }
+.trade-jumps button,.trade-view button,.trade-move { white-space:normal; padding:6px 5px; font-size:13px; min-height:34px; overflow-wrap:anywhere }
+.trade-jumps button { color:var(--teal); border-color:#97bdb9 }
+.trade-contact { padding:8px 10px; background:#fffaef; border-left:3px solid #d49336; margin:8px 0 }
+#bf-output .trade-contact p { margin:0 0 7px; line-height:1.55 }
+.trade-contact-actions { display:flex; gap:5px; flex-wrap:wrap }
+.trade-contact-actions button { flex:1 0 auto; max-width:100%; min-height:32px; padding:5px 4px; font-size:12px; white-space:normal; overflow-wrap:anywhere }
+.trade-reserve { width:100%; text-align:right; font-size:13px; margin:7px 0; border-collapse:collapse; background:white; font-variant-numeric:tabular-nums }
+.trade-reserve td,.trade-reserve th { padding:4px 5px; border-bottom:1px solid var(--edge) }
+.trade-reserve tr>:first-child { text-align:left }
+.trade-reserve td button.link { padding:3px; font-size:13px; white-space:normal; overflow-wrap:anywhere }
+.trade-reserve button.link[data-landing] { text-decoration:underline dotted; text-underline-offset:3px; font-variant-numeric:tabular-nums }
+.trade-reserve button.link.caution { color:#894306; font-weight:650 }
+.trade-reserve button.link.good { color:#00625a; font-weight:650 }
+.trade summary { font-size:13px; font-weight:600; color:var(--ink); padding:8px 0 }
+.trade details { margin:0; padding:0; border:0; border-top:1px solid var(--edge); border-radius:0; background:transparent }
+.trade-nets table { width:100%; border-collapse:collapse; text-align:right; font-size:12px }
+.trade-nets tr { border-bottom:1px solid var(--edge) }
+.trade-nets th,.trade-nets td { padding:4px 2px; font-weight:500; word-break:normal }
+.trade-nets td:first-child,.trade-nets th:first-child { text-align:left; max-width:70px }
+.trade-nets td button.link { padding:4px; white-space:normal; font-size:12px; overflow-wrap:anywhere; text-align:left }
+.trade-nets button,.trade summary { scroll-margin-block:8px 94px }
+.trade-different { background:#edf7f6 }
+.trade-move { width:100%; margin:4px 0; text-align:left }
+.trade-priority { padding-top:10px; border-top:1px solid var(--edge); color:var(--sub) }
+.trade-priority select { width:auto; max-width:70%; padding:5px 7px; font-size:13px; color:var(--ink) }
+#bf-pair-advice { color:#125d59; font-weight:550 }
+#bf-inspect .line { flex-wrap:wrap; gap:4px }
+.compare:has(tr>:nth-child(5)) button { padding:4px; font-size:12px; white-space:normal }
+@media(max-width:1100px){
+  .trade-strip b { font-size:12px }
+  .compare:has(tr>:nth-child(5)) { font-size:12px; table-layout:fixed }
+  .compare:has(tr>:nth-child(5)) tr>:first-child { width:52px }
+  .compare:has(tr>:nth-child(5)) td,.compare:has(tr>:nth-child(5)) th { padding:4px 1px }
+}
+@media(max-width:720px){
+  .trade-jumps button,.trade-view button,.trade-move,.trade-nets td button.link { min-height:40px }
+  .trade-selects select,#bf-pair-swap { height:40px }
+  .trade-strip b { font-size:13px }
+}
 .native-check { margin:10px 0; padding:9px 12px; border-left:3px solid #70a9a5; background:var(--soft); overflow-wrap:anywhere }
 .native-check summary { color:var(--teal); font-size:13px }
 .native-check button { margin:5px 4px 1px 0; font-size:13px; white-space:normal }

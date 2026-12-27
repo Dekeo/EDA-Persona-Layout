@@ -119,10 +119,11 @@ def rc_low_pass(name="RC-Low-Pass"):
     return c.build(name or "RC-Low-Pass")
 
 
-def breathing_light(name, *, ring=False):
-    c = _Circuit()
-    charge, timer, panel = "Charge", "Timer", "Panel"
-    c.usb("输入接口")
+def add_1s_charger(c, *, source, program, indicator):
+    """Return the cell rail. Indicator order is measured relative to VBUS."""
+    charge = "Charge"
+    if indicator not in {"R_LED", "LED_R"}:
+        raise ValueError("Unknown series indicator connection")
     c.part(
         "U1",
         "TP4056",
@@ -130,9 +131,9 @@ def breathing_light(name, *, ring=False):
         "power",
         charge,
         (6, 5, 1.7),
-        "1:TEMP=GND 2:PROG=PROG 3:GND=GND 4:VCC=VBUS 5:BAT=BAT 7:CHRG=CHG 8:CE=VBUS 9:EP=GND",
+        f"1:TEMP=GND 2:PROG=PROG 3:GND=GND 4:VCC={source} 5:BAT=BAT 7:CHRG=CHG 8:CE={source} 9:EP=GND",
     )
-    c.resistor("R3", "10k", "PROG", "GND", charge)
+    c.resistor("R3", program, "PROG", "GND", charge)
     c.part(
         "J2",
         "Protected 1S battery",
@@ -144,9 +145,10 @@ def breathing_light(name, *, ring=False):
         edge_preference="interior",
     )
     c.rail("BAT", 3.7, "J2")
-    c.cap("C1", "10uF", "VBUS", "GND", charge, bypass=True)
+    c.cap("C1", "10uF", source, "GND", charge, bypass=True)
     c.cap("C2", "10uF", "BAT", "GND", charge)
-    c.resistor("R4", "1k", "VBUS", "IND", charge)
+    a, b = (source, "IND") if indicator == "R_LED" else ("IND", "CHG")
+    c.resistor("R4", "1k", a, b, charge)
     c.part(
         "D2",
         "Charge LED (red)",
@@ -154,22 +156,31 @@ def breathing_light(name, *, ring=False):
         "led",
         charge,
         (2, 1.25, 1),
-        "2:A=IND 1:K=CHG",
+        "2:A=IND 1:K=CHG" if indicator == "R_LED" else f"2:A={source} 1:K=IND",
         polarity="pin1_cathode",
         is_user_facing=True,
     )
+    return "BAT"
+
+
+def add_power_switch(c, *, supply):
     c.part(
         "S1",
         "Load power switch",
         "SPST",
         "button",
-        panel,
+        "Panel",
         (5, 3, 3),
-        "1=BAT 2=VIN",
+        f"1={supply} 2=VIN",
         is_user_facing=True,
     )
     # CMOS timer operates directly from the switched single-cell supply.
     c.rail("VIN", 3.7, "S1")
+    return "VIN"
+
+
+def add_555_timer(c, *, power, resistance, capacitance):
+    timer = "Timer"
     c.part(
         "U2",
         "TLC555",
@@ -177,13 +188,18 @@ def breathing_light(name, *, ring=False):
         "ic",
         timer,
         (5, 6, 1.75),
-        "1:GND=GND 2:TRIG=RAMP 4:RESET=VIN 5:CTRL=CTRL 6:THR=RAMP 7:DIS=DIS 8:VCC=VIN",
+        f"1:GND=GND 2:TRIG=RAMP 4:RESET={power} 5:CTRL=CTRL 6:THR=RAMP 7:DIS=DIS 8:VCC={power}",
     )
-    c.resistor("R5", "10k", "VIN", "DIS", timer)
-    c.resistor("R6", "100k", "DIS", "RAMP", timer)
-    c.cap("C3", "22uF", "RAMP", "GND", timer, polarized=True)
+    c.resistor("R5", "10k", power, "DIS", timer)
+    c.resistor("R6", resistance, "DIS", "RAMP", timer)
+    c.cap("C3", capacitance, "RAMP", "GND", timer, polarized=True)
     c.cap("C4", "10nF", "CTRL", "GND", timer)
-    c.cap("C5", "100nF", "VIN", "GND", timer, bypass=True)
+    c.cap("C5", "100nF", power, "GND", timer, bypass=True)
+    return "RAMP"
+
+
+def add_ramp_driver(c, *, power, signal, emitter, ring):
+    panel = "Panel"
     # Darlington emitter follower converts the timing ramp to LED current.
     c.part(
         "Q1",
@@ -192,14 +208,14 @@ def breathing_light(name, *, ring=False):
         "other",
         panel,
         (3, 2.4, 1.1),
-        "1:B=RAMP 2:E=EMIT 3:C=LEDK",
+        f"1:B={signal} 2:E=EMIT 3:C=LEDK",
     )
-    c.resistor("R7", "220", "EMIT", "GND", panel)
+    c.resistor("R7", emitter, "EMIT", "GND", panel)
     # D2 remains the charge indicator. Each parallel branch has its own ballast.
     for i, ref in enumerate(RING_LEDS if ring else ("D1",)):
-        anode = f"LED_A{i + 1}" if ring else "VIN"
+        anode = f"LED_A{i + 1}" if ring else power
         if ring:
-            c.resistor(f"R{i + 8}", "51", "VIN", anode, panel)
+            c.resistor(f"R{i + 8}", "51", power, anode, panel)
         c.part(
             ref,
             "Breathing LED (red)",
@@ -211,6 +227,9 @@ def breathing_light(name, *, ring=False):
             polarity="pin1_cathode",
             is_user_facing=True,
         )
+
+
+def add_mounting_holes(c):
     for i in range(1, 5):
         c.part(
             f"H{i}",
@@ -222,6 +241,17 @@ def breathing_light(name, *, ring=False):
             "",
             keepout_radius_mm=3.2,
         )
+
+
+def breathing_light(name, *, ring=False):
+    """Preserve the original deterministic template and component order."""
+    c = _Circuit()
+    c.usb("输入接口")
+    cell = add_1s_charger(c, source="VBUS", program="10k", indicator="R_LED")
+    power = add_power_switch(c, supply=cell)
+    ramp = add_555_timer(c, power=power, resistance="100k", capacitance="22uF")
+    add_ramp_driver(c, power=power, signal=ramp, emitter="220", ring=ring)
+    add_mounting_holes(c)
     plan = c.build(name or ("BREATH-555" if ring else "555-Breathing-Light"))
     if ring:
         plan.board.height_mm = 36

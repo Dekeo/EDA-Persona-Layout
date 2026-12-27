@@ -9,7 +9,7 @@ from eda_persona_layout.agents.orchestrator import HardwareWorkflowOrchestrator
 from eda_persona_layout.agents.schemas import DesignBrief
 from eda_persona_layout.agents.topologies import breathing_light, stm32_fixture
 from eda_persona_layout.cli import app
-from eda_persona_layout.core.models import NetConnection, PinDef
+from eda_persona_layout.core.models import CircuitDesign, NetConnection, PinDef
 from eda_persona_layout.core.units import mm_to_pcb_mil, pcb_mil_to_mm
 from eda_persona_layout.critic.electrical_audit import run_electrical_audit
 from eda_persona_layout.eda.cli_bridge import LcedaCliBridge, discover_lceda_executable
@@ -175,13 +175,18 @@ def test_white_led_remap_and_size():
 
 
 def test_compact_clearance_fallback():
-    d = breathing_light("spacing").to_design()
-    d.components = [d.get_component(r) for r in ("R1", "R2")]
-    d.power_rails = []
-    d.nets = []
-    for c in d.components:
+    source = breathing_light("spacing").to_design()
+    bodies = [source.get_component(r).model_copy(deep=True) for r in ("R1", "R2")]
+    for c in bodies:
         c.pins = []
         c.width_mm = c.footprint_depth_mm = 2
+    d = CircuitDesign(
+        project_name=source.project_name,
+        board=source.board.model_copy(deep=True),
+        dfm=source.dfm,
+        components=bodies,
+        nets=[],
+    )
     room = PhysicsEnclosurePlacer.solve(d)
     assert room.feasible and room.solver_stats["effective_clearance_mm"] >= 1.5
     d.board.width_mm = 7.3

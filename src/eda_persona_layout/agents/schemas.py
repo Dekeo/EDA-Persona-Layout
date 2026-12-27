@@ -1,10 +1,11 @@
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 
 from ..core.change_plan import ChangePlan, PlanCheckReport
 from ..core.models import CircuitDesign, Model
+from ..core.pin_identity import check_model_pins
 from ..critic.critic import CriticReport
 from ..persona.profile import StyleProfile
 from ..placement.constraints import EnclosureProfile
@@ -32,14 +33,25 @@ class ArchitecturePlan(CircuitDesign):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def validate_logical_pins(cls, value):
+        if isinstance(value, dict) and isinstance(value.get("components"), list):
+            check_model_pins(value["components"])
+        return value
+
     def to_design(self) -> CircuitDesign:
-        return CircuitDesign.model_validate(self.model_dump())
+        data = self.model_dump()
+        check_model_pins(data["components"])
+        return CircuitDesign.model_validate(data)
 
 
 class AgentStepTrace(Model):
     step_index: int
     agent: str
-    status: Literal["ok", "repaired", "warning", "failed"]
+    status: Literal[
+        "ok", "repaired", "warning", "failed", "proposed", "improved", "stalled", "regressed"
+    ]
     duration_ms: float
     summary: str
     details: dict[str, Any] = Field(default_factory=dict)

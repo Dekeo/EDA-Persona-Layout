@@ -136,10 +136,16 @@ class LocalGGUF:
 
 
 @contextmanager
-def offline_model(name=None, *, vision=False):
+def offline_model(name=None, *, vision=False, context_size=None, threads=4):
     """Start a private authenticated process, with no inherited network configuration."""
     if vision and name != "qwen3-vl:4b":
         raise ValueError("读图需要本机 qwen3-vl:4b 和同清单视觉投影")
+    if context_size is None:
+        context_size = 8192 if vision else 4096
+    if type(context_size) is not int or not 4096 <= context_size <= 32768:
+        raise ValueError("本机上下文窗口须在 4096 到 32768 之间")
+    if type(threads) is not int or not 1 <= threads <= 32:
+        raise ValueError("本机推理线程数须在 1 到 32 之间")
     if not name or name == "mock":
         yield None
         return
@@ -220,9 +226,9 @@ def offline_model(name=None, *, vision=False):
             "--reasoning",
             "off",
             "--ctx-size",
-            "8192" if vision else "4096",
+            str(context_size),
             "--threads",
-            "4",
+            str(threads),
             "--gpu-layers",
             "0",
             "--log-disable",

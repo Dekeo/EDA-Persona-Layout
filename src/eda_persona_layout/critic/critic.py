@@ -13,6 +13,7 @@ from ..placement.constraints import PlacementConstraintSet
 from ..placement.extractor import ConstraintExtractor
 from ..placement.metrics import LayoutMetricsReport, evaluate_layout
 from ..placement.solver import PhysicsEnclosurePlacer
+from .breathing import function_findings, review_breathing
 from .electrical_audit import Connectivity, ElectricalFinding, run_electrical_audit
 
 
@@ -116,6 +117,22 @@ def _intrusions(design):
 
 class DesignCritic:
     @staticmethod
+    def check_breathing(design: CircuitDesign) -> tuple[CriticReport, dict]:
+        """Check essential connections before layout can mask an electrical failure."""
+        design.require_integrity()
+        evidence = review_breathing(design)
+        findings = [*run_electrical_audit(design), *function_findings(evidence)]
+        report = CriticReport(exit_code=0, passed=True, electrical_findings=findings)
+        for item in findings:
+            report.summary_by_severity[item.severity] += 1
+            for ref in item.designators or ["project"]:
+                report.findings_by_designator.setdefault(ref, []).append(item.model_dump())
+            if item.severity in {"P0", "P1"}:
+                report.exit_code = 1
+                report.passed = False
+        return report, evidence
+
+    @staticmethod
     def audit(
         design: CircuitDesign,
         constraints: PlacementConstraintSet | None = None,
@@ -123,10 +140,24 @@ class DesignCritic:
         reviewer_client: UnifiedLLMClient | None = None,
         *,
         skill_context: str | None = None,
+        require_breathing: bool = False,
     ) -> CriticReport:
+        if issues := design.terminal_issues():
+            # No downstream connectivity consumer may coalesce invalid keys.
+            grouped = defaultdict(list)
+            for ref, message in issues:
+                grouped[ref].append({"code": "INTEGRITY", "severity": "P1", "message": message})
+            return CriticReport(
+                exit_code=1,
+                passed=False,
+                findings_by_designator=dict(grouped),
+                summary_by_severity={**_counts(), "P1": len(issues)},
+            )
         rules = constraints or ConstraintExtractor.extract(design)
         layout = evaluate_layout(design, rules)
         findings = run_electrical_audit(design)
+        if require_breathing:
+            findings.extend(function_findings(review_breathing(design)))
         circuit = Connectivity(design)
         intrusions = _intrusions(design)
         report = CriticReport(
@@ -167,7 +198,10 @@ class DesignCritic:
                 if f.code == "E2_SERIES_SHORT"
             ):
                 continue
-            record({"code": "INTEGRITY", "severity": "P1", "message": msg}, [])
+            part, marker, _ = msg.partition(".pins[")
+            record(
+                {"code": "INTEGRITY", "severity": "P1", "message": msg}, [part] if marker else []
+            )
         for v in layout.violations:
             record(v.model_dump(), v.designators)
         if layout.violations:

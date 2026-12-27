@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -19,7 +20,10 @@ from ..llm.provider import (
 from ..persona.profile import StyleProfile, list_builtin_profiles
 from ..placement.constraints import EnclosureProfile
 from .breakout import mcu_prompt, prepare_mcu_plan
+from .functional_plan import KitConnectionError, assemble_modules, choice_schema, module_messages
+from .generation_scope import require_generation_request
 from .normalization import normalize_plan
+from .repair_review import topology_id
 from .schemas import ArchitecturePlan, DesignBrief
 from .topologies import breathing_light, controller, rc_low_pass, stm32f103
 
@@ -75,6 +79,27 @@ def _normalize_mounting_holes(
     occupied = {c.designator for c in parts}
     if refs & occupied:
         raise ValueError("Mounting hole shares an electrical designator")
+    # Only a single grounded screw has a legacy conversion to the bare
+    # NPTH geometry. Do not let that conversion erase an electrical fault.
+    conversions = []
+    for hole in holes:
+        ref = hole.designator
+        if any(rail.source_designator == ref for rail in plan.power_rails):
+            raise ValueError(f"{ref}: a power source cannot be replaced by an NPTH")
+        nodes = [(num, n.net_name) for n in plan.nets for name, num in n.nodes if name == ref]
+        if not nodes and not hole.pins:
+            continue
+        if (
+            len(hole.pins) != 1
+            or hole.pins[0].net != "GND"
+            or nodes != [(hole.pins[0].number, "GND")]
+        ):
+            raise ValueError(
+                f"{ref}.pins: cannot convert electrical terminals to NPTH. Declared nodes {nodes!r}"
+            )
+        conversions.append({"ref": ref, "pin": hole.pins[0].number, "net": "GND"})
+    if conversions:
+        plan.metadata["npth_conversion"] = conversions
     plan.components = parts
     if brief.include_enclosure:
         radius = max(
@@ -91,7 +116,14 @@ def _normalize_mounting_holes(
             names = [c.designator for c in holes]
         if occupied.intersection(names):
             raise ValueError("Reserve H1–H4 for mounting holes")
-        refs.update(names)
+        generated = set(names) - refs
+        for net in plan.nets:
+            for ref, number in net.nodes:
+                if ref in generated:
+                    raise ValueError(f"Net {net.net_name} references unknown pin {ref}.{number}")
+        for rail in plan.power_rails:
+            if rail.source_designator in generated:
+                raise ValueError(f"Unknown power source {rail.source_designator}")
         for ref in names:
             plan.components.append(
                 ComponentSpec(
@@ -117,9 +149,6 @@ def _normalize_mounting_holes(
                 continue
         kept.append(net)
     plan.nets = kept
-    for rail in plan.power_rails:
-        if rail.source_designator in refs:
-            rail.source_designator = None
 
 
 def _revision_fields(raw, current):
@@ -217,6 +246,102 @@ class ArchitectAgent:
         self.active_client = client
         self.fallback_clients = fallback_clients or []
         self.skill_context = skill_context
+        self.proposals = []
+        self.terminal_review = None
+
+    def _record(self, method, design, response=None, *, assembly=None):
+        """Only record responses which actually produced a checked domain object."""
+        proposal = {
+            "method": method,
+            "fallback": self.active_client is not self.client,
+            "topology_sha256": topology_id(design),
+            "response_sha256": None,
+            "request": None,
+        }
+        if response is not None:
+            proposal.update(
+                response_sha256=hashlib.sha256(response.content.encode()).hexdigest(),
+                request=getattr(self.active_client, "request_count", None),
+            )
+        if assembly is not None:
+            proposal["assembly"] = assembly
+        if method == "terminals" and self.terminal_review is not None:
+            proposal["terminal_review"] = self.terminal_review
+        self.proposals.append(proposal)
+
+    def _constrained(self, brief, emit):
+        client = self.active_client
+        cfg = client.config
+        if client.generation_mode == "terminals":
+            from .terminal_plan import assemble_terminals, terminal_messages, terminal_schema
+
+            messages, schema, assemble = (
+                terminal_messages(brief),
+                terminal_schema(brief),
+                assemble_terminals,
+            )
+            status = "本机模型正在为单灯器件表逐脚选网，并选择阻容参数…"
+        else:
+            messages, schema, assemble = module_messages(brief), choice_schema(), assemble_modules
+            status = "本机模型正在选择功能模块、接口和元件参数…"
+        emit(
+            {
+                "type": "llm_start",
+                "model": cfg.redact(cfg.model),
+                "vendor": cfg.redact(cfg.vendor),
+                "attempt": 1,
+                "max_attempts": 2
+                if getattr(client, "terminal_review", False) and brief.max_repair_rounds
+                else 1,
+                "max_tokens": cfg.max_tokens,
+                "message": status,
+            }
+        )
+        response = client.chat(messages, expect_json=True, schema=schema)
+        try:
+            if not response or not isinstance(response.parsed_json, dict):
+                raise ValueError("未取得完整功能选择")
+            try:
+                plan, record = assemble(brief, response.parsed_json)
+            except KitConnectionError as exc:
+                if (
+                    client.generation_mode != "terminals"
+                    or not getattr(client, "terminal_review", False)
+                    or not brief.max_repair_rounds
+                ):
+                    raise
+                from .terminal_review import TerminalReview
+
+                review = TerminalReview(brief, response.parsed_json, exc.findings)
+                self.terminal_review = review.record
+                emit(
+                    {
+                        "type": "llm_start",
+                        "model": cfg.redact(cfg.model),
+                        "vendor": cfg.redact(cfg.vendor),
+                        "attempt": 2,
+                        "max_attempts": 2,
+                        "max_tokens": cfg.max_tokens,
+                        "message": f"首轮端子连接未通过，模型复查 {len(review.record['reviewed'])} 个端子…",
+                    }
+                )
+                response = client.chat(review.messages, expect_json=True, schema=review.schema)
+                plan, record = review.apply(response.parsed_json if response else None)
+        except ValueError as exc:
+            raise ArchitectureContractError(str(exc)) from None
+        design = plan.to_design()
+        self._record(client.generation_mode, design, response, assembly=record)
+        emit(
+            {
+                "type": "llm_done",
+                "attempt": 2 if self.terminal_review else 1,
+                "prompt_tokens": response.prompt_tokens,
+                "completion_tokens": response.completion_tokens,
+                "latency_ms": response.latency_ms,
+                "message": f"已按模型选择展开 {len(design.components)} 件，等待逐脚复核",
+            }
+        )
+        return plan, design
 
     def plan_from_wish(
         self,
@@ -253,6 +378,9 @@ class ArchitectAgent:
             try:
                 return self._plan(brief, style, on_event, current_design, instruction, history)
             except (ArchitectureContractError, LLMTransientError, ConnectionError, TimeoutError):
+                if getattr(self.active_client, "terminal_review", False):
+                    # A substitute must never finish a review for another process.
+                    raise
                 previous = self.active_client.config
                 fallback = next(clients, None)
                 if fallback is None:
@@ -276,6 +404,13 @@ class ArchitectAgent:
         def emit(payload: dict[str, Any]):
             if on_event is not None:
                 on_event({"agent": "Architect", **payload})
+
+        if getattr(self.active_client, "generation_mode", "") in {"modules", "terminals"}:
+            if current_design is not None:
+                raise ArchitectureContractError("组合库只用于生成新板，不能代替增量改版")
+            return self._constrained(brief, emit)
+        if getattr(self.active_client, "generation_mode", "") == "direct":
+            require_generation_request(brief)
 
         if cfg.api_style == "mock":
             emit(
@@ -353,6 +488,7 @@ class ArchitectAgent:
             )
             prepare_mcu_plan(plan, wish, previous=current_design, reserved=reserved)
             design = plan.to_design()
+            self._record("mock", design)
             emit(
                 {
                     "type": "llm_done",
@@ -497,6 +633,8 @@ class ArchitectAgent:
                     on_event=on_event,
                 )
                 raw = response.parsed_json
+                if not isinstance(raw, dict):
+                    raise ArchitectureContractError("Expected a valid JSON object for the topology")
                 if current_design is not None:
                     raw = _revision_fields(raw, current_design)
                 data = normalize_plan(raw)
@@ -508,6 +646,7 @@ class ArchitectAgent:
                 design = plan.to_design()
                 if errors := design.validate_integrity():
                     raise ValueError("; ".join(errors))
+                self._record("direct", design, response)
                 emit(
                     {
                         "type": "llm_done",

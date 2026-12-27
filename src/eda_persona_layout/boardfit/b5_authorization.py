@@ -14,6 +14,7 @@ from threading import Lock
 
 from ..core.revision_meta import digest
 from ..placement.local_revision import pose
+from .brief_approval import approval_record
 from .brief_coverage import coverage_gaps
 from .brief_dimensions import dimension_conflicts
 from .panel import Draft
@@ -107,6 +108,10 @@ def _require_basis(text, ref, scope, facts):
         if scope["coverage_gaps"] != [] or gaps:
             detail = gaps[0]["reason"] if gaps else "仍有待澄清的限制。"
             raise StalePlan("原文限制依据不完整。" + detail)
+        reading = approval_record(text, scope)
+        if reading["state"] != "request":
+            raise StalePlan("原文仍有审批条件、只读限制或待澄清事项，不能签发副本计划。")
+        return reading
     except StalePlan:
         raise
     except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
@@ -116,11 +121,14 @@ def _require_basis(text, ref, scope, facts):
 def freeze(draft, info, text, locked, protected, poses, facts):
     scope = info["scope"]
     ref = info["ref"]
-    _require_basis(text, ref, scope, facts)
+    approval = _require_basis(text, ref, scope, facts)
     origin = pose(draft.design.get_component(ref))
     travel_mm(ref, origin, poses[ref], scope["max_shift_mm"])
     return {
         "version": VERSION,
+        # The outer v2 receipt and the approval reading have separate schemas.
+        # Pre-reading receipts remain verifiable, never reusable as new plans.
+        "approval": approval,
         "revision": _revision(info, draft.generation),
         "operation": _operation(info, facts),
         "basis_digest": digest(scope["basis"]),
@@ -182,7 +190,11 @@ def require_authorization(info, *, original=None, spec=None, receipt=False):
         # and disk readback also have a board, so independently derive them.
         facts = auth["board"]
         if version == VERSION:
-            _require_basis(text, ref, scope, facts)
+            approval = _require_basis(text, ref, scope, facts)
+            if (not receipt or "approval" in auth) and digest(auth.get("approval")) != digest(
+                approval
+            ):
+                raise StalePlan("审批依据缺失或与原文不一致。请按当前要求重新比选。")
             if (
                 digest(auth["revision"]) != digest(_revision(info, auth["revision"]["generation"]))
                 or digest(info["conditions"]) != info["conditions_digest"]
@@ -267,6 +279,10 @@ def require_plan(plan, poses):
         )
     ):
         raise StalePlan("原文、确认摘要、目标位置或保护约束与计划不一致。")
+    if "amendment" in plan:
+        from .brief_update import verify_amendment
+
+        verify_amendment(plan)
 
 
 def bind_confirmed_write(exchange, authorization):

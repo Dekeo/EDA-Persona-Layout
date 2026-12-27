@@ -110,6 +110,7 @@ ASSETS = {
     "/": ("index.html", "text/html"),
     "/entry.js": ("entry.js", "text/javascript"),
     "/boardfit.js": ("boardfit.js", "text/javascript"),
+    "/contrast.js": ("contrast.js", "text/javascript"),
     "/boardfit.css": ("boardfit.css", "text/css"),
     "/b3.js": ("b3.js", "text/javascript"),
     "/b3.css": ("b3.css", "text/css"),

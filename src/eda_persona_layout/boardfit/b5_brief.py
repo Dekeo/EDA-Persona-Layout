@@ -12,6 +12,8 @@ from ..llm.provider import LLMMessage
 from .planner import DENY
 from .port_brief import _DEFERRED
 
+EDGE_PREFIX = r"(?:沿着?|顺着)(?:PCB|壳体|原板|电路板)?"
+
 FIXTURES = {
     "shell": "外壳",
     "holes": "安装孔",
@@ -143,7 +145,10 @@ def check_limits(text, ref, refs, *, allow_analysis=False):
         r"(?:移动|挪动|平移|改动|改[变小大]|修改|更改|变更|调整|扩[大孔]|增大|拓宽|偏移|上移|下移|左移|右移|重开|新增"
         r"|删除|去掉|取消|更换|换掉|重画|另开|拆掉|加大|开大|锉宽|放大|磨大|加宽|重排|挪|移|改|动|变)"
     )
-    deny = rf"(?:{DENY}|不|无需|不必|无须|不需要|不用|避免|保持|保留|锁定|固定|不想|暂缓|暂停|停止)"
+    deny = (
+        rf"(?:{DENY}|不|无需|不必|无须|不需要|不用|避免|保持|保留|锁定|固定|不想|暂缓|暂停|停止"
+        r"|不(?:包括|包含|含|涉及)|(?:从未|未|没有)(?:允许|批准|授权)(?:你|您|我)?)"
+    )
     target = re.escape(ref)
     attribute = r"的?(?:中心)?(?:位置|[坐座]标|尺寸|大小|高度|形状|宽度|直径)"
     # A list separator can also introduce a complete new protection clause.
@@ -193,7 +198,16 @@ def check_limits(text, ref, refs, *, allow_analysis=False):
                         prefix,
                     )
                 )
-                or not prefix
+                or (
+                    re.search(r"(?:等待?|等到|待|仅在|前提是|只有|如果|若)$", prefix)
+                    and re.match(r"(?:复测|实测|复核|检验|核验|测量)", s[change.end() :])
+                )
+                or (
+                    not prefix
+                    and not re.match(
+                        r"(?:$|再|后|之后|然后|接着|并|以便|用于|来|一个)", s[change.end() :]
+                    )
+                )
                 or re.match(
                     rf"{attribute}|的?(?:偏差|误差|偏心量|公差)|[、和与及]|(?:都|均|也|必须|仍然?)?(?:{deny}|维持|沿用|照旧)",
                     s[change.end() :],
@@ -212,8 +226,9 @@ def check_limits(text, ref, refs, *, allow_analysis=False):
             re.IGNORECASE,
         ):
             prefix = s[: found.start()]
-            if prefix.endswith(("沿", "沿着", "顺着")) and re.fullmatch(
-                r"板边(?:移动|平移|挪动?|偏移|调整)", found[0]
+            if re.search(rf"{EDGE_PREFIX}$", prefix, re.IGNORECASE) and re.match(
+                r"板边(?:允许|可以?)?(?:移动|平移|挪动?|偏移|调整|移(?=至多|最多|不超过|上限|≤))",
+                s[found.start() :],
             ):
                 # The edge can denote a direction, not necessarily the
                 # object of an edit. A second object still needs checking.

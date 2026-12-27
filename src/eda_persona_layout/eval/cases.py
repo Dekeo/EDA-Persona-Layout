@@ -53,6 +53,80 @@ class SuiteRunReport(Model):
     passed_normal: int
     passed_edge: int
     duration_ms: float
+    generation_tasks: int = 0
+    model_successes: int = 0
+
+
+def _attribute(case, result, client, calls):
+    """A completed workflow is not sufficient evidence for model credit."""
+    data = result.metrics.get("generation") or {}
+    asked = case.mode == "wish"
+    requests = client.request_count - calls
+    proposals = data.get("proposals", [])
+    fallback = any(p.get("fallback") for p in proposals)
+    method = data.get("method", "incomplete" if asked else "rules")
+    adopted = data.get("adopted", False) and bool(proposals)
+    source = "fallback" if fallback else method
+    local = result.metrics.get("local_generation") or {}
+    if hasattr(client, "settings") and hasattr(client, "records"):
+        local = {"settings": client.settings, "calls": client.records[calls:]}
+        result.metrics["local_generation"] = local
+    last = proposals[-1] if proposals else {}
+    digest = last.get("response_sha256")
+    matched = bool(
+        digest and last.get("request") and calls < last["request"] <= client.request_count
+    )
+    if local:
+        matched = (
+            matched
+            and local["settings"].get("process_owned")
+            and any(
+                row["valid_json"]
+                and row["response_sha256"] == digest
+                and row["request"] == last["request"]
+                and not row["truncated"]
+                for row in local["calls"]
+            )
+        )
+    sources = [digest] if digest else []
+    if review := last.get("terminal_review"):
+        records = local.get("calls", [])
+        sources = [r.get("response_sha256") for r in records]
+        matched = bool(
+            matched
+            and len(records) == 2
+            and requests == 2
+            and review["status"] == "verified"
+            and review["initial_selection_sha256"] == records[0].get("json_sha256")
+            and review["patch_sha256"] == records[1].get("json_sha256")
+            and review["effective_sha256"] == last["assembly"]["selection_sha256"]
+            and all(
+                r.get("received")
+                and r.get("valid_json")
+                and not r.get("truncated")
+                and r.get("response_json")
+                and r.get("response_sha256")
+                for r in records
+            )
+        )
+    result.metrics.update(
+        model_requests=requests,
+        generation_task=asked,
+        generation_source=source,
+        model_replies=sum(c["received"] for c in local["calls"]) if local else None,
+        adopted_response=digest if adopted else None,
+        adopted_responses=sources if adopted else [],
+        model_success=bool(
+            asked
+            and result.passed
+            and requests
+            and client.config.api_style != "mock"
+            and adopted
+            and source in {"direct", "modules", "terminals"}
+            and matched
+            and result.artifacts.get("eprj3")
+        ),
+    )
 
 
 def resolve_cases_dir(cases_dir: Path) -> Path:
@@ -136,13 +210,13 @@ def run_case(
                         f"format validate {rel}: {validation.stderr or validation.stdout}"
                     )
             result.metrics["official_files"] = reports
-            result.official_validate_ok = valid
+            result.official_validate_ok = valid if reports else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         result.errors.append(str(exc))
     result.passed = not result.errors
     if result.errors and result.exit_code == 0:
         result.exit_code = 1
-    result.metrics["model_requests"] = client.request_count - calls
+    _attribute(case_def, result, client, calls)
     result.duration_ms = round((perf_counter() - start) * 1000, 2)
     return result
 
@@ -164,6 +238,8 @@ def run_all_cases(
         results=results,
         passed_normal=sum(r.passed and r.kind == "normal" for r in results),
         passed_edge=sum(r.passed and r.kind == "edge" for r in results),
+        generation_tasks=sum(r.metrics["generation_task"] for r in results),
+        model_successes=sum(r.metrics["model_success"] for r in results),
         duration_ms=round((perf_counter() - start) * 1000, 2),
     )
     output_root.mkdir(parents=True, exist_ok=True)

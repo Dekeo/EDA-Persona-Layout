@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from .pin_identity import pin_errors, pin_number
 from .units import normalize_angle_deg, rotated_size
 
 Angle = Annotated[float, AfterValidator(normalize_angle_deg)]
@@ -187,6 +188,56 @@ class CircuitDesign(Model):
     net_labels: list[NetLabel] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    def model_post_init(self, context: Any) -> None:
+        # This is in-memory provenance. A geometry-only footprint with no
+        # logical pin table is different from a table lost during editing.
+        self._logical_tables = frozenset(
+            c.designator for c in self.components if c.pins and c.role != "mounting_hole"
+        )
+        self._physical_nodes = frozenset()
+
+    def _imported_pads(self):
+        baseline = getattr(getattr(self, "_eprj3_source", None), "baseline", None)
+        if baseline is None:
+            return self._physical_nodes
+        physical = {c.designator for c in baseline.components if not c.pins}
+        return frozenset(
+            (ref, pin, net.net_name)
+            for net in baseline.nets
+            for ref, pin in net.nodes
+            if ref in physical
+        )
+
+    def layout_copy(self) -> CircuitDesign:
+        """Detach source files for placement while retaining proven physical endpoints."""
+        self.require_integrity()
+        result = CircuitDesign.model_validate(self.model_dump())
+        result._physical_nodes = self._imported_pads()
+        result._logical_tables = self._logical_tables
+        return result
+
+    def terminal_issues(self) -> list[tuple[str, str]]:
+        """Defend graph readers even if an in-place list edit bypassed Pydantic."""
+        issues = []
+        for part in self.components:
+            ref = part.designator
+            if not part.pins and ref in self._logical_tables:
+                issues.append((ref, f"{ref}.pins: logical pin table removed"))
+            errors = pin_errors(ref, (getattr(pin, "number", None) for pin in part.pins))
+            issues.extend((ref, message) for message in errors)
+        for net in self.nets:
+            for i, node in enumerate(net.nodes):
+                where = f"Net {net.net_name}.nodes[{i}]"
+                if not isinstance(node, tuple) or len(node) != 2:
+                    issues.append(("project", f"{where}: expected (designator, pin), got {node!r}"))
+                    continue
+                ref, pin = node
+                if not isinstance(ref, str) or not ref.strip():
+                    issues.append(("project", f"{where}: invalid designator {ref!r}"))
+                elif not isinstance(pin, str) or pin_number(pin) != pin:
+                    issues.append((ref, f"{where}: invalid pin {ref}.{pin!r}"))
+        return issues
+
     def get_component(self, designator: str) -> ComponentSpec | None:
         return next((c for c in self.components if c.designator == designator), None)
 
@@ -209,16 +260,32 @@ class CircuitDesign(Model):
             if not ref.strip() or count > 1:
                 errors.append(f"Missing or duplicate designator: {ref!r}")
         assigned: dict[tuple[str, str], set[str]] = defaultdict(set)
+        if issues := self.terminal_issues():
+            return [*errors, *(message for _, message in issues)]
         numbers = {c.designator: {p.number for p in c.pins} for c in self.components}
+        pad_only = self._imported_pads()
         seen_nets: set[str] = set()
         for net in self.nets:
-            if net.net_name in seen_nets or not net.net_name:
+            if net.net_name in seen_nets or not net.net_name.strip():
                 errors.append(f"Missing or duplicate net name: {net.net_name!r}")
             seen_nets.add(net.net_name)
-            for ref, pin in net.nodes:
+            seen = {}
+            for i, (ref, pin) in enumerate(net.nodes):
+                # A well-formed repeated pair can also be part of a short.
+                # Keep collecting the other connectivity errors on this net.
+                if numbers.get(ref) and (ref, pin) in seen:
+                    errors.append(
+                        f"Net {net.net_name}.nodes[{i}]: duplicate endpoint {ref}.{pin}"
+                        f" (also nodes[{seen[ref, pin]}])"
+                    )
+                seen[ref, pin] = i
                 if ref not in refs:
                     errors.append(f"Net {net.net_name} references unknown designator {ref}")
-                elif numbers[ref] and pin not in numbers[ref]:
+                # Imported editor records can have only physical pad nets and no
+                # logical table. Never invent logical pins for a generated part.
+                elif pin not in numbers[ref] and (
+                    numbers[ref] or (ref, pin, net.net_name) not in pad_only
+                ):
                     errors.append(f"Net {net.net_name} references unknown pin {ref}.{pin}")
                 assigned[ref, pin].add(net.net_name)
         for comp in self.components:
@@ -241,3 +308,7 @@ class CircuitDesign(Model):
             if ref in series and len(pins) > 1:
                 errors.append(f"Series passive {ref} short: pins {sorted(pins)} on {net_name}")
         return errors
+
+    def require_integrity(self) -> None:
+        if errors := self.validate_integrity():
+            raise ValueError("Circuit integrity: " + " / ".join(errors))

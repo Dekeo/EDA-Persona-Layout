@@ -2,13 +2,14 @@ import "/copper.js";
 import "/dimensions.js";
 import "/port_views.js";
 import "/b3.js";
+import {renderContrast,inspectContrast} from "/contrast.js";
 
 const $ = name => document.getElementById("bf-" + name);
 const fmt = (v, n=2) => String(+Number(v).toFixed(n));
 const svg = $("board");
 const role = { led:"指示灯", button:"按键", connector:"接口", mounting_hole:"安装孔" };
 const edges = {left:"左侧",right:"右侧",top:"上侧",bottom:"下侧"};
-const names = {panel:"面板",radial:"随环",local:"局部",full:"整体",retrace:"重布",keep:"留线",rejoin:"重接"};
+const names = {panel:"面板",radial:"随环",local:"局部",full:"整体",retrace:"重布",keep:"留线",rejoin:"重接",balance:"微调"};
 const states={pending:"待选择",accepted:"已接受",rejected:"已拒绝",rolled_back:"已回滚"};
 const views = ["panel","baseline","after","delta"];
 const sessionKey="boardfit.review.v1";
@@ -16,6 +17,7 @@ let draft, items={}, selection, zones=[], undo=[], plan, run, choice, detail, vi
 let beforePreview=null, pendingSource=null, coordinatesTyped=false;
 let drag, focus, zoom=false, invalid=[], busy=false, input, currentCase="A";
 let portDesk;
+let pair=null, pairView=false, preference="changes";
 const create = (tag,text,cls) => {
   const node=document.createElement(tag);
   if(text!==undefined) node.textContent=text;
@@ -50,9 +52,9 @@ async function api(action,body) {
     if(data.code==="review_store"&&run&&!pendingSource) {
       withholdComparison(data.error);
     }
-    if(response.status===409 && (["review","detail"].includes(action) ||
+    if(response.status===409 && (["review","detail","contrast"].includes(action) ||
         (["editable-copy","native"].includes(action)&&data.code==="stale")) && run && body.id===run.id) {
-      if(action==="detail") withholdComparison(data.error);
+      if(["detail","contrast"].includes(action)) withholdComparison(data.error);
       else {
         try {run=await api("resume",{id:run.id});}
         catch(e) {withholdComparison(e.message);throw e;}
@@ -139,12 +141,16 @@ function render() {
     for(const key of ["layer","edit","inspect","delta","after","undo"]) $(key).hidden=true;
     return;
   }
-  const board=detail?(view==="baseline"?detail.before:detail.after):draft.board;
+  const drawing=pairView?pair:detail;
+  const board=drawing?(view==="baseline"?drawing.before:drawing.after):draft.board;
+  $("baseline").textContent=pairView?names[pair.left.kind]:"原板";
+  $("after").textContent=pairView?names[pair.right.kind]:"候选";
+  $("delta").textContent=pairView?"两案差异":"差异";
   const meter=zoom&&["delta","after"].includes(view)&&focus?.hit?.heightZone;
   $("layer").hidden=view==="panel"||!board.copper||!!meter;
   $("undo").hidden=!!run;
   window.BoardFitDrawing.draw(svg,{
-    board,panel:items,zones,selection,mode:view,before:detail?.before,diff:detail?.diff,focus,zoom,invalid,
+    board,panel:items,zones,selection,mode:view,before:drawing?.before,diff:drawing?.diff,focus,zoom,invalid,
     mounts:run?.plan.mounting_keepouts_mm||plan?.mounting_keepouts_mm,
     layer:Number($("layer").value),
   });
@@ -152,7 +158,14 @@ function render() {
     pressed($(key),view===key);
     if(key==="delta" || key==="after") $(key).hidden=!detail;
   }
-  $("caption").textContent=window.BoardFitDrawing.legend(view,focus,meter,board,detail?.diff);
+  let legend=window.BoardFitDrawing.legend(view,focus,meter,board,drawing?.diff);
+  if(pairView&&view!=="panel") {
+    const a=names[pair.left.kind],b=names[pair.right.kind];
+    legend=legend.replace("回读候选",b).replace("原板",a).replace("候选量距",b+"量距");
+    if(view==="delta"&&!meter) legend=a+" → "+b+" · "+legend;
+    if(zoom&&focus?.landing) legend=(view==="baseline"?a:b)+" · 焊盘轮廓与走线实宽 · 线边余量仅供几何比较";
+  }
+  $("caption").textContent=legend;
   const corner=board.corner_radius_mm;
   $("cursor").textContent=fmt(board.width)+" × "+fmt(board.height)+" mm"+(corner==null?" · 板边待核":corner?" · R"+fmt(corner):"");
   $("undo").disabled=!undo.length||!!plan||!!run;
@@ -334,6 +347,7 @@ document.addEventListener("keydown",e=>{
 });
 for(const key of views) $(key).addEventListener("click",()=>{
   view=key;zoom=false;
+  if(focus?.contactSide) {focus={net:focus.net};inspect();}
   if(!run&&key==="panel") {focus=null;selection=items[selection]?selection:Object.keys(items)[0];}
   render();
 });
@@ -436,6 +450,7 @@ function editMode() {
     zoneFields();
   }
   plan=run=choice=detail=focus=null;
+  pair=null;pairView=false;preference="changes";
   view="panel";zoom=false;
   sessionStorage.removeItem(sessionKey);
   $("input").hidden=false;
@@ -483,6 +498,7 @@ function preview() {
   output.hidden=false;
   output.replaceChildren();
   const title=section("审核设计计划 · "+plan.model);
+  if(plan.preview_only) title.append(create("p","本次仅分析。更新原话并重新核对后，才能申请生成副本。","caution"));
   const circuit=plan.template==="ring"?"555 八灯环":plan.template==="single"?"555 单灯与按键":"导入电路";
   title.append(create("p",plan.instruction),create("p",circuit+" · "+plan.board_size_mm.join(" × ")+" mm · "+plan.locks.length+" 个固定位姿","hint"));
   if(plan.dimensions?.length) title.append(button("查看本次尺寸及来源",viewDimensions,"plan-dimensions","link"));
@@ -517,7 +533,9 @@ function preview() {
     if(key==="allowed"&&plan.routing_rules) box.append(create("p",plan.routing_rules.sizing,"hint"));
   }
   output.scrollTop=0;
-  setActions(button("返回编辑",editMode,"back"),button("确认并生成",confirmPlan,"confirm","primary"));
+  const actions=[button("返回编辑",editMode,"back")];
+  if(!plan.preview_only && plan.id) actions.push(button("确认并生成",confirmPlan,"confirm","primary"));
+  setActions(...actions);
 }
 function section(label) {
   const s=create("section",undefined,"group");
@@ -538,6 +556,7 @@ function makePlan() {
       protected_nets:$("protected").value.split(/[,，、\s]+/).filter(Boolean),
       protect_others:$("preserve").checked,
       compare_routing:$("retrace").checked,
+      balance_contacts:!$("balance-option").hidden&&$("balance").checked,
       tolerance:$("tol").valueAsNumber, model:$("model").value});
     beforePreview={draft,items,zones,selection,undo,input,currentCase};
     if(plan.resized_draft) {
@@ -570,7 +589,7 @@ async function reconcile(id,committed=false) {
   }
 }
 function confirmPlan() {
-  if(pendingSource||!plan||run) return;
+  if(pendingSource||!plan?.id||plan.preview_only||run) return;
   task("正在生成独立工程、布线并回读",async()=>{
     try {run=await api("confirm",{id:plan.id,approval_digest:plan.approval_digest});}
     catch(e) {
@@ -689,6 +708,8 @@ async function loadCase(c, params, saved, resumed) {
   $("protected").value="";
   $("preserve").checked=false;
   $("retrace").checked=c==="B2";
+  $("balance-option").hidden=!reuse||c==="B3";
+  $("balance").checked=false;
   $("group").checked=true;
   $("model").replaceChildren(new Option("Mock 离线","mock"));
   if(draft.model) $("model").append(new Option(draft.model,"local"));
@@ -785,6 +806,7 @@ function inspect() {
   const box=$("inspect");
   const report=run.candidates[choice];
   box.replaceChildren();
+  if(pairView) return inspectContrast(box,pair,focus,pairControls());
   if(focus?.ref) {
     const p=detail.after.parts.find(p=>p.ref===focus.ref);
     const prev=detail.before.parts.find(p=>p.ref===focus.ref);
@@ -821,10 +843,80 @@ function inspect() {
 }
 function locate(target) {
   if(!detail||(!target.ref&&!target.net)) return;
-  if(target.hit) $("layer").value="0";
-  focus=target;zoom=true;view="delta";selection=target.ref;
+  if(target.hit||target.landing) $("layer").value="0";
+  focus=target;zoom=true;view=pairView&&target.contactSide?(target.contactSide==="left"?"baseline":"after"):"delta";selection=target.ref;
   for(const b of $("output").querySelectorAll("[data-key]")) pressed(b,b.dataset.key===(target.ref||target.net));
   refresh();inspect();
+}
+
+function pairControls() {
+  return {create,button,names,keys:Object.keys(run.candidates),preference,choice,viewing:pairView,
+    balanceFrom:run.candidates.balance?.reference_kind,onCompare:changePair,
+    onInspect:inspectPair, onShow:k=>task("正在回读方案与原板",()=>showChoice(k)),
+    onPreference:value=>{preference=value;},
+    onSwap:()=>changePair(pair.right.kind,pair.left.kind),
+    onChoose:(side,key)=>changePair(side==="left"?key:pair.left.kind,side==="right"?key:pair.right.kind)};
+}
+function inspectPair(target) {
+  if(!pair||!run||run.evidence_error) return;
+  if(!pairView) {
+    pairView=true;
+    reviewPanel();
+  }
+  locate(target);
+  for(const b of $("output").querySelectorAll("[data-pair-net],[data-pair-ref]"))
+    pressed(b,(b.dataset.pairNet||b.dataset.pairRef)===(target.net||target.ref));
+  if(matchMedia("(max-width:720px)").matches) $("stage").scrollIntoView({block:"start"});
+}
+function pairReady() {
+  return run.plan.mode==="reuse"&&!run.plan.replacement&&Object.keys(run.candidates).length>1&&
+    !!run.evidence?.["constraints.json"]&&Object.values(run.candidates).every(c=>c.evidence?.["checks.json"]);
+}
+function initialPair(key) {
+  const others=Object.keys(run.candidates).filter(k=>k!==key);
+  if(pair?.id===run.id) {
+    if([pair.left.kind,pair.right.kind].includes(key)) return [pair.left.kind,pair.right.kind];
+    return [pair.left.kind,key];
+  }
+  // Prefer a second route at the same poses, then the closest feasible alternative.
+  const base=run.candidates[key];
+  const weight=k=>{
+    const c=run.candidates[k];
+    if((c.reference_kind===key&&c.comparison?.same_poses)||
+      (base.reference_kind===k&&base.comparison?.same_poses)) return -1;
+    return Math.abs(c.moved.length-base.moved.length);
+  };
+  return [key,others.sort((a,b)=>weight(a)-weight(b))[0]];
+}
+async function readPair(left,right) {
+  const result=await api("contrast",{id:run.id,generation:run.generation,left,right});
+  if(result.id!==run.id||result.generation!==run.generation||
+    result.review.status!==run.status||(result.review.choice||null)!==(run.choice||null)||
+    result.left.kind!==left||result.right.kind!==right||!result.checks.rechecked||
+    result.baseline_hash!==run.baseline.hash||result.left.hash!==run.candidates[left].hash||
+    result.right.hash!==run.candidates[right].hash) {
+    throw new Error("两案对比与当前评审不一致，请重新读取。");
+  }
+  if(result.review.stale) run.stale=true;
+  return result;
+}
+function changePair(left,right) {
+  if(!pair||busy||pendingSource||left===right) return;
+  task("正在复核两案的开孔、锁定与逐网铜线",async()=>{
+    try {pair=await readPair(left,right);}
+    catch(e) {withholdComparison(e.message);throw e;}
+    // A pair that excludes the inspected candidate has no implicit selection.
+    if(!pairView&&![left,right].includes(choice)) {
+      pairView=true;
+      focus=selection=null;
+      $("layer").value="0";
+    }
+    if(pairView) {
+      focus=focus?.ref?{ref:focus.ref}:focus?.net?{net:focus.net}:null;
+      view="delta";zoom=!!focus;
+    }
+    refresh();reviewPanel();inspect();
+  });
 }
 async function showChoice(key,frozen) {
   const data=frozen||await api("detail",{id:run.id,choice:key});
@@ -836,13 +928,16 @@ async function showChoice(key,frozen) {
     data.earlier_seq=run.earlier_seq;
   }
   if(run.evidence_error) return withholdComparison(run.evidence_error);
+  try {pair=pairReady()?await readPair(...initialPair(key)):null;}
+  catch(e) {withholdComparison(e.message);throw e;}
+  pairView=false;
   detail=data;choice=key;focus=null;zoom=false;$("layer").value="0";
   selection=null;
   view=run.status==="rolled_back"||run.status==="rejected"?"baseline":run.plan.mode==="reuse"?"delta":"after";
   refresh();reviewPanel();inspect();
 }
 function decision(action) {
-  if(pendingSource||!run) return;
+  if(pendingSource||!run||pairView||(pair&&![pair.left.kind,pair.right.kind].includes(choice))) return;
   return task("正在核对工程和原壳哈希",async()=>{
     try {
       run=await api("review",{id:run.id,action,choice,generation:run.generation});
@@ -892,6 +987,7 @@ function withholdComparison(reason) {
   run.stale=true;
   run.evidence_error=reason;
   choice=detail=focus=selection=null;
+  pair=null;pairView=false;
   $("inspect").replaceChildren();
   $("input").hidden=true;
   $("output").hidden=false;
@@ -989,27 +1085,52 @@ function reviewPanel() {
   }
   if(run.stale) head.append(create("p","基准已更新，本次结果只供查阅。","caution"));
   if(run.warning) head.append(create("p",run.warning,"caution"));
+  if(run.balance_omitted) head.append(create("p","未增加微调方案。"+run.balance_omitted,"hint"));
   if(run.checkpoint_warning) head.append(create("p",run.checkpoint_warning,"caution"));
-  if(run.choice) head.append(create("p","已选择"+names[run.choice]+"方案。正在查看"+names[choice]+"方案。","hint"));
-  editableCopy(head);
+  if(run.choice) head.append(create("p","已选择"+names[run.choice]+"方案。"+(pairView?"正在对照两案。":"正在查看"+names[choice]+"方案。"),"hint"));
+  if(pair?.current?.verified&&!run.stale) {
+    const proof=create("p","已回读 "+names[pair.current.choice]+" · SHA-256 "+pair.current.hash.slice(0,12)+"…","good");
+    proof.id="bf-choice-proof";
+    proof.title=pair.current.hash;
+    head.append(proof);
+  }
+  if(!pairView) editableCopy(head);
   const table=create("table",undefined,"compare");
   const keys=Object.keys(run.candidates);
   const tr=create("tr");
   tr.append(create("th","磁盘回读"));
   for(const k of keys) {
     const th=create("th");
-    const b=button(names[k]+(k===run.recommended?" ✓":""),()=>task("正在核对铜线",()=>showChoice(k)),"show-"+k);
-    pressed(b,k===choice);
+    const b=button(names[k],()=>task("正在核对铜线",()=>showChoice(k)),"show-"+k);
+    if(k===run.recommended) {
+      b.title="原评审推荐"+names[k]+"方案";
+      b.setAttribute("aria-description",b.title);
+    }
+    pressed(b,k===choice&&!pairView);
     th.append(b);tr.append(th);
   }
   table.append(tr);
   for(const [key,get] of [["移动器件",c=>c.moved.length],["布线变化",c=>c.changed_nets.length],["其他网络",c=>c.other_nets.length],
     ["位移 / mm",c=>fmt(c.displacement_mm)],["线长 / mm",c=>fmt(c.track_length_mm)],["过孔",c=>c.via_count],["未布通",c=>c.checks.unrouted_pairs]]) {
     const r=create("tr");
-    r.append(create("td",key),...keys.map(k=>create("td",get(run.candidates[k]),k===choice?"picked":"")));
+    r.append(create("td",key),...keys.map(k=>create("td",get(run.candidates[k]),k===choice&&!pairView?"picked":"")));
     table.append(r);
   }
+  if(pair) renderContrast(head,pair,pairControls());
+  else if(!run.plan.replacement&&run.plan.mode==="reuse") {
+    const reason=keys.length===1?"只有一份可行方案，暂无第二案可比。":"这份旧档缺少双案复核所需的约束或检查记录。";
+    const message=create("p",reason,"hint");
+    message.id="bf-no-pair";
+    head.append(message);
+  }
   head.append(table);
+  if(pairView) {
+    head.append(create("p","正在比较两案。点击列名或下方按钮打开单案，再决定是否接受。","hint"));
+    const show=k=>button("查看"+names[k],()=>task("正在回读所选方案",()=>showChoice(k)),"single-"+k);
+    setActions(show(pair.left.kind),show(pair.right.kind));
+    $("output").scrollTop=0;
+    return;
+  }
   nativeChecks(head,row);
   const preferred=run.plan.preferred_nets||[];
   if(preferred.length) {
@@ -1017,7 +1138,9 @@ function reviewPanel() {
     head.append(create("p","优先保留 "+preferred.join("、")+"。当前方案"+(missed.length?"改动了 "+missed.join("、"):"已全部保留")+"。",missed.length?"caution":"good"));
   }
   if(run.candidates.radial) head.append(create("p","面板方案尽量只调整灯位，随环方案让未锁定的环内器件一起平移。两者都以同一组窗口复验。","hint"));
-  if(keys.length>1) {
+  if(pair) {
+    head.append(create("p","原评审推荐"+names[run.recommended]+"。先比较移动件数与间接改网，再看总位移、优先保留、线长和过孔。","hint"));
+  } else if(keys.length>1) {
     const a=run.candidates[run.recommended],b=run.candidates[keys.find(k=>k!==run.recommended)];
     const signed=v=>(v>0?"+":"")+fmt(v);
     head.append(create("p","推荐"+names[run.recommended]+"方案。相比"+names[b.kind]+"方案，移动件数变化 "+signed(a.moved.length-b.moved.length)+"，改线网络数变化 "+signed(a.changed_nets.length-b.changed_nets.length)+"，线长变化 "+signed(a.track_length_mm-b.track_length_mm)+" mm。"));
@@ -1025,8 +1148,8 @@ function reviewPanel() {
   }
   const alternate=run.candidates.retrace?.comparison;
   const otherRoute=run.candidates.keep||run.candidates.rejoin;
-  if(otherRoute) head.append(create("p",window.BoardFitDrawing.routeChoice(otherRoute,names),"hint"));
-  if(alternate) head.append(create("p","重布与"+names[run.candidates.retrace.reference_kind]+"方案的器件位姿完全一致。线长"+
+  if(otherRoute&&!pair) head.append(create("p",window.BoardFitDrawing.routeChoice(otherRoute,names),"hint"));
+  if(alternate&&!pair) head.append(create("p","重布与"+names[run.candidates.retrace.reference_kind]+"方案的器件位姿完全一致。线长"+
     (alternate.length_delta_mm<0?"缩短 ":"增加 ")+fmt(Math.abs(alternate.length_delta_mm),3)+" mm。额外改动的无关网络为 "+(alternate.extra_other.join("、")||"无")+"。","hint"));
   if(run.omitted) head.append(create("p",run.omitted,"hint"));
   for(const [k,msg] of Object.entries(run.failures)) head.append(create("p",names[k]+"不可行 · "+msg,"caution"));
@@ -1169,7 +1292,14 @@ if(saved&&!requested) {
     }
   });
 } else {
-  if(requested==="B3") history.replaceState(null,"",location.pathname);
-  open(["A","B","B2","B3","C"].includes(requested)?requested:"A");
+  // A case link is a one-time starting point. Keeping it in the URL after
+  // switching boards made a reload reopen that case instead of the saved review.
+  const known=["A","B","B2","B3","C"].includes(requested);
+  if(known) {
+    const current=new URL(location.href);
+    current.searchParams.delete("case");
+    history.replaceState(history.state,"",current);
+  }
+  open(known?requested:"A");
 }
 

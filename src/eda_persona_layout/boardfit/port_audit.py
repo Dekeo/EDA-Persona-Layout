@@ -18,6 +18,7 @@ from ..placement.enclosure_handoff import EnclosureSpec
 from ..placement.local_revision import enforce_protected, pose
 from .b5_authorization import require_receipt, travel_mm
 from .b5_constraints import constraints
+from .brief_approval import approval_record
 from .panel import rules_for, shell_fields
 from .pcb_travel import check_disk_travel, disk_displacement
 from .port_records import PortRecord, inspect_record, port_conditions
@@ -157,6 +158,8 @@ def audit_replacement(review, project=None):
             result["travel_mm"] = travel_mm(ref, origin, observed, None)
             result["pcb_displacement"] = disk_displacement(original, actual, ref)
             result["authorization_version"] = info.get("authorization", {}).get("version")
+            # An interpretation made today is not evidence of a past grant.
+            result["approval_evidence"] = info.get("authorization", {}).get("approval")
             if permission_issue:
                 # A measurement and today's interpretation can explain a
                 # legacy failure. Neither is evidence of past consent.
@@ -168,6 +171,14 @@ def audit_replacement(review, project=None):
                         {n.net_name for n in original.nets},
                     )
                     result["unconfirmed_limits"] = literal
+                    result["current_interpretation"] = approval_record(
+                        saved["plan"]["instruction"],
+                        {
+                            **literal,
+                            "user_locked": info["scope"].get("user_locked", False),
+                            "file_locked": info["scope"].get("file_locked", False),
+                        },
+                    )
                     if literal["preview_only"]:
                         failures.append("原文限定只读，未授权改版副本。")
                     travel_mm(ref, origin, observed, literal["max_shift_mm"])

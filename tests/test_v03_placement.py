@@ -252,15 +252,22 @@ def test_edge01_fixed_cavity_and_height():
 
 
 def test_edge01_dual_side(tmp_path):
-    design = control_board()
-    template = design.get_component("R1")
-    design.components = [template.model_copy(deep=True) for _ in range(6)]
-    design.nets = []
-    for i, c in enumerate(design.components):
+    original = control_board()
+    template = original.get_component("R1")
+    parts = [template.model_copy(deep=True) for _ in range(6)]
+    for i, c in enumerate(parts):
         c.designator = f"R{i}"
         c.pins = []
         c.width_mm = c.footprint_depth_mm = 4
-    design.board.width_mm = design.board.height_mm = 12
+    # Build a mechanical fixture with no circuit, rather than deleting the
+    # logical pin tables from a previously connected electrical project.
+    design = CircuitDesign(
+        project_name=original.project_name,
+        board=BoardOutline(width_mm=12, height_mm=12),
+        components=parts,
+        nets=[],
+        dfm=original.dfm,
+    )
     result = PhysicsEnclosurePlacer.solve(design)
     assert not result.feasible and result.dual_side_suggested
     result = PhysicsEnclosurePlacer.solve(design, allow_dual_side_fallback=True)
@@ -286,13 +293,19 @@ def test_edge01_dual_side(tmp_path):
 
 
 def test_exact_edge_frontage():
-    design = control_board()
-    design.components = [design.get_component("J1"), design.get_component("J2")]
-    design.nets = []
-    for c in design.components:
+    original = control_board()
+    parts = [original.get_component(ref).model_copy(deep=True) for ref in ("J1", "J2")]
+    for c in parts:
         c.pins = []
         c.edge_preference = "left"
         c.plug_clearance_mm = 1
+    design = CircuitDesign(
+        project_name=original.project_name,
+        board=original.board.model_copy(deep=True),
+        components=parts,
+        nets=[],
+        dfm=original.dfm,
+    )
     design.board.height_mm = 20  # 9 + 7 mm bodies and four 1 mm plug allowances.
     result = PhysicsEnclosurePlacer.solve(design)
     assert result.feasible, result.infeasibility_reasons

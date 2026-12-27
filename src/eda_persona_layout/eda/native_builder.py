@@ -486,6 +486,7 @@ class NativeLcedaBuilder:
         evidence=None,
         locked_poses=None,
     ):
+        design.require_integrity()
         design = design.model_copy(deep=True)
         details = evidence if evidence is not None else {}
         index = Eprj3IO.create_empty(design, parent)

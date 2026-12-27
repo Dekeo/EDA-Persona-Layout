@@ -5,6 +5,8 @@ from collections import defaultdict
 from itertools import product
 from typing import Literal
 
+from pydantic import Field
+
 from ..core.mcu import mcu_issues
 from ..core.models import CircuitDesign, ComponentSpec, Model
 
@@ -14,6 +16,7 @@ class ElectricalFinding(Model):
     severity: Literal["P0", "P1", "P2", "P3"]
     designators: list[str]
     net_names: list[str]
+    terminals: list[tuple[str, str]] = Field(default_factory=list)
     message: str
     repair_hint: str
     auto_fixable: bool = False
@@ -117,12 +120,19 @@ def run_electrical_audit(
     findings = []
 
     def flag(code, level, refs, nets, msg, hint, fix=False):
+        terminals = sorted(
+            (ref, number)
+            for ref in refs
+            for number, net in circuit.pins.get(ref, {}).items()
+            if net in nets or code == "E5_PROTECTION_NO_GND"
+        )
         findings.append(
             ElectricalFinding(
                 code=code,
                 severity=level,
                 designators=sorted(refs),
                 net_names=list(dict.fromkeys(nets)),
+                terminals=terminals,
                 message=msg,
                 repair_hint=hint,
                 auto_fixable=fix,

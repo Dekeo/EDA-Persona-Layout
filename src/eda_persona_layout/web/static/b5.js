@@ -147,7 +147,8 @@
     } catch {
       throw new Error("与本机服务失去连接。若刚才执行了保存或评审，请先从“保存回读”查看记录。");
     }
-    if (!response.ok) throw Object.assign(new Error(value.error || "操作未完成"), {code: value.code});
+    if (!response.ok) throw Object.assign(new Error(value.error || "操作未完成"),
+      {code: value.code, status: response.status});
     return value;
   }
 

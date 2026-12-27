@@ -1760,6 +1760,7 @@ class Eprj3IO:
         create_only=False,
         written_hashes: dict[str, str] | None = None,
     ) -> Path:
+        design.require_integrity()
         root = Path(output_parent_dir) / _name(design.project_name)
         source = getattr(design, "_eprj3_source", None)
         project = deepcopy(source) if source else _fresh(design)

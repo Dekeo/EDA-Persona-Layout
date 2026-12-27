@@ -18,7 +18,7 @@ from eda_persona_layout.core.units import (
     sch_unit_to_mm,
 )
 from eda_persona_layout.eda.cli_bridge import CliExecResult, LcedaCliBridge
-from eda_persona_layout.eda.eprj3 import Eprj3IO
+from eda_persona_layout.eda.eprj3 import Eprj3IO, _encode, _fresh
 from eda_persona_layout.eda.eprj3_stream import (
     Eprj3FormatError,
     parse_document_blocks,
@@ -241,7 +241,20 @@ def test_detects_invalid_design(
         design.nets[0].nodes.append(("J1", "unknown"))
     else:
         design.board.height_mm = -1
-    report = Eprj3IO.validate(Eprj3IO.write(design, tmp_path))
+    if problem in {"overlap", "edge"}:
+        project = Eprj3IO.write(design, tmp_path)
+    else:
+        with pytest.raises(ValueError, match=expected):
+            Eprj3IO.write(design, tmp_path)
+        assert not list(tmp_path.iterdir())
+        # Still exercise the independent reader on deliberately corrupt
+        # streams. There is no unchecked mode on the production writer.
+        project = tmp_path / design.project_name
+        for relative, data in _encode(design, _fresh(design)).items():
+            path = project / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    report = Eprj3IO.validate(project)
     assert not report.is_valid and expected in " ".join(report.errors)
 
 
