@@ -3,6 +3,8 @@
 import time
 from contextlib import contextmanager
 
+from ..agents.schemas import WORKFLOW_STAGES
+
 
 @contextmanager
 def track_progress(progress, lock, job, workflow, *, ask=False):
@@ -10,9 +12,9 @@ def track_progress(progress, lock, job, workflow, *, ask=False):
     started_perf = time.perf_counter()
     live_init = {
         "status": "running",
-        "active_agent": "Architect" if ask else "Style Profiler",
+        "active_agent": WORKFLOW_STAGES[0],
         "stage_index": 1,
-        "total_stages": 1 if ask else 5,
+        "total_stages": 1 if ask else len(WORKFLOW_STAGES),
         "elapsed_ms": 0.0,
         "model": cfg.redact(cfg.model),
         "role_models": workflow.role_models.copy(),
@@ -22,7 +24,7 @@ def track_progress(progress, lock, job, workflow, *, ask=False):
         "max_attempts": 3 if cfg.api_style != "mock" else 1,
         "max_tokens": max(cfg.max_tokens, 8192),
         "channel": "idle",
-        "message": "正在回答工程问题…" if ask else "正在启动五角色硬件协同工作流…",
+        "message": "正在回答工程问题…" if ask else "正在启动硬件设计工作流…",
         "thinking_chars": 0,
         "output_chars": 0,
         "thinking_preview": "",
@@ -71,7 +73,7 @@ def track_progress(progress, lock, job, workflow, *, ask=False):
                 live["role_models"] = event["role_models"]
             if kind == "phase_start":
                 live["stage_index"] = event.get("stage_index", live["stage_index"])
-                live["total_stages"] = event.get("total_stages", 5)
+                live["total_stages"] = event.get("total_stages", live["total_stages"])
                 live["message"] = event.get("message") or live["message"]
                 append_event(agent_name, kind, live["message"])
             elif kind == "delivery_progress":

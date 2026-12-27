@@ -448,6 +448,24 @@ def _layers(pcb):
         )
 
 
+def library_signature(c, names, prefix, kind, edge_mm):
+    """Signature of the locally generated symbol, footprint and device settings."""
+    signature = (
+        c.name,
+        c.package,
+        c.role,
+        c.width_mm,
+        c.footprint_depth_mm,
+        tuple(names.items()),
+        prefix,
+    )
+    if kind:
+        signature += (kind,)
+    if c.role == "connector":
+        signature += (edge_mm,)
+    return hashlib.sha256(compact(signature).encode()).hexdigest()
+
+
 def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
     if fresh:
         _frame(docs, sch, design)
@@ -492,21 +510,8 @@ def embed_libraries(design, docs, sch, pcb, sch_refs, pcb_refs, targets, fresh):
             names.setdefault(num, num)
         prefix = re.sub(r"\d+$", "", ref) + "?"
         kind = design.metadata.get("sch_symbols", {}).get(ref)
-        signature = (
-            c.name,
-            c.package,
-            c.role,
-            c.width_mm,
-            c.footprint_depth_mm,
-            tuple(names.items()),
-            prefix,
-        )
         edge_mm = design.dfm.min_copper_to_edge_mm
-        if kind:
-            signature += (kind,)
-        if c.role == "connector":
-            signature += (edge_mm,)
-        key = hashlib.sha256(compact(signature).encode()).hexdigest()
+        key = library_signature(c, names, prefix, kind, edge_mm)
         if key not in cache:
             symbol, part = _symbol(c.name, names, prefix, kind=kind)
             footprint = _footprint(c, names, prefix, edge_mm)

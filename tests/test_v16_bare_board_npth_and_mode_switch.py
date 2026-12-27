@@ -314,7 +314,7 @@ def test_static_composers_and_csp(workspace):
             "考虑外壳装配",
         ):
             assert retired not in html + js
-        assert "target.use_personal_style = false" in js
+        assert "use_personal_style" not in js
         assert "include_enclosure:" not in js and "enclosureUse" not in js
         assert "/api/eda/switch-mode" in js and "当前为离线降级工程" in js
         assert "innerHTML" not in html + js

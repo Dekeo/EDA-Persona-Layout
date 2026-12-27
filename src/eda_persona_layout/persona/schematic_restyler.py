@@ -29,13 +29,33 @@ from ..eda.svg_preview import render_schematic_svg
 from .audit import NetlistAuditReport, bind_automatic_names, verify_restyle_independent
 from .breath555 import draw_reference
 from .mcu import draw_mcu, prepare_symbols
-from .profile import StyleProfile
-from .profiler import GROUND, VOLTAGE, is_passive, stage
+from .profile import StyleProfile, get_profile
 
 Node = tuple[str, str]
 XY = tuple[float, float]
 Pin = tuple[float, float, int, int]
 Signature = dict[str, list[Node]]
+
+
+VOLTAGE = re.compile(r"(?P<prefix>VCC_|\+)?(?P<voltage>\d+(?:V\d*|\.\d+V))$", re.IGNORECASE)
+GROUND = re.compile(r"(?:GND|GROUND|VSS|0V)$", re.IGNORECASE)
+
+
+def stage(c: ComponentSpec) -> int:
+    label = f"{c.name} {c.module}".lower()
+    if c.role == "connector":
+        return 2 if any(s in label for s in ("output", "swd", "uart", "debug")) else 0
+    if c.role == "power" or any(s in label for s in ("regulator", "ldo", "usb")):
+        return 0
+    if c.role in ("mcu", "ic", "crystal") or c.designator.startswith(("U", "Y")):
+        return 1
+    return 2
+
+
+def is_passive(c: ComponentSpec) -> bool:
+    return c.role in ("passive", "decoupling") or (
+        c.role == "other" and bool(re.fullmatch(r"[RC]\d+", c.designator, re.IGNORECASE))
+    )
 
 
 class NetlistEquivalenceReport(BaseModel):
@@ -745,10 +765,18 @@ class SchematicRestyler:
         )
 
 
-def restyle_project(
-    source_path, output_dir, profile, *, preserve_net_names=True, bridge=None, stages=None
+def layout_project_copy(
+    source_path,
+    output_dir,
+    template="modular_netlabel",
+    *,
+    preserve_net_names=True,
+    bridge=None,
+    stages=None,
 ):
     """Publish only a verified fresh copy. Preserve the source directory, even on failure."""
+    profile = get_profile(template)
+    profile.avoid_a4_title_block = True
     stages = {} if stages is None else stages
     original = Eprj3IO.read_schematic(source_path)
     stages["read"] = True
@@ -770,7 +798,7 @@ def restyle_project(
         out.mkdir(parents=True, exist_ok=True)
         bind_automatic_names(original, bridge, out)
     result = SchematicRestyler.apply(original, profile, preserve_net_names=preserve_net_names)
-    stages["restyle"] = True
+    stages["layout"] = True
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as temp:
         project = Eprj3IO.write(result.design, Path(temp))

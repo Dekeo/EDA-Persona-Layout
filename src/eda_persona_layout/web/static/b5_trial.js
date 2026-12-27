@@ -1,0 +1,698 @@
+/* Ten-pad teaching fixture only. An inspection or real part has no session. */
+window.BoardFitTrial = ctx => {
+  "use strict";
+  const {
+    data, report, staticView, draw, $, el, div, p, small, bold, chip, tag, quote, hash,
+    bullets, label, link, btn, toggle, group, box, details, split, row, keyVal, metric, unit,
+    head, note, table, select, figure, period, margins, message, attempt, redraw, api, jump, decision,
+    num, signed, safeLink,
+  } = ctx;
+  const names = list => list?.length ? list.join("、") : "无";
+  const delta = d => d ? d.map(v => signed(v)).join(" / ") + " mm" : "未计算";
+  let ranking = report?.ranking, session, preview, declined, invalid = false;
+  let selected = ranking?.recommended, mark = "", view = "face", position = "final";
+  let text = data.text, protect = [], useModel = false, changed = false;
+  let current = report?.reviews.shift, archive, editable, uncertain = false;
+  let layer = "diff", net = "", zoom = false, record = "shift", witness = 0;
+  const validReview = () => current && !uncertain && (!current.stale || current.historical_only)
+    && current.audit.passed;
+  const fixed = window.BoardFitMount(ctx, () => validReview() ? current : null);
+  const travel = window.BoardFitTravel(ctx, () => ({
+    ranking, session, ok: !changed && !invalid && !preview,
+  }));
+  const selectKey = key => {
+    selected = key;
+    const candidate = card();
+    const focus = candidate?.issues[0]?.focus;
+    view = focus?.view || "face";
+    mark = focus?.mark || "center";
+    position = "final";
+  };
+  const card = () => ranking?.candidates.find(x => x.key === selected);
+  if (ranking) selectKey(selected);
+  function start() {
+    attempt("新建十焊盘合成原板，核对七个候选…", async () => {
+      const result = await api("open");
+      session = {session: result.session, revision: result.revision};
+      ranking = result.ranking;
+      text = ranking.scope.text;
+      useModel = false;
+      declined = null;
+      changed = invalid = false;
+      protect = [];
+      selectKey(ranking.recommended || ranking.candidates[0].key);
+      redraw(true);
+    });
+  }
+
+  function chooseKey(key) {
+    selectKey(key);
+    redraw();
+  }
+  function processScope() {
+    attempt("重新核对原板、原壳、文字范围和走线约束…", async () => {
+      invalid = true;
+      try {
+        const result = await api("rank", {...session, text, protected: protect, use_model: useModel});
+        session.revision = result.revision;
+        ranking = result.ranking;
+        invalid = changed = false;
+        selectKey(ranking.recommended || ranking.candidates[0].key);
+      } finally {
+        redraw();
+      }
+    });
+  }
+
+  function decline() {
+    attempt("撤销本次比选…", async () => {
+      declined = await api("decline", session);
+      ranking = session = preview = null;
+      redraw(true);
+    });
+  }
+  function prepare() {
+    if (changed || invalid || !session || card()?.status !== "eligible" || !$("scope-ok")?.checked) return;
+    attempt("复核计划、冻结材料摘要…", async () => {
+      preview = await api("preview", {
+        ...session, review_digest: ranking.review_digest, key: selected, approve_scope: true,
+      });
+      redraw(true);
+      window.scrollTo(0, 0);
+    });
+  }
+  function discard() {
+    attempt("取消预览…", async () => {
+      const prior = preview;
+      preview = null;
+      try {
+        await api("discard", {...session, id: prior.id});
+      } finally {
+        redraw(true);
+      }
+    });
+  }
+  function save() {
+    if (!preview || !session || !$("save-ok")?.checked) return;
+    attempt("写入独立合成副本，再从磁盘读取原理图、PCB 和附件…", async () => {
+      const payload = {...session, id: preview.id, approval_digest: preview.approval_digest};
+      preview = null;
+      try {
+        const result = await api("save", payload);
+        loadView(result);
+        session = ranking = archive = declined = null;
+        jump("readback");
+      } catch (error) {
+        invalid = true;
+        redraw(true);
+        throw error;
+      }
+    });
+  }
+
+  function opening() {
+    return [
+      head("换哪一款，改动最小？", "真实器件筛查停在只读。这里使用独立的十焊盘合成夹具演示试改。", chip("合成演示", "fixture")),
+      declined && note(declined.source_unchanged && !declined.copy_created
+        ? "已拒绝全部候选。原板摘要未变，未生成候选副本。" : "已撤销。请核对原板的摘要。"),
+      current && note(["已有保存记录。", link("readback", "回到磁盘回读", "quiet"),
+        validReview() && current.reading && link("reading", "查看当时的原话", "quiet")]),
+      split(figure("合成原壳  /  J1",
+        draw.face(data.intro.states.original, data.intro.states.direct),
+        [["cut", "固定开孔"], ["old", data.intro.models.original], ["part", data.intro.models.candidate]],
+        "独立合成原板，固定焊盘 7–10 连接 SHIELD。"),
+      el("section", "verdict", chip("BF-SYNTH-6+4", "fixture"), el("h2", "", "只允许改 J1 和必要走线"),
+        p(data.text, "explain"),
+        bullets(["锁住外壳、板框、安装孔、按键与灯窗。", "逐枚核对六个触点和四个固定焊盘。", "比选时不生成可写计划。"]),
+        btn("start-ranking", "新建合成原板并比选", start, "primary full"),
+        link("readback", "打开已有评审记录", "quiet"))),
+    ];
+  }
+
+  function advice(ranking) {
+    const a = ranking.advice;
+    return details("read-text", "文字解析与来源 · " + (a.status === "observed" ? "本机模型 + 规则" : "规则核对"),
+      p("模型只提取原文意见。约束按原板和规则计算，改动范围需人工确认。", "hint"),
+      link("reading", "逐项核对原话 ↗", "quiet"),
+      a.status === "failed" && note(a.reason, "amber"),
+      keyVal([
+        ["规则提及", names(ranking.scope.mentioned)],
+        ["锁定 J1", ranking.scope.locked ? "是" : "否"],
+        ["只读指令", ranking.scope.preview_only ? "是" : "否"],
+        ["指定型号", names(ranking.scope.requested_models)],
+        ["排除型号", names(ranking.scope.excluded_models)],
+        ["位移上限", ranking.scope.max_shift_mm == null ? "未另加限制" : num(ranking.scope.max_shift_mm) + " mm"],
+        ["模型", a.model || "未运行本机模型"],
+        ["模型差异", names(a.differences)],
+        ["人工更正", Object.keys(a.human_corrections || {}).length ? quote(a.human_corrections) : "无"],
+        ["Mock", a.mock ? "有" : "未使用"],
+      ]),
+      a.raw && details("advice-observation", "模型原文 · 仅供核对", quote(a.raw), hash(a.sha256)),
+      details("scope-intent", "规则推算、保护与明确锁定", quote(ranking.scope.intent)));
+  }
+
+  function scopeControls() {
+    const s = ranking.scope;
+    function touched() {
+      changed = true;
+      if ($("scope-ok")) $("scope-ok").checked = false;
+      if ($("preview")) $("preview").disabled = true;
+      $("changed-scope").hidden = false;
+      $("scoreboard").inert = true;
+      $("scoreboard").classList.add("outdated");
+    }
+    function preset(addition) {
+      text = data.text + addition;
+      $("instruction").value = text;
+      touched();
+      $("instruction").focus({preventScroll: true});
+    }
+    const editor = staticView ? null : details("scope-edit", "修改需求或增加保护网络",
+      label("instruction", "换型要求"),
+      el("textarea", {id: "instruction", rows: 3, maxlength: 1200, spellcheck: "false",
+        oninput: e => {text = e.target.value; touched();}}, text),
+      row(small("替换文字为示例"),
+        btn("preset-fixed", "只能原位", () => preset("只能原位换型。"), "compact"),
+        btn("preset-limit", "限移 0.320 mm", () => preset("位移最多 0.320 mm。"), "compact"),
+        btn("preset-read", "只作比较", () => preset("仅对比，先不另存。"), "compact")),
+      p("在 J1 直连网络中勾选需要原样保留的铜线。其他网络已全锁。", "hint"),
+      div("choices", s.direct_nets.map(name => el("label", "",
+        el("input", {type: "checkbox", checked: protect.includes(name), value: name,
+          onchange: e => {
+            protect = e.target.checked ? [...protect, name] : protect.filter(z => z !== name);
+            touched();
+          }}), name))),
+      data.model ? el("label", "check", el("input", {id: "ask-local", type: "checkbox", checked: useModel,
+        onchange: e => {useModel = e.target.checked; touched();}}),
+      "使用本机 " + data.model + " 提取需求，不授予写入权限") :
+        p("当前为本机规则模式，未加载模型。", "hint"),
+      row(btn("rerank", "重新核对并排序", processScope, "primary"),
+        btn("reset-instruction", "恢复初始要求", () => {
+          text = data.text;
+          protect = [];
+          useModel = false;
+          changed = true;
+          redraw();
+        })));
+    if (editor && (changed || invalid)) editor.open = true;
+    return div("scope-panel", div("line", bold(s.text), chip("合成原件 " + ranking.source.model, "fixture")),
+      div("scope-meta",
+        el("span", "", "固定 ", bold(names(s.fixed_structure)), " · " + s.fixed_components.length + " 个器件"),
+        el("span", "", "允许检查的铜线 ", bold(names(s.allowed_nets))),
+        link("reading", report?.readings ? "模型漏判时怎么办？ ↗" : "原文与规则 ↗", "quiet"),
+        report?.protection && link("locks", "锁住 VBUS 会怎样？ ↗", "quiet"),
+        s.preview_only && chip("文字限定只读", "review"),
+        s.max_shift_mm != null && chip(s.max_shift_mm === 0 ? "仅原位" : "限移 " + num(s.max_shift_mm) + " mm", "fixture"),
+        s.requested_models.length > 0 && chip("指定 " + names(s.requested_models)),
+        s.excluded_models.length > 0 && chip("排除 " + names(s.excluded_models))),
+      editor,
+      !staticView && div({id: "changed-scope", hidden: !changed && !invalid, class: "note amber"},
+        invalid ? "上次比选已作废，请更正输入后重算。若服务已重启，请建立新的合成原板。" :
+          "范围已编辑，下方显示上次比选，重算之前不能生成计划。"),
+      invalid && row(btn("new-session", "重建合成原板", start), link("readback", "核对已有记录")));
+  }
+
+  function cards() {
+    const {candidates} = ranking;
+    const filters = candidates.map((r, i) => {
+      const hint = r.status === "eligible" ?
+        (r.outcome === "direct" ? "原位" : "Y " + signed(r.delta_mm[1])) :
+        r.status === "review" ? "需补证" : "冲突";
+      return toggle("card-" + r.key,
+        [small(String(i + 1).padStart(2, "0")), bold(r.model), el("span", "", hint)],
+        r.key === selected, () => chooseKey(r.key), "candidate " + r.status);
+    });
+    return div({class: "cards", role: "group", "aria-label": "按约束与改动量排序的合成候选"}, filters);
+  }
+
+  function routeMetrics(m, after = false) {
+    return div("stats",
+      metric("保留网络", m.preserved_nets.length + " / " + m.net_count, "无关网变化 " + m.other_nets.length),
+      metric("移动 " + m.moved.length + " 件", num(m.displacement_mm) + " mm", names(m.moved)),
+      metric("全板线长", num(m.track_length_mm) + " mm", m.via_count + " 个过孔"),
+      metric(after ? "未布通" : "改动网络", after ? m.unrouted_pairs + " 对" : m.changed_nets.length + " 个",
+        names(m.changed_nets)));
+  }
+
+  function compareRows() {
+    const render = ranking.candidates.map(c => {
+      const m = c.metrics;
+      return [btn("row-" + c.key, c.model, () => {
+        chooseKey(c.key);
+        $("scoreboard").scrollIntoView({block: "start"});
+      }, "quiet"), tag(c.status),
+        m ? m.other_nets.length : "—", m ? m.moved.length : "—", m ? num(m.displacement_mm) : "—",
+        m ? num(m.track_length_mm) : "—", m ? m.via_count : "—",
+        m ? m.preserved_nets.length + "/" + m.net_count : "—",
+        m ? names(m.changed_nets) : c.issues[0]?.message || "不可试改"];
+    });
+    return details("compare-all", "为什么这样排序 · 查看全部候选",
+      p(ranking.order.join(" → "), "hint"),
+      table(["合成型号", "判定", "无关网", "移动件", "位移 mm", "线长 mm", "过孔", "保留网络", "变化网或首项原因"],
+        render, "候选排序"),
+      p("仅可试改项参与改动量比较。器件型号都需变更，移动件只计位置改变。缺失读数或未得到布线预览时显示横线。", "hint"));
+  }
+
+  function highlight(focus) {
+    if (focus.view === "scope") {
+      const loc = $("read-text");
+      loc.open = true;
+      loc.scrollIntoView({block: "center"});
+      return;
+    }
+    view = focus.view;
+    mark = focus.mark;
+    redraw();
+    $("plate").scrollIntoView({block: "nearest"});
+  }
+
+  function plate(c) {
+    const dimensions = ranking.independent;
+    const geometry = c.selected && c.states[c.selected];
+    const isDirect = position === "direct" || c.selected === "direct";
+    const f = isDirect ? c.states.direct : geometry;
+    const wall = ranking.source.wall_thickness_mm;
+    const tab = (key, text, target) => toggle("view-" + key, text, view === key,
+      () => highlight({view: key, mark: target}));
+    const controls = group("候选图纸",
+      c.frozen_copper?.gaps.length > 0 && tab("frozen", "锁线", "0"),
+      c.pads.length > 0 && tab("pads", "焊盘", c.issues.find(r => r.focus.view === "pads")?.focus.mark || ""),
+      geometry && tab("face", "开孔", "center"),
+      dimensions && tab("band", "限高", "top"),
+      geometry?.insertion && tab("side", "插深", "plug_shoulder"));
+    const when = geometry && c.selected === "compensated" && c.delta_mm?.some(v => v !== 0) && !["band","pads","frozen"].includes(view)
+      ? group("安装位置", toggle("candidate-initial", "原位", isDirect, () => {position = "direct"; redraw();}),
+        toggle("candidate-final", "补偿后", !isDirect, () => {position = "final"; redraw();})) : null;
+    const keys = [["old", "原板"], ["part", c.model]];
+    let icon, caption, title;
+    if (view === "frozen" && c.frozen_copper?.gaps.length) {
+      const proof = c.frozen_copper;
+      const evidence = proof.gaps[Number(mark)] || proof.gaps[0];
+      icon = draw.compareGap(proof,evidence,true);
+      const f = evidence.current;
+      title = f.net + " 与 " + f.pad;
+      keys.splice(0,keys.length,["old","原位"],["fault","试摆"],["limit","异网焊盘"]);
+      caption = "净距要求 " + num(proof.limit_mm) + " mm，试摆少 " + num(evidence.shortfall_mm) +
+        " mm。" + proof.scope;
+    } else if (view === "band" && dimensions) {
+      const orig = dimensions.original, cand = dimensions[c.key], s = cand.standoff;
+      icon = draw.standoff(orig,cand);
+      title = "支柱高度区间";
+      const lo = Math.max(orig.standoff.low_mm,s.low_mm), hi = Math.min(orig.standoff.high_mm,s.high_mm);
+      caption = (lo > hi ? "两段不相交，差 " + num(lo-hi) + " mm。" :
+        "共同区间为 " + num(lo) + " 到 " + num(hi) + " mm。") +
+        "仅考虑插口及金属端上下沿。支柱锁定，不能为换型而挪板。";
+      keys[0][1] = "原件";
+      keys[1][0] = "limit";
+      keys.push(["cut", "支柱锁定"]);
+    } else if (view === "side" && f?.insertion) {
+      icon = draw.side(f, wall);
+      caption = "按有效插深和金属端最短长度求止挡位置。红线表示包胶止挡与外壁的间隙不足。";
+      title = "插入行程";
+      keys[0][1] = "插接面";
+      keys[1][1] = "金属端";
+    } else if ((view === "pads" || !geometry) && c.pads.length) {
+      icon = draw.pads(c.pads, mark);
+      title = "实体焊盘";
+      caption = "以封装原点重合比较。7–10 号壳脚应逐枚接 SHIELD，缺失不得推为 GND。";
+    } else if (f) {
+      icon = draw.face(c.states.original, f, mark);
+      title = "原壳开孔";
+      keys.unshift(["cut", "开孔"]);
+      const axis = ["left","right"].includes(f.edge) ? "Y" : "X";
+      caption = (isDirect ? "原位" : "补偿后") + " · Δ" + axis + " " + signed(f.along_error_mm) +
+        " mm，ΔZ " + signed(f.z_error_mm) + " mm。最坏对中剩余 " + signed(f.margins.center.remaining_mm) + " mm。";
+    } else {
+      return box(el("h2", "", "先核对范围"), p(c.next_step));
+    }
+    return div({id: "plate"}, figure(title + "  /  " + c.model, icon, keys, caption, row(controls, when)));
+  }
+
+  function checkbox(id, statement, button) {
+    return el("label", "check", el("input", {id, type: "checkbox", onchange: e => {
+      $(button).disabled = !e.target.checked;
+    }}), statement);
+  }
+
+  function verdict(c) {
+    const yes = c.status === "eligible";
+    const index = ranking.candidates.indexOf(c);
+    const next = ranking.candidates[(index + 1) % ranking.candidates.length];
+    const title = yes ? (c.outcome === "direct" ? "可原位替换" : "须沿板边补偿") :
+      c.status === "blocked" ? "当前方案被拦截" : ranking.scope.preview_only && c.metrics ?
+        "按要求只作比较" : "需要进一步核对";
+    const baseline = c.selected && c.states[c.selected];
+    const why = div("reasons", c.issues.map((issue, i) =>
+      btn("issue-" + i, [bold(issue.message), small(
+        (issue.source || "范围规则") + (issue.page ? " · 第 " + issue.page + " 页" : "") + " ↗")],
+      () => highlight(issue.focus), "reason" + (mark === issue.focus.mark ? " focused" : ""))));
+    let submit = null;
+    if (yes) {
+      submit = staticView
+        ? btn("open-record", "看这款的保存回读  →", () => {
+          record = c.key;
+          loadView(report.reviews[record]);
+          jump("readback");
+        }, "primary full")
+        : div("approval",
+          checkbox("scope-ok", "只在合成副本更换 J1，允许必要的直连走线变更。", "preview"),
+          btn("preview", "确认范围，生成预览", prepare, "primary full", true));
+    }
+    return el("section", "verdict", div("line", tag(c.status), small(c.model)),
+      el("h2", "", title),
+      yes && keyVal([
+        ["位移 ΔX / ΔY", delta(c.delta_mm)],
+        ["变化网", names(c.metrics.changed_nets)],
+        ["最紧项", c.worst?.label],
+        ["接口最坏剩余", el("strong", "positive", signed(c.worst?.remaining_mm) + " mm")],
+      ]),
+      why.childNodes.length > 0 && why,
+      yes && travel.warning(c.contact_review),
+      travel.available(c.key) && btn("open-travel", "试算位移与铜线接触  ↗", () => travel.open(c.key)),
+      baseline && position === "direct" && view !== "band" && !c.states.direct.ok &&
+        note("当前查看原位冲突，判定和保存针对补偿后的位置。", "amber"),
+      p(c.next_step, "explain"), submit,
+      btn("candidate-next", "下一款 · " + next.model + " →", () => chooseKey(next.key), "quiet"));
+  }
+  function sourceFacts(c) {
+    const s = ranking.source;
+    const fmt = q => q == null ? "待核" : [num(q.x), num(q.y)].join(", ");
+    return details("card-data", c.model + " 与原件的来源、读数和逐脚核查",
+      keyVal([["原件", s.source.name], ["原件摘要", hash(s.source.sha256)],
+        ["候选", c.source.name], ["候选摘要", hash(c.source.sha256)],
+        ["孔口与插头", s.conditions.evidence], ["封装依据", c.pattern?.evidence]]),
+      table(["尺寸", "原件 mm", "新件原值", "人工更正", "新件 mm", "公差 ±mm", "标注"],
+        c.readings.map(r => [r.label, num(s.readings.find(k => k.key === r.key)?.mm),
+          r.raw ?? "缺", r.corrected ?? "无", num(r.mm), num(r.tolerance_mm), r.annotation]),
+        "尺寸输入与单位归一化"),
+      c.pads.length > 0 && table(["脚号", "原板实体", "原网", "候选网", "原板 XY", "候选 XY", "差异"],
+        c.pads.map((r, i) => [
+          btn("find-pad-" + i, r.pin + " ↗", () => highlight({view: "pads", mark: r.pin}), "quiet"),
+          r.pad_id, r.board?.net, r.record?.net, fmt(r.board), fmt(r.record), names(r.differences)]),
+        "逐枚焊盘与原板网络"),
+      details("pattern", "封装、尺寸及插深原始记录", quote({pattern: c.pattern, values: c.readings})));
+  }
+
+  function confirmation() {
+    const c = card();
+    return [
+      head("再核对一次，另存独立副本", "已生成预览。原件、原壳和候选资料摘要将在保存前重新核对。", chip("未写入候选", "review")),
+      routeMetrics(c.metrics),
+      split(figure("待保存位置  /  " + c.model, draw.face(c.states.original, c.states[c.selected]),
+        [["cut", "固定开孔"], ["old", "原件"], ["part", "候选"]], c.source.name),
+      el("section", "verdict", el("h2", "", ranking.source.model + " → " + preview.model),
+        keyVal([["J1 位移 ΔX / ΔY", delta(preview.delta_mm)], ["必要变化网", names(preview.routing.changed_nets)],
+          ["接口最坏剩余", signed(c.worst?.remaining_mm) + " mm"],
+          ["位移上限", ranking.scope.max_shift_mm == null ? "未另加限制" : num(ranking.scope.max_shift_mm) + " mm"],
+          ["全程保护", names(preview.protected)], ["固定器件", ranking.scope.fixed_components.length + " 件"]]),
+        travel.warning(c.contact_review),
+        p("只在本机创建全新的待评审版本。保存不会接受候选，也不会覆盖原件。", "hint"),
+        checkbox("save-ok", "已核对目标、位移和保护范围，同意保存合成测试副本。", "save-copy"),
+        btn("save-copy", "保存副本并回读", save, "primary full", true),
+        row(btn("discard-preview", "取消预览", discard), btn("decline", "拒绝全部", decline, "quiet")))),
+      details("confirmation-digests", "预览绑定的资料摘要",
+        keyVal([["原板", hash(preview.base_hash)], ["原壳", hash(ranking.scope.shell_hash)],
+          ["候选记录", hash(preview.records_digest)], ["确认摘要", hash(preview.approval_digest)]])),
+    ];
+  }
+  function choose() {
+    if (!ranking) return opening();
+    if (preview) return confirmation();
+    const c = card();
+    const {counts} = ranking;
+    const f = c.selected && c.states[c.selected];
+    const focusMargin = key => highlight({
+      view: ["plug_shoulder", "recess", "protrusion", "datum"].includes(key) ? "side" : "face",
+      mark: key,
+    });
+    return [
+      head("换哪一款，改动最小？",
+        counts.eligible + " 款可在副本试改，" + counts.review + " 款待补证，" + counts.blocked + " 款冲突。" +
+          (staticView ? "下方为已保存的合成比选记录。" : "先按硬约束筛选，再按改动排序。"),
+        staticView ? link("proof", "启动动态工作台") : btn("decline", "拒绝全部候选", decline, "danger")),
+      scopeControls(),
+      div({id: "scoreboard", inert: changed || invalid, class: changed || invalid ? "outdated" : ""},
+        cards(), split(plate(c), verdict(c)), c.metrics && routeMetrics(c.metrics),
+        div("source-list", compareRows(), sourceFacts(c),
+          ranking.independent && window.BoardFitBounds(ctx, ranking.independent.original, ranking.independent[c.key], "trial-bounds"),
+          f && margins("trial-margins", f, focusMargin), advice(ranking),
+          details("scope-refs", "范围与摘要",
+            keyVal([["允许动的网络", names(ranking.scope.allowed_nets)], ["固定网络", names(ranking.scope.protected_nets)],
+              ["固定件", names(ranking.scope.fixed_components)], ["原板", hash(ranking.scope.source_hash)],
+              ["原壳", hash(ranking.scope.shell_hash)], ["比选记录", hash(ranking.review_digest)]]),
+            bullets(ranking.scope.notes)))),
+    ];
+  }
+
+  function loadView(result) {
+    current = result;
+    layer = "diff";
+    witness = 0;
+    zoom = false;
+    net = "";
+    editable = null;
+    uncertain = false;
+  }
+  function history(before) {
+    attempt("读取本机评审记录…", async () => {
+      archive = await api("history", before ? {before} : {});
+      redraw();
+    });
+  }
+  function resume(id) {
+    attempt("从磁盘重读原板与副本…", async () => {
+      try {
+        loadView(await api("resume", {id}));
+        archive = null;
+        redraw(true);
+        window.scrollTo(0, 0);
+      } catch (error) {
+        if (current?.id === id) uncertain = true;
+        redraw();
+        throw error;
+      }
+    });
+  }
+  function updateReview(action) {
+    if (uncertain || !current || current.stale || !current.audit.passed) return;
+    const version = {id: current.id, generation: current.generation};
+    const copy = action === "copy";
+    attempt(copy ? "创建独立编辑副本并重新复核…" : "重新核验磁盘资料和评审版本…", async () => {
+      try {
+        if (copy) editable = await api("copy", version);
+        else {
+          current = await api("review", {...version, action});
+          net = "";
+          archive = null;
+        }
+      } catch (error) {
+        uncertain = true;
+        throw error;
+      } finally {
+        redraw();
+      }
+    });
+  }
+
+  function archivePanel() {
+    const list = archive?.reviews;
+    return box(div("line", el("h2", "", "本机评审记录"),
+      row(btn("history", "刷新评审记录", () => history()),
+        archive?.earlier && btn("history-more", "更早记录", () => history(archive.earlier)))),
+      !archive && p("刷新本工作区的历史记录。打开记录会重新读盘，不会接受或撤销方案。", "hint"),
+      list?.length === 0 && p("本工作区尚无保存的合成试改。"),
+      list?.length > 0 && div("record-list", list.map(r =>
+        btn("resume-" + r.id, [bold(r.created), small(r.instruction),
+          chip(r.stale ? "已失效" : decision[r.status], r.stale ? "blocked" : "")], () => resume(r.id), "record-row"))));
+  }
+
+  function actions() {
+    if (staticView) {
+      return div("proof-actions",
+        note("已完成的隔离实验。此页仅切换已保存的回读结果。"),
+        report.artifacts?.[record]?.audit && safeLink(report.artifacts[record].audit, "原始回读 JSON"),
+        link("proof", "启动动态工作台", "quiet"));
+    }
+    const buttons = [btn("reread", "重新读盘", () => resume(current.id))];
+    if (!current.stale && current.audit.passed && !uncertain) {
+      if (current.status === "pending") {
+        buttons.unshift(btn("accept", "接受此副本", () => updateReview("accept"), "primary"),
+          btn("reject", "拒绝", () => updateReview("reject"), "danger"));
+      } else if (current.status === "accepted") {
+        buttons.unshift(btn("copy", "另存编辑副本", () => updateReview("copy"), "primary"),
+          btn("rollback", "回滚到原板", () => updateReview("rollback"), "danger"));
+      }
+    }
+    return div("review-actions", row(buttons),
+      editable && note([bold("编辑副本已复核"), hash(editable.project),
+        "回滚只切换当前版本，不会删除独立编辑副本。"]));
+  }
+
+  function boardWidget() {
+    const a = current.audit;
+    const labels = {before: "原板", after: "保存副本", diff: "变化叠图"};
+    const controls = div("board-tools",
+      group("铜线叠图", Object.entries(labels).map(([key, title]) =>
+        toggle("layer-" + key, title, layer === key, () => {layer = key; redraw();}))),
+      row(label("net", "网络"), select("net", [["", "所有变化网"],
+        ...[...a.changed_nets, ...a.preserved_nets].map(k => [k, k])],
+      net, value => {net = value; redraw();}),
+      toggle("zoom", zoom ? "全板" : "局部 J1", zoom, () => {zoom = !zoom; redraw();})));
+    const caption = net ? net + " · " + (a.changed_nets.includes(net) ? "有铜线变化" : "铜线保留") :
+      a.changed_nets.length ? "变化网络 " + names(a.changed_nets) : "所有网络铜线均保留，仅型号与资料变更。";
+    const legend = [["base", "其余铜线"]];
+    if (layer !== "after") legend.push(["old", "原板"]);
+    if (layer !== "before") legend.push(["part", "副本"]);
+    return figure("磁盘读数  /  " + labels[layer], draw.copper(current, layer, net, zoom),
+      legend, caption, controls);
+  }
+  function formatTitle() {
+    const list = [...current.before_formats, ...current.formats];
+    const ok = list.filter(r => r.status === "passed" && r.errors === 0).length;
+    if (!ok && list.every(r => r.status === "not_run")) return "未验证";
+    return ok + " / " + list.length + " 份通过";
+  }
+
+  function diskInfo() {
+    const a = current.audit, sch = a.schematic, g = a.measured;
+    const closest = Object.entries(a.installation?.after.fixed_heights || {})
+      .sort(([,l],[,r])=>l.remaining_mm-r.remaining_mm)[0];
+    const activity = current.active_hash === current.baseline_hash ? "当前为原板" :
+      current.active_hash === a.observed_hash ? "当前为候选副本" : "当前版本待核对";
+    return el("section", "verdict", div("line", chip("独立回读通过", "eligible"),
+      chip(decision[current.status])), el("h2", "", activity),
+      p("切换原板与副本进行对照。下列读数来自保存后的磁盘文件。", "hint"),
+      keyVal([
+        ["型号", current.prior_model + " → " + current.model],
+        ["固定件", div("", a.fixed_components + " 件未移动",
+          a.installation && div("", link("fixed", "查看孔窗、剖面与固定件净空 ↗", "quiet")))],
+        ["原理图端点", sch.connected_pins + " / " + sch.traced_pins],
+        ["开孔偏差 沿边 / Z", signed(g.along_error_mm) + " / " + signed(g.z_error_mm) + " mm"],
+        ["接口最坏剩余", bold(signed(a.worst_remaining_mm) + " mm")],
+        ...(closest ? [["固定件净空¹",closest[0]+"   "+signed(closest[1].remaining_mm)+" mm"]] : []),
+        ["官方格式", formatTitle()],
+        ["原工程", a.original_unchanged ? "摘要未变" : "需复核"],
+      ]), closest && p("¹ 另扣板壳叠差和装配预留，固定件高度取标称值。","hint"), actions());
+  }
+  function traceProof() {
+    const a = current.audit, proof = a.necessary_changes;
+    if (!proof) return null;
+    const options = proof.required.flatMap(item => item.spacing.map(pair => ({item, pair})))
+      .sort((x, y) => x.pair.prior.gap_mm - y.pair.prior.gap_mm);
+    const title = !a.changed_nets.length && proof.equals_lower_bound ? "旧铜线可以全部保留" :
+      proof.equals_lower_bound ? "这 " + a.changed_nets.length + " 条网为什么必须改？" : "哪些改动能从几何上解释？";
+    if (!options.length) return div({id: "trace-proof"}, box(el("h2", "", title),
+      keyVal([["旧铜线冲突", names(proof.required_nets)], ["实际有变动", names(a.changed_nets)]]),
+      p(proof.scope, "hint")));
+    const {pair, item} = options[witness] || options[0];
+    const prior = pair.prior, saved = pair.current;
+    const effects = proof.required.filter(v => v.connectivity).map(v => v.net);
+    const deltas = [
+      ["网络与邻近焊盘", item.net + " 与 " + prior.pad],
+      ["最小间距要求", num(proof.limit_mm) + " mm"],
+      ["沿用旧线", signed(prior.gap_mm) + " mm"],
+      ["保存后", saved ? signed(saved.gap_mm) + " mm" : "未见同层走线"],
+      ["旧线连通中断", names(effects)],
+      ["额外改线", names(proof.additional_nets)],
+    ];
+    const controls = group("定位间距不足处", options.map(({pair: q}, i) =>
+      toggle("trace-" + i, q.prior.net + " / " + q.prior.pad, q === pair, () => {
+        witness = i;
+        redraw();
+      })));
+    const caption = prior.gap_mm < 0 ? "负值表示朱红色铜线已侵入焊盘包络。白圈标出重叠处。" :
+      "白色短线标出铜边到焊盘的最近距离。这两处采用相同的器件位置和比例。";
+    return div({id: "trace-proof"}, split(
+      figure("固定新焊盘，对比同层铜线", draw.compareGap(current, pair),
+        [["fault", "沿用旧线"], ["limit", "同一邻近焊盘"], ["old", "保存后"]], caption, controls),
+      el("section", "verdict", el("h2", "", title),
+        p("原线净距不足的网络为 " + names(proof.required.filter(r => r.spacing.length).map(r => r.net)) + "。"),
+        keyVal(deltas), p(proof.scope, "hint"),
+        btn("locate-trace", "在全板上看 " + item.net + "  ↑", () => {
+          net = item.net;
+          zoom = false;
+          layer = "diff";
+          redraw();
+          $("read-plot").scrollIntoView({block: "start"});
+          $("net").focus({preventScroll: true});
+        }, "quiet"))));
+  }
+  function readEvidence() {
+    const a = current.audit;
+    const handoff = staticView ? current.proofs?.handoff : editable?.handoff;
+    const sheet = current.proofs?.measurement;
+    const formats = (r, name) => r.map(item =>
+      [name, item.file, item.status === "passed" ? "通过" : item.status === "failed" ? "失败" : "未验证",
+        item.errors ?? "—", hash(item.sha256)]);
+    return div("source-list",
+      !staticView && !ranking && current.reading && row(link("reading", "查看已保存指令和原始读数 ↗")),
+      details("copper-diff", "逐网铜线与过孔记录",
+        keyVal([["允许范围", names(current.allowed)], ["全程保护", names(current.protected)],
+          ["实际有变动", names(a.changed_nets)], ["无关变化", names(a.other_nets)]]),
+        table(["网络", "原板", "副本", "保留记录", "判定"], Object.entries(a.records).map(([key, r]) =>
+          [btn("disk-" + key, key + " ↗", () => {
+            net = key;
+            redraw();
+            $("read-plot").scrollIntoView({block: "start"});
+          }, "quiet"), r.before, r.after, r.intact, a.changed_nets.includes(key) ? "变更" : "保留"]),
+        "网络记录")),
+      details("proof-hash", "核对当前版本与磁盘摘要",
+        keyVal([["评审编号", hash(current.id)], ["原始工程", hash(a.source_hash)],
+          ["冻结原板", hash(a.base_hash)], ["原壳", hash(a.shell_hash)], ["候选资料", hash(a.records_digest)],
+          ["冻结副本", hash(a.reviewed_hash)], ["重新读盘", hash(a.observed_hash)],
+          ["当前版本", hash(current.active_hash)]]),
+        p("文件差异为 " + names(a.file_differences) + "。", "hint"),
+        quote({identity: a.identity, library_blocks: a.library_blocks, retention: a.retention, attachments: a.attachments})),
+      handoff && details("disk-delivery", "独立编辑副本与附件清单",
+        p("移交时已核对 " + handoff.project_files + " 个工程文件、" +
+          Object.keys(handoff.attachments).length + " 个附件，以及接受版本的移交回执。修改副本后需要重新核验。"),
+        keyVal([["评审编号",hash(current.id)],["接受版本",handoff.generation],
+          ["工程摘要",hash(a.observed_hash)],["移交回执",hash(handoff.receipt_sha256)]]),
+        sheet && p("另附教学量测表的 " + sheet.fields_checked + " 项明示值已与原板和原壳对照。量测表只读。"),
+        table(["配套文件","SHA-256"],Object.entries(handoff.attachments).map(([k,v])=>[k,hash(v)]),"移交配套文件")),
+      details("proof-qa", "官方格式与本机复核边界",
+        table(["对象", "文件", "状态", "error", "SHA-256"], [
+          ...formats(current.before_formats, "基准"), ...formats(current.formats, "副本")], "格式校验回执"),
+        p(a.limits, "hint"),
+        keyVal([["原理图追踪端点", a.schematic.traced_pins], ["接口实体焊盘", a.pads.length],
+          ["安装孔直径 mm", Object.entries(a.drills_mm).map(([ref, diameter]) =>
+            ref + " Ø" + num(diameter, 2)).join("、")],
+          ["J1 金属端包络", a.plug.plug_clearance_verified ? "通过" : "未验证"],
+          ["整机 STEP", a.assembly_reason || "待复核"],
+          ["原生 ERC / DRC / 飞线", "未验证"], ["实物试装", "未验证"]])),
+      margins("disk-margins", a.measured));
+  }
+
+  function readback() {
+    const heading = head("副本保存后，究竟改了什么？",
+      "对照冻结原板和重新解析的副本。回滚只改变当前版本，保留副本及记录。", chip("合成回读", "fixture"));
+    if (!current) return [heading, archivePanel(), period("choose", "开始合成试改")];
+    const picker = staticView ? group("保存记录", Object.entries(report.reviews).map(([key, item]) =>
+      toggle("record-" + key, item.model + " · " + decision[item.status], key === record, () => {
+        record = key;
+        loadView(item);
+        redraw();
+      }))) : null;
+    if (!validReview()) return [
+      heading, picker, box(chip("暂不可用", "blocked"), el("h2", "", "当前回读或评审状态已失效"),
+        p(current.warning || "请重新读盘。若文件发生变更，请返回比选并使用新的合成原板。"),
+        bullets(current.audit.issues || []), actions()), !staticView && archivePanel(),
+    ];
+    return [heading, picker,
+      current.historical_only && note("已拒绝的历史版本，资料经重新核验。只能查看，不能恢复或再次接受。"),
+      current.checkpoint_warning && note(current.checkpoint_warning, "amber"),
+      routeMetrics(current.audit, true),
+      div({id: "read-plot"}, split(boardWidget(), diskInfo())),
+      traceProof(),
+      travel.diagnostics(current.audit),
+      report?.comparison && div("next-strip",
+        div("", bold("如果把整块板重新排一遍？"), p("对比局部改版、整体重排和固定位置重布。")),
+        link("compare", "看同板实测  →", "button primary")),
+      note("已核对局部包络与离线连通。整机 STEP、客户端 ERC / DRC / 飞线与实物试装均未验证。", "amber"),
+      readEvidence(), !staticView && archivePanel(), period("proof", "看证据与复现命令")];
+  }
+  const reading = window.BoardFitReading(ctx, () => ({
+    ranking: ranking || (validReview() && current.reading), stale: Boolean(ranking && (changed || invalid)),
+  }));
+  return {choose, readback, travel: travel.page, fixed, reading};
+};

@@ -49,9 +49,10 @@ from .panel import (
 )
 from .planner import board_size, design_template, extract
 from .port_records import verify_transcription
-from .replacement import READY, SourceBundle, assess, exchange_for
+from .replacement import READY, SourceBundle, assess, exchange_for, route_exchange
 from .replacement import preview as replacement_preview
 from .store import (
+    CheckpointDelayed,
     ReviewStore,
     StalePlan,
     evidence_bytes,
@@ -95,6 +96,19 @@ def _copy_hash(original_files, written):
     replaced = {Path(name) for name in written}
     unchanged = {k: v for k, v in original_files.items() if Path(k) not in replaced}
     return digest({**unchanged, **written})
+
+
+def _quarantine(folder, kind, error):
+    """A rejected candidate is never published. Keep its files for inspection."""
+    directory = local_path(folder)
+    target = local_path(directory / kind, must_exist=False)
+    if target.parent == directory and target.is_dir():
+        quarantine = directory / ("quarantine-" + kind)
+        target.rename(quarantine)
+        save(
+            directory / "quarantine.json",
+            {"folder": quarantine.name, "eligible": False, "reason": str(error)},
+        )
 
 
 _DFM_NAMES = {
@@ -709,6 +723,7 @@ class Studio:
         json_snapshots=None,
         transcriptions=None,
         original_assignment=None,
+        b5_advice=None,
     ):
         """Assessment is read-only. A usable ID requires a reviewed, bounded exchange."""
         self.discard_replacements(draft)
@@ -744,6 +759,15 @@ class Studio:
         self._guard(draft)
         bundle.checked()
         if result["outcome"] in READY:
+            # This stays outside the engineering result. Seal the display-only
+            # transcript for this very instruction in the one-use approval.
+            if b5_advice is not None:
+                from .b5_reading import frozen_reading
+
+                if not result.get("anchored") or not result.get("synthetic_fixture"):
+                    raise ValueError("本机文字比照仅支持十焊盘合成夹具")
+                reading = frozen_reading(text, result, b5_advice)
+                plan["b5_advice"] = deepcopy(reading["advice"])
             plan["id"] = uuid4().hex
             plan["approval_digest"] = digest(plan)
             self._remember(draft, plan, draft.spec, rules, poses, bundle.files)
@@ -768,6 +792,13 @@ class Studio:
             exchange = exchange_for(replacement)
             inputs["replacement_inputs"] = replacement["bindings"]
             guard(inputs)
+            if replacement.get("anchored"):
+                from .b5_installation import draft_gaps
+
+                if plan.get("tolerance_mm") != replacement["threshold_mm"]:
+                    raise StalePlan("B5 换型与整体评审的对中限值不一致。")
+                if missing := draft_gaps(draft):
+                    raise StalePlan("原壳证据不完整 · " + " / ".join(missing))
         self._guard(draft)
         start = perf_counter()
         folder = output_path(self.root) / rid
@@ -895,15 +926,16 @@ class Studio:
         diagnostics = []
         for kind in modes:
             t = perf_counter()
+            created_here = False
             try:
                 extra = {}
                 routed = None
                 if exchange:
                     new = apply_target_poses(base, locks)
-                    routed = route_candidate(
-                        base,
+                    routed = route_exchange(
+                        original if replacement.get("anchored") else base,
                         new,
-                        partial=True,
+                        anchored=replacement.get("anchored", False),
                         pads_for=footprints,
                         protected=plan["protected_nets"],
                         rules=rules,
@@ -988,8 +1020,14 @@ class Studio:
                     enforce_protected(routed, plan["protected_nets"])
                     extra["routing_trace"] = routed["routing_trace"]
                 new.metadata["enclosure_profile"] = rules.enclosure.model_dump()
+                if exchange and replacement.get("anchored"):
+                    new.metadata["enclosure_profile"] = {
+                        **original.metadata.get("enclosure_profile", {}),
+                        **new.metadata["enclosure_profile"],
+                    }
                 target = folder / kind
                 target.mkdir(exist_ok=False)
+                created_here = True
                 written = {}
                 options = {"exchange": exchange} if exchange else {}
                 saved = write_board_copy(original, new, target, written_hashes=written, **options)
@@ -1006,6 +1044,7 @@ class Studio:
                     gauges=gauges,
                     expected_hash=_copy_hash(source_files, written),
                     replacement=replacement,
+                    zones=draft.zones if replacement else (),
                 )
                 report.update(extra, seconds=round(perf_counter() - t, 3))
                 proofs = report.pop("evidence")
@@ -1042,12 +1081,21 @@ class Studio:
                 run["candidates"][kind] = report
                 if kind == "local" and plan["protected_nets"]:
                     verified = {ref: pose(new.get_component(ref)) for ref in report["moved"]}
-            except StalePlan:
-                raise
-            except ValueError as exc:
+            except Exception as exc:
+                if created_here and replacement and replacement.get("anchored"):
+                    _quarantine(folder, kind, exc)
+                if isinstance(exc, StalePlan) or not isinstance(exc, ValueError):
+                    raise
                 run["failures"][kind] = str(exc)
                 diagnostics.append(exc.last if isinstance(exc, RepackFailure) else str(exc))
-        self._guard(draft)
+        try:
+            self._guard(draft)
+            if replacement and replacement.get("anchored"):
+                guard(inputs)
+        except Exception as exc:
+            if replacement and replacement.get("anchored") and "local" in run["candidates"]:
+                _quarantine(folder, "local", exc)
+            raise
         if not run["candidates"]:
             save(folder / "failures.json", run["failures"])
             reasons = dict.fromkeys(part for reason in diagnostics for part in reason.split(" / "))
@@ -1059,11 +1107,19 @@ class Studio:
             changed = set(plan["preferred_nets"]).intersection(candidate["changed_nets"])
             return (*criteria[:3], len(changed), *criteria[3:])
 
-        run["recommended"] = min(run["candidates"], key=preference)
-        run["seconds"] = round(perf_counter() - start, 3)
-        evidence["comparison.json"] = save(folder / "comparison.json", run)
-        run["evidence"] = evidence
-        return self.store.publish(run)
+        try:
+            run["recommended"] = min(run["candidates"], key=preference)
+            run["seconds"] = round(perf_counter() - start, 3)
+            evidence["comparison.json"] = save(folder / "comparison.json", run)
+            run["evidence"] = evidence
+            return self.store.publish(run)
+        except CheckpointDelayed:
+            # The SQL transaction is already durable. Its references must remain intact.
+            raise
+        except Exception as exc:
+            if replacement and replacement.get("anchored"):
+                _quarantine(folder, "local", exc)
+            raise
 
     def review(self, rid, action, choice=None, generation=None):
         return self.store.review(rid, action, choice, generation)

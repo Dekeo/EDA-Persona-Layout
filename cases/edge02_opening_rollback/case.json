@@ -1,0 +1,21 @@
+{
+  "case_id": "edge02_opening_rollback",
+  "kind": "edge",
+  "title": "开孔冲突与回滚",
+  "description": "识别 S1 与 D2 开孔重叠，校正后核对接受与回滚的工程摘要。",
+  "mode": "panel_review",
+  "input": {
+    "example": "C"
+  },
+  "expected": {
+    "exit_code": 0,
+    "overlaps": 0,
+    "unrouted_pairs": 0,
+    "equivalent": true,
+    "pin_errors": 0,
+    "title_intrusions": 0,
+    "intercepted": true,
+    "accepted": true,
+    "restored": true
+  }
+}

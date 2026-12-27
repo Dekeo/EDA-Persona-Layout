@@ -21,7 +21,27 @@ def _invalid_number(token: str) -> None:
     raise Eprj3FormatError(f"invalid JSON number {token}")
 
 
-_DECODER = json.JSONDecoder(parse_constant=_invalid_number)
+def _unique_object(fields):
+    # Collapsing duplicates on read could erase supplier or geometry data on
+    # the next write. This is distinct from repeated record IDs in a stream.
+    result = dict(fields)
+    if len(result) != len(fields):
+        seen = set()
+        for name, _ in fields:
+            if name in seen:
+                raise Eprj3FormatError(f"JSON 属性重复 · {name}")
+            seen.add(name)
+    return result
+
+
+_DECODER = json.JSONDecoder(parse_constant=_invalid_number, object_pairs_hook=_unique_object)
+
+
+def parse_index(raw: bytes) -> Body:
+    result = _DECODER.decode(raw.decode("utf-8-sig"))
+    if not isinstance(result, dict):
+        raise Eprj3FormatError("Expected a single project index object")
+    return result
 
 
 @dataclass

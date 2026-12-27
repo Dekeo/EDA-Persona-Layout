@@ -1,1 +1,1 @@
-"""Five-role hardware workflows."""
+"""Hardware design, placement and review workflows."""

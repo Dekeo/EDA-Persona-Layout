@@ -10,17 +10,17 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ..agents.schemas import AgentStepTrace
+from ..agents.schemas import WORKFLOW_STAGES, AgentStepTrace
 from ..core.revision_diff import GEOMETRY_VERSION, RevisionDiffReport, compare_revisions
 from ..core.revision_inputs import read_revision_files
 from ..core.revision_meta import META_FILE, RevisionError, read_revision_meta
 from ..critic.critic import CriticReport
+from ..persona.profile import available_profiles
 
 PREVIEW_NAMES = (
     "sch_preview.svg",
     "pcb_preview.svg",
     "enclosure_preview.svg",
-    "style_profile.json",
     "workflow_trace.json",
     "critic_report.json",
     "enclosure_spec.json",
@@ -218,13 +218,7 @@ def revision_view(data, rev):
 
 
 def collaboration_summary(roles):
-    names = {
-        "style_profiler": "Style Profiler",
-        "architect": "Architect",
-        "schematic": "Schematic",
-        "placement": "Placement",
-        "critic": "Critic",
-    }
+    names = {stage.lower(): stage for stage in WORKFLOW_STAGES}
     return " → ".join(f"{name}({roles[role]})" for role, name in names.items() if role in roles)
 
 
@@ -297,17 +291,99 @@ def project_download(project, folder, files=None):
     return project, entries
 
 
+RETIRED_INPUTS = frozenset({"personal_style", "use_personal_style", "reference_projects", "once"})
+
+
+def _restore_metadata(record):
+    """Drop retired application data without interpreting paths or changing user text."""
+    changed = False
+    for key in RETIRED_INPUTS:
+        if key in record:
+            del record[key]
+            changed = True
+    for field in ("role_models", "reasoning_roles"):
+        bindings = record.get(field)
+        if isinstance(bindings, dict) and "style_profiler" in bindings:
+            former = bindings.pop("style_profiler")
+            changed = True
+            if field == "role_models" and record.get("role") == "assistant":
+                # The old client appended all model labels to the assistant answer.
+                suffix = collaboration_summary(bindings)
+                old = f"Style Profiler({former})" + (" → " + suffix if suffix else "")
+                content = record.get("content", "")
+                if content.endswith(old):
+                    record["content"] = content.removesuffix(old) + suffix
+    for field in ("reasoning", "provider_info", "live_summary"):
+        if isinstance(child := record.get(field), dict):
+            changed |= _restore_metadata(child)
+    if isinstance(live := record.get("live_summary"), dict):
+        if live.get("total_stages") == 5:
+            live["total_stages"] = len(WORKFLOW_STAGES)
+            live["stage_index"] = max(1, live.get("stage_index", 1) - 1)
+            changed = True
+        if live.get("active_agent") == "Style Profiler":
+            record.pop("live_summary")
+            changed = True
+    for key in ("traces", "events"):
+        if isinstance(items := record.get(key), list):
+            retained = [item for item in items if item.get("agent") != "Style Profiler"]
+            if len(retained) != len(items):
+                record[key] = retained
+                changed = True
+                if key == "traces":
+                    for index, item in enumerate(retained, 1):
+                        item["step_index"] = index
+    return changed
+
+
+def migrate_copy_metadata(files):
+    """Project copies retain their geometry. Migrate only obsolete sidecar data."""
+    files.pop(Path("style_profile.json"), None)
+    for name in ("workflow_trace.json", "design_snapshot.json"):
+        path = Path(name)
+        if path not in files:
+            continue
+        data = json.loads(files[path])
+        changed = _restore_metadata(data)
+        if isinstance(metadata := data.get("metadata"), dict):
+            changed |= _restore_metadata(metadata)
+            template = metadata.get("style_profile")
+            if isinstance(template, dict) and template.get("profile_name") in {
+                "personal",
+                "extracted",
+            }:
+                # Preserve the appearance of the frozen drawing, not a reusable preset.
+                metadata["style_profile"] = {
+                    "profile_name": "archived",
+                    **{
+                        k: template[k]
+                        for k in (
+                            "wiring_style",
+                            "use_module_boxes",
+                            "show_designator",
+                            "show_value",
+                        )
+                        if k in template
+                    },
+                }
+                metadata.pop("bom_recommendations", None)
+                changed = True
+        if changed:
+            files[path] = json.dumps(data, ensure_ascii=False).encode()
+
+
 def _restore_revision(session, rev, assistant, meta):
     folder = session if rev == 1 else session / f"rev_{rev}"
     trace = _read_json(folder / "workflow_trace.json")
+    legacy = _restore_metadata(trace)
     traces = [AgentStepTrace.model_validate(step).model_dump() for step in trace["traces"]]
     report = _read_json(folder / "critic_report.json")
     if report:
         report = CriticReport.model_validate(report).model_dump()
     info = trace.get("provider_info", {})
-    links, files = preview_links(
-        folder, PREVIEW_NAMES, folder.relative_to(session.parent).as_posix()
-    )
+    # A raw historical trace may still contain removed routing data. Leave it on disk.
+    names = [name for name in PREVIEW_NAMES if not legacy or name != "workflow_trace.json"]
+    links, files = preview_links(folder, names, folder.relative_to(session.parent).as_posix())
     artifacts = {p.stem: str(p) for p in files.values()}
     if published_file(folder / "design_snapshot.json"):
         artifacts["design_snapshot"] = str(folder / "design_snapshot.json")
@@ -387,6 +463,8 @@ def recent_runs(root):
             latest = meta.get("latest_revision", 1)
             turns = meta.get("turn_count", 1)
             messages = _read_json(folder / "chat_history.json").get("messages", [])[: 2 * turns]
+            for message in messages:
+                _restore_metadata(message)
             assistants = {
                 m["revision"]: m
                 for m in messages
@@ -442,6 +520,8 @@ def recent_runs(root):
             summary.update(
                 {k: meta[k] for k in summary if k in meta and k not in {"title", "wish_text"}}
             )
+            if summary["style_preset"] not in available_profiles():
+                summary["style_preset"] = "modular_netlabel"
             summary.update(id=folder.name, ok=data["ok"], latest_revision=latest)
             if not messages:
                 answer = delivery_summary(data, title, summary["components"], 1)

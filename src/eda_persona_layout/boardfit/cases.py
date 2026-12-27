@@ -22,6 +22,10 @@ def _require(ok, reason):
 
 
 def example(studio, case, *, model=False):
+    if case == "B5":
+        from .b5_replay import exercise as run_exchange
+
+        return run_exchange(studio)
     if case == "B3":
         from .b3_examples import exercise
 
@@ -124,8 +128,8 @@ def example_folder(output):
 
 def run_cases(output, case="all", model=None, on_case=None):
     selected = ("B", "B2", "A", "C") if case.lower() == "all" else (case.upper(),)
-    if set(selected) - {"A", "B", "B2", "B3", "C"}:
-        raise ValueError("案例可选 A、B、B2、B3、C 或 all")
+    if set(selected) - {"A", "B", "B2", "B3", "B5", "C"}:
+        raise ValueError("案例可选 A、B、B2、B3、B5、C 或 all")
     root = example_folder(output)
     results = {}
     for key in selected:

@@ -121,6 +121,11 @@ def compare_pattern(design, ref, pattern, identity):
         problems.append(f"{ref} 原生封装原点与本体中心不重合，需核对局部坐标")
     if part.lcsc_part or ref in source.index.get("metadata", {}).get("nativeParts", {}):
         problems.append(f"{ref} 原生供应商器件需重新核对器件库，已停止自动换料")
+    if getattr(pattern, "family", None):
+        from .anchored_port import compare_anchors
+
+        checks, defects = compare_anchors(design, ref, pattern, identity)
+        return checks, problems + defects
     symbols = _symbol_pins(design, ref, identity["SCH_PAGE"]["symbol"])
     net_map = {
         pin: n.net_name for n in design.nets for designator, pin in n.nodes if designator == ref
@@ -219,9 +224,22 @@ class Exchange:
     model: str
     height_mm: float
     unmarked: bool = False
+    anchored_pattern: object | None = None
 
     def check_source(self, design):
+        from .anchored_port import PACKAGE
+
         info = read_identity(design, self.ref)
+        part = design.get_component(self.ref)
+        native = design._eprj3_source.index.get("metadata", {}).get("nativeParts", {})
+        if part.lcsc_part or self.ref in native:
+            raise ValueError(f"{self.ref} 原生供应商器件不能使用合成换料")
+        if part.package == PACKAGE or self.anchored_pattern is not None:
+            if not self.anchored_pattern or part.package != PACKAGE:
+                raise ValueError(f"{self.ref} 固定脚封装缺少独立的合成夹具复核")
+            _, problems = compare_pattern(design, self.ref, self.anchored_pattern, info)
+            if problems:
+                raise ValueError(" / ".join(problems))
         if any(row["locked"] for row in info.values()):
             raise ValueError(f"{self.ref} 工程硬锁，禁止换型或移动")
         v = info["PCB"]

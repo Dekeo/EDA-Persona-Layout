@@ -1,1 +1,1 @@
-"""Schematic style extraction and deterministic restyling."""
+"""Deterministic schematic layout and connectivity checks."""

@@ -322,7 +322,13 @@ def test_local_server(manager, profile, tmp_path, monkeypatch):
                         json={"wish_text": "555呼吸灯", "provider": source},
                         timeout=120,
                     ).json()
-                    assert r["ok"] and len(r["traces"]) >= 5 and r["metrics"]["overall_score"] > 0
+                    assert r["ok"] and r["metrics"]["overall_score"] > 0
+                    assert {t["agent"] for t in r["traces"]} == {
+                        "Architect",
+                        "Schematic",
+                        "Placement",
+                        "Critic",
+                    }
                     assert set(r["critic_report"]["summary_by_severity"]) == {
                         "P0",
                         "P1",

@@ -46,14 +46,6 @@ from .extensions import plugins, skills
 from .firmware.workflow import firmware_check
 from .llm.provider import BUILTIN_PROVIDERS, ProviderConfig, UnifiedLLMClient, resolve_provider
 from .llm.store import ProviderStoreManager
-from .persona.profile import (
-    available_profiles,
-    get_profile,
-    load_profile_safe,
-    save_profile,
-)
-from .persona.profiler import StyleProfiler
-from .persona.schematic_restyler import restyle_project
 from .placement.constraints import EnclosureProfile
 from .placement.enclosure_handoff import (
     build_enclosure_spec,
@@ -344,7 +336,7 @@ def eval_models_command(
     only_vendor: str | None = None,
     only_model: str | None = None,
     case_ids: Annotated[list[str] | None, typer.Option("--case")] = None,
-    markdown_out: Path = Path("benchmarks/MODEL_COMPATIBILITY.md"),
+    markdown_out: Path = Path("benchmarks/BOARDFIT_MODEL_COMPATIBILITY.md"),
     skip_official_validate: bool = False,
 ):
     """Benchmark configured models on the same cases and generate a Chinese report."""
@@ -656,7 +648,7 @@ def desktop(
 @app.command()
 def boardfit(
     case: Annotated[
-        str, typer.Option("--case", help="A / B / B2 / B3 / C / all（原四例）")
+        str, typer.Option("--case", help="A / B / B2 / B3 / B5 / C / all（原四例）")
     ] = "all",
     out: Path | None = None,
     local_model: Annotated[str, typer.Option(help="mock、qwen3-vl:4b 或本机 GGUF 路径")] = "mock",
@@ -675,6 +667,23 @@ def boardfit(
                 f"过孔 {row['via_count']}  未布通 {row['checks']['unrouted_pairs']}"
             )
         console.print(str(Path(run["baseline"]["spec"]).parents[1] / "case.json"), soft_wrap=True)
+        if result["case"] == "B5":
+            evidence = result["evidence"]
+            console.print("十焊盘合成试验 · 真实换型未达成 · 仅在新建副本模拟确认与回滚")
+            console.print("本机需求解释", evidence["advice"]["status"])
+            for group in evidence["groups"].values():
+                proof = group["readback"]
+                heights = proof["installation"]["after"]["fixed_heights"]
+                ref, closest = min(heights.items(), key=lambda item: item[1]["remaining_mm"])
+                console.print(
+                    f"  {group['model']}  {group['outcome']}  位移 {proof['displacement_mm']:.3f} mm  "
+                    f"保留 {len(proof['preserved_nets'])}/{proof['net_count']} 网  "
+                    f"接口最坏余量 {proof['worst_remaining_mm']:.3f} mm  "
+                    f"固定件最小净空 {ref} {closest['remaining_mm']:.3f} mm（标称件高）"
+                )
+            console.print(
+                "独立编辑副本", evidence["groups"]["shift"]["editable"]["project"], soft_wrap=True
+            )
         if result["case"] == "B3":
             console.print("本地合成夹具 · 仅在生成的示例上模拟确认，原工程已复核")
             for group, item in result["evidence"]["groups"].items():
@@ -688,15 +697,68 @@ def boardfit(
         if case.upper() == "B3" and local_model != "mock":
             raise ValueError("B3 命令使用结构化测试夹具。实际图片推理请在工作台点选本机读图")
         with offline_model(local_model) as model:
-            default = "boardfit-b3" if case.upper() == "B3" else "boardfit"
+            default = {"B3": "boardfit-b3", "B5": "boardfit-b5"}.get(case.upper(), "boardfit")
             run_cases(out or Path("outputs") / default / "examples", case, model=model, on_case=log)
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
 
 
+@app.command("boardfit-inspect")
+def boardfit_inspect(
+    file: Annotated[Path | None, typer.Option("--file", help="本机 B5 量测表 JSON")] = None,
+    project: Annotated[Path | None, typer.Option(help="可选，已关闭的独立 .eprj3 工程副本")] = None,
+    shell: Annotated[
+        Path | None, typer.Option(help="配合 --project 读取独立副本的原壳 JSON")
+    ] = None,
+    template: Annotated[
+        bool, typer.Option("--template", help="制表，可选原板副本、原壳和库回执预填")
+    ] = False,
+    ref: Annotated[str | None, typer.Option("--ref", help="制表指定接口位号，默认 J1")] = None,
+    survey: Annotated[Path | None, typer.Option("--survey", help="复核本机筛查回执的目录")] = None,
+    original: Annotated[str | None, typer.Option("--original", help="原件本机目录料号")] = None,
+    candidate: Annotated[str | None, typer.Option("--candidate", help="候选本机目录料号")] = None,
+):
+    """只读比对原件、候选、原板及壳体量测表。不创建写入计划或评审目录。"""
+    from .boardfit.b5_copy_sheet import fill_from_copy
+    from .boardfit.b5_intake import InspectionSheet, blank_sheet, inspect_sheet, load_sheet
+    from .boardfit.b5_library_sheet import seed_sheet
+    from .boardfit.b5_survey_view import load_catalogue
+
+    try:
+        if shell and not project:
+            raise ValueError("--shell 需要同时指定 --project 独立工程副本")
+        if template and not file:
+            if survey and original and candidate:
+                value = seed_sheet(load_catalogue(survey), original, candidate)
+            elif not any((survey, original, candidate)):
+                value = blank_sheet()
+            else:
+                raise ValueError("库回执预填需同时指定 --survey、--original 和 --candidate")
+            if ref is not None:
+                value = InspectionSheet.model_validate({**value, "ref": ref}).model_dump()
+            if project:
+                value = fill_from_copy(value, project, shell)
+        elif file and not (template or original or candidate) and ref is None:
+            value = inspect_sheet(
+                load_sheet(file),
+                project=project,
+                shell=shell,
+                survey=load_catalogue(survey) if survey else None,
+            )
+        else:
+            raise ValueError(
+                "用 --file 核对量测表，或 --template 制表（可选 --ref 位号）。"
+                "可附 --project 工程副本与 --shell 原壳、--survey 目录。"
+                "库回执制表另附 --original 和 --candidate。"
+            )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    typer.echo(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
+
+
 @app.command("boardfit-recheck")
 def boardfit_recheck(review: Path, project: Path | None = None):
-    """只读复算 B3 评审。可通过 --project 指定另存的工程目录或 .eprj3。"""
+    """只读复算 B3 或 B5 评审。可通过 --project 指定另存的工程目录或 .eprj3。"""
     from .boardfit.port_audit import audit_replacement
     from .boardfit.store import ReviewStorageError
 
@@ -714,16 +776,19 @@ def ui(
     host: str = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
     no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
-    case: Annotated[str, typer.Option("--case", help="工作台启动案例 A、B、B2、B3 或 C")] = "",
+    case: Annotated[str, typer.Option("--case", help="工作台启动案例 A、B、B2、B3、B5 或 C")] = "",
     output_root: Path = Path("outputs/ui"),
     local_model: Annotated[str, typer.Option(help="mock、qwen3-vl:4b 或本机 GGUF 路径")] = "mock",
+    b5_survey: Annotated[
+        Path | None, typer.Option("--b5-survey", help="可选的本机 B5 筛查目录")
+    ] = None,
 ):
     """Start BoardFit AI on the local loopback interface."""
     from .llm.local_gguf import offline_model
     from .web.server import create_server
 
-    if case and case.upper() not in {"A", "B", "B2", "B3", "C"}:
-        raise typer.BadParameter("工作台启动案例仅支持 A、B、B2、B3 或 C")
+    if case and case.upper() not in {"A", "B", "B2", "B3", "B5", "C"}:
+        raise typer.BadParameter("工作台启动案例仅支持 A、B、B2、B3、B5 或 C")
     try:
         with (
             offline_model(local_model) as model,
@@ -732,7 +797,9 @@ def ui(
                 port,
                 output_root=output_root,
                 boardfit_model=model,
-                offline_models=os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
+                boardfit_survey=b5_survey,
+                b5_only=case.upper() == "B5",
+                offline_models=case.upper() == "B5" or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
             ) as server,
         ):
             url = f"http://{host}:{server.server_port}/"
@@ -788,8 +855,6 @@ def audit(
 def wish(
     wish_text: str,
     out: Annotated[Path, typer.Option()],
-    profile: Annotated[str, typer.Option()] = "modular_netlabel",
-    ref: Annotated[list[Path] | None, typer.Option("--ref")] = None,
     provider: Annotated[str, typer.Option()] = "mock",
     model: Annotated[str | None, typer.Option()] = None,
     base_url: Annotated[str | None, typer.Option("--base-url")] = None,
@@ -808,8 +873,6 @@ def wish(
         reviewer = UnifiedLLMClient(resolve_provider(critic_provider)) if critic_provider else None
         brief = DesignBrief(
             wish_text=wish_text,
-            style_preset=profile,
-            reference_projects=ref or [],
             include_enclosure=not bare_board,
             enclosure=_enclosure(enclosure),
             allow_dual_side_fallback=allow_dual_side,
@@ -1197,65 +1260,3 @@ def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
     if not result.ok:
         console.print("Check that lceda-pro is on PATH and the EasyEDA Pro client is running.")
         raise typer.Exit(1)
-
-
-@app.command()
-def profile_list() -> None:
-    """List built-in and enabled plugin schematic styles."""
-    table = Table("Profile", "Wiring", "Package", "Description")
-    for name, p in available_profiles().items():
-        table.add_row(
-            Text(name), p.wiring_style, Text(p.preferred_passive_package), Text(p.description)
-        )
-    console.print(table)
-
-
-@app.command()
-def profile_extract(project_dirs: list[Path], out: Annotated[Path, typer.Option()]) -> None:
-    """Infer a style from one or more folder projects."""
-    report = StyleProfiler.extract_from_projects(project_dirs)
-    if not report.source_projects:
-        console.print("；".join(report.warnings), markup=False, style="red")
-        raise typer.Exit(1)
-    save_profile(report.profile, out)
-    console.print(report.stats)
-    for warning in report.warnings:
-        console.print(warning, markup=False, style="yellow")
-    console.print(str(out), markup=False)
-
-
-@app.command()
-def restyle(
-    project_dir: Path,
-    profile: Annotated[str, typer.Option()],
-    out: Annotated[Path, typer.Option()],
-    preserve_net_names: bool = True,
-) -> None:
-    """Write a styled copy and before/after schematic previews."""
-    try:
-        if Path(profile).is_file():
-            style, warnings = load_profile_safe(Path(profile))
-            for warning in warnings:
-                console.print(warning, markup=False, style="yellow")
-        else:
-            style = get_profile(profile)
-        delivery = restyle_project(project_dir, out, style, preserve_net_names=preserve_net_names)
-        for warning in delivery["warnings"]:
-            console.print(warning, markup=False, style="yellow")
-        audit = delivery["audit"]
-        console.print(
-            f"Netlist 100% equivalent · {audit['net_count']} nets · {audit['pin_count']} pins · "
-            f"{audit['verification_source']} · title block intrusions: {len(delivery['title_block_intrusions'])}"
-        )
-        console.print(delivery["project_path"], markup=False)
-    except (ValueError, OSError) as exc:
-        console.print(str(exc), markup=False, style="red")
-        raise typer.Exit(1) from exc
-
-
-@app.command()
-def diff_learn(generated_dir: Path, edited_dir: Path):
-    """Preview candidate preferences without saving any changes."""
-    from .persona.learner import learn_from_edit
-
-    console.print_json(data=learn_from_edit(generated_dir, edited_dir))

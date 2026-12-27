@@ -411,6 +411,7 @@ function describeDraft() {
   $("connector").hidden=$("freeze").hidden=!exchange;
   pressed($("replace"),exchange);
   $("case").value=currentCase;
+  $("b5").hidden=draft.mode!=="reuse";
   $("tip").textContent=tips[currentCase];
   $("w").value=fmt(draft.board.width,4);
   $("h").value=fmt(draft.board.height,4);

@@ -256,7 +256,6 @@ def test_routing_and_workspace(tmp_path, providers, monkeypatch):
             "role_models": {
                 "architect": ref("qwen-main"),
                 "critic": ref("qwen-review"),
-                "style_profiler": ref("style"),
                 "placement": ref("bad-advisor"),
                 "schematic": ref("schematic"),
             },
@@ -280,7 +279,16 @@ def test_routing_and_workspace(tmp_path, providers, monkeypatch):
         assert run["role_models"]["architect"] == "relay / deepseek-backup"
         assert run["critic_report"]["llm_review_notes"] == ["review by qwen-review"]
         by_agent = {t["agent"]: t["details"] for t in run["traces"]}
-        assert by_agent["Style Profiler"]["advisor_note"] == "review by style"
+        assert list(by_agent) == ["Architect", "Schematic", "Placement", "Critic"]
+        assert set(requests) == {
+            "qwen-main",
+            "qwen-timeout",
+            "deepseek-backup",
+            "qwen-review",
+            "schematic",
+            "bad-advisor",
+        }
+        assert run["live_summary"]["total_stages"] == run["live_summary"]["stage_index"] == 4
         assert by_agent["Schematic"]["advisor_note"] == "review by schematic"
         assert "不可用" in by_agent["Placement"]["advisor_note"]
         events = [e for e in run["live_summary"]["events"] if e["type"] == "llm_fallback"]

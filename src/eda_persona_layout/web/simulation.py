@@ -15,6 +15,7 @@ from ..simulation.extract import extract_subcircuit
 from ..simulation.optimizer import SimulationRequest, choices
 from ..simulation.workflow import CURVES, curve_bytes, run_simulation, saved_result
 from .review import ReviewError, next_revision
+from .workspace import migrate_copy_metadata
 
 
 class ApplyRequest(StrictModel):
@@ -68,6 +69,7 @@ def _publish_value(review, base, plan):
     if trace["delivery"].get("mode") == "native":
         trace["delivery"]["mode"] = "value_only"
     files[Path(TRACE)] = json.dumps(trace, ensure_ascii=False).encode()
+    migrate_copy_metadata(files)
     meta = build_revision_meta(context, files)
     files[Path(META_FILE)] = meta.model_dump_json().encode()
     publish_files(review.folder(revision), files)

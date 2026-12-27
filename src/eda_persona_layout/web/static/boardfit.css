@@ -12,6 +12,7 @@ body,h2,h3,p { margin:0 }
 h2,.heading { font-size:15px; font-weight:650; display:block; color:var(--ink); margin:0 }
 a,button.link { color:var(--teal); text-decoration:none }
 a:hover,button.link:hover { text-decoration:underline }
+.b5-entry { display:block; font-weight:600; margin:6px 0 2px; font-size:13px }
 button,input,select,textarea { font:inherit; border:1px solid #beced3; color:inherit; border-radius:6px; background:white; min-width:0 }
 button,select,summary { cursor:pointer }
 input:not([type=checkbox]),textarea,select { padding:7px 9px; width:100%; line-height:1.55 }

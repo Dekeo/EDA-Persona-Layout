@@ -5,7 +5,8 @@ plan can write. The verification path never calls the inverse placement solver.
 """
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from math import hypot
 from pathlib import Path
 
 from ..core.revision_meta import digest, sha256
@@ -15,16 +16,35 @@ from ..eda.port_exchange import Exchange, compare_pattern, read_identity
 from ..eda.saved_pads import Footprints
 from ..mechanical.port import Mouth, Placement, evaluate_port, solve_pose
 from ..placement.local_revision import apply_target_poses, pose, route_candidate
+from .b5_margins import check_center_limit
 from .dimensions import dimensions
 from .panel import rules_for
 from .planner import extract
 from .port_brief import component_wording, explicit_lock, named_models, preview_only, specified_part
 from .port_drawing import CALLOUTS
-from .port_records import OriginalAssignment, PortRecord, inspect_record, port_conditions
+from .port_fit import check_insertion, fit_gaps
+from .port_records import (
+    AnchoredPattern,
+    OriginalAssignment,
+    PortRecord,
+    inspect_record,
+    port_conditions,
+)
 from .source_page import SourcePage
 from .store import StalePlan, guard, local_path
 
 READY = ("direct", "compensated")
+
+
+def _synthetic_source(record):
+    from .b3_examples import DEMO
+    from .b5_examples import DRAWINGS
+
+    drawings = DRAWINGS if isinstance(record.pattern, AnchoredPattern) else DEMO
+    return next(
+        (d for d in drawings.values() if sha256(d.svg().encode()) == record.source.image_sha256),
+        None,
+    )
 
 
 @dataclass
@@ -64,15 +84,14 @@ class SourceBundle:
                     {"path": page.path, "sha256": page.file_hash, "role": key + "-drawing"}
                 )
         elif src.kind == "synthetic":
-            from .b3_examples import DEMO
             from .port_drawing import drawing_pdf
 
-            drawing = next(
-                (d for d in DEMO.values() if sha256(d.svg().encode()) == src.image_sha256), None
-            )
+            drawing = _synthetic_source(rec)
             if not drawing or sha256(drawing_pdf(drawing)) != src.sha256 or src.page != 1:
                 raise StalePlan("合成图纸摘要与演示记录不一致。")
             self.files[key + "-drawing.svg"] = drawing.svg().encode()
+            if isinstance(rec.pattern, AnchoredPattern):
+                self.files[key + "-drawing.pdf"] = drawing_pdf(drawing)
         elif src.kind == "drawing" or src.image_sha256 or src.sha256:
             raise ValueError(f"{src.name} 尚未载入所引原图，请选择对应文件和页码")
         return rec
@@ -100,7 +119,7 @@ def _problems(profile, result, key):
             }
         )
     for feature, data in profile["structure_checks"].items():
-        if not data["count"]:
+        if not data["message"]:
             continue
         source = profile["record"]["source"]
         result["issues"].append(
@@ -143,10 +162,11 @@ def _project(profile, placement, spec, slot, threshold, reference, conditions):
         projection_limit=conditions.get("projection_limit_mm"),
         plug=conditions.get("plug"),
     )
+    check_insertion(result, profile, spec, conditions)
     return _annotate(result, profile)
 
 
-def _scope(draft, ref, text, locked, protected):
+def _scope(draft, ref, text, locked, protected, *, anchored=False):
     design = draft.design
     refs = {p.designator for p in design.components}
     net_names = {n.net_name for n in design.nets}
@@ -159,14 +179,35 @@ def _scope(draft, ref, text, locked, protected):
         or not all(isinstance(n, str) and n.strip() for n in [*locked, *protected])
     ):
         raise ValueError("请提供换型位号、文字要求和有效的锁定清单")
-    wording = component_wording(text, ref)
+    groups = {"接口": [r for r, p in draft.items().items() if p["role"] == "connector"]}
+    if anchored:
+        from .b5_constraints import check_mandatory_traces, check_trace_scope, constraints
+
+        wording, restrictions = constraints(text, ref, refs, net_names)
+        groups.update(
+            {
+                label: [r for r, p in draft.items().items() if p["role"] == role]
+                for label, role in (
+                    ("按键", "button"),
+                    ("指示灯", "led"),
+                    ("安装孔", "mounting_hole"),
+                )
+            }
+        )
+    else:
+        wording = component_wording(text, ref)
+        restrictions = {
+            "preview_only": preview_only(text),
+            "requested_models": named_models(text, ref),
+        }
     intent = extract(
         wording,
         refs,
-        groups={"接口": [r for r, p in draft.items().items() if p["role"] == "connector"]},
+        groups=groups,
         nets=net_names,
     )
-    specified_part(text, ref, refs)
+    if not anchored:
+        specified_part(text, ref, refs)
     if intent.only_move and set(intent.only_move) != {ref}:
         raise ValueError(f"只允许所选 {ref} 换型，文字允许移动的位号不一致")
     if (
@@ -197,6 +238,9 @@ def _scope(draft, ref, text, locked, protected):
         preserve.update(net_names - {resolve(n) for n in intent.only_route})
     if intent.protect_all:
         preserve.update(net_names)
+    if anchored:
+        check_mandatory_traces(text, preserve, net_names - preserve)
+        check_trace_scope(wording, intent, net_names)
     return {
         "intent": intent.model_dump(mode="json"),
         "direct": sorted(direct),
@@ -205,8 +249,7 @@ def _scope(draft, ref, text, locked, protected):
         "file_locked": ref in hard,
         "user_locked": ref in set(locked) | set(intent.locks) | draft.panel_locks
         or explicit_lock(wording, ref),
-        "preview_only": preview_only(text),
-        "requested_models": named_models(text, ref),
+        **restrictions,
     }
 
 
@@ -274,6 +317,33 @@ def _shell_known(draft, ref):
     )
 
 
+def route_exchange(design, trial, *, anchored, pads_for, protected, rules):
+    if anchored:
+        from ..eda.port_retention import keep_route_metadata, routing_view
+
+    result = route_candidate(
+        routing_view(design) if anchored else design,
+        trial,
+        partial=True,
+        pads_for=pads_for,
+        protected=protected,
+        rules=rules,
+    )
+    if anchored:
+        keep_route_metadata(design, trial, result["changed_nets"])
+    return result
+
+
+def _bounded_pose(initial, centered, scope):
+    """Stay on the line toward alignment, never exceeding a literal shift cap."""
+    cap = scope.get("max_shift_mm")
+    dx, dy = centered.x - initial.x, centered.y - initial.y
+    distance = hypot(dx, dy)
+    if cap is None or distance <= cap:
+        return centered
+    return replace(initial, x=initial.x + dx * cap / distance, y=initial.y + dy * cap / distance)
+
+
 def assess(
     draft,
     bundle,
@@ -285,6 +355,7 @@ def assess(
     protected=(),
     tolerance=0.1,
     original_assignment=None,
+    comparison_only=False,
 ):
     """Return all findings, including negative margins. A failed assessment has no plan ID."""
     from .verification import geometry, verify_saved_design
@@ -298,16 +369,19 @@ def assess(
     ):
         raise ValueError("请明确确认换型范围，中心阈值需大于 0 且不超过 1 mm")
     design, spec = draft.design, draft.spec
-    scope = _scope(draft, ref, text, locked, protected)
+    old, new = (bundle.records[k] for k in ("old", "new"))
+    anchored = any(isinstance(p.pattern, AnchoredPattern) for p in (old, new))
+    if anchored:
+        check_center_limit(tolerance)
+    scope = _scope(draft, ref, text, locked, protected, anchored=anchored)
     slot = _slot(spec, ref)
     part = design.get_component(ref)
     initial = Placement.on_board(part, design.board)
-    old, new = (bundle.records[k] for k in ("old", "new"))
     conditions = port_conditions(draft.original_fields or {}).get(ref, {})
     result = {
         "ref": ref,
         "threshold_mm": tolerance,
-        "approved_scope": approve_scope,
+        "approved_scope": approve_scope and not comparison_only,
         "old": inspect_record(old),
         "new": inspect_record(new),
         "scope": scope,
@@ -345,14 +419,34 @@ def assess(
             }
         )
 
-    if not approve_scope:
+    if not approve_scope and not comparison_only:
         problem(f"请先确认仅允许 {ref} 换型及必要直连布线", "scope", kind="review")
+    fixture_pair = False
+    if anchored:
+        from .b5_examples import is_fixture_record
+
+        fixture_pair = (
+            ref == "J1"
+            and design.project_name == "BoardFit-Synthetic-10"
+            and all(is_fixture_record(p) for p in (old, new))
+        )
+        result["anchored"] = True
+        result["synthetic_fixture"] = fixture_pair
+        if fixture_pair:
+            from .b5_installation import draft_gaps
+
+            for gap in draft_gaps(draft):
+                problem(gap, "shell", key="old", kind="review")
+        for gap in fit_gaps(conditions):
+            problem("插接依据待核对 · " + gap, "shell", kind="review")
     if not _shell_known(draft, ref):
         problem(
             "原壳侧孔、板厚、支柱、壁厚或装配余量依据不全，请补全原壳 JSON", "shell", kind="review"
         )
     if new.model and new.model == old.model:
         problem("请指定与原件不同的替换型号", "model", kind="review")
+    if new.model.casefold() in {name.casefold() for name in scope.get("excluded_models", ())}:
+        problem(f"文字明确排除了 {new.model}，请选择其他型号", "model", key="new")
     for code in scope["requested_models"]:
         if code.casefold() != new.model.casefold():
             problem(
@@ -369,22 +463,23 @@ def assess(
         _problems(result[key], result, key)
         record = bundle.records[key]
         if record.source.kind == "synthetic":
-            from .b3_examples import DEMO
-
-            source = next(
-                (
-                    row
-                    for row in DEMO.values()
-                    if sha256(row.svg().encode()) == record.source.image_sha256
-                ),
-                None,
-            )
+            source = _synthetic_source(record)
             if not source or source.model != record.drawing_model or record.unit != "mm":
                 problem("合成图号或标注单位与核对记录不符", "model", key=key, kind="review")
     try:
         verify_saved_design(design)
         identity = read_identity(design, ref)
         result["identity"] = identity
+        if anchored and fixture_pair:
+            from ..eda.port_retention import check_source_index
+            from .b5_installation import installation
+
+            check_source_index(design, ref)
+            fit = installation(design, spec, ref, conditions=conditions, threshold_mm=tolerance)
+            for reason in fit["issues"]:
+                problem(reason, "shell", key="old")
+            for reason in fit["pending"]:
+                problem(reason, "shell", key="old", kind="review")
         if any(i["locked"] for i in identity.values()) and not scope["file_locked"]:
             problem(f"{ref} 的原理图或属性存在工程硬锁", "scope")
         prior = identity["PCB"]["manufacturer_part"] or identity["PCB"]["value"]
@@ -441,7 +536,7 @@ def assess(
                         name,
                         key=key,
                     )
-    except ValueError as exc:
+    except (ValueError, KeyError, AttributeError, TypeError) as exc:
         problem(str(exc))
     if not result["issues"] and all(len(result[k]["mm"]) == len(CALLOUTS) for k in ("old", "new")):
         states = result["states"]
@@ -463,12 +558,23 @@ def assess(
             direct = _project(replacement, initial, spec, slot, tolerance, reference, conditions)
             states["direct"] = direct
             mouth = Mouth.from_mm(replacement["mm"])
-            corrected = solve_pose(slot, spec.board_size_mm, initial, mouth)
+            centered = solve_pose(slot, spec.board_size_mm, initial, mouth)
+            corrected = _bounded_pose(initial, centered, scope)
+            if corrected != centered:
+                states["centered"] = _project(
+                    replacement, centered, spec, slot, tolerance, reference, conditions
+                )
             final = _project(replacement, corrected, spec, slot, tolerance, reference, conditions)
             states["compensated"] = final
             selected = initial if direct["ok"] else corrected
             result["selected"] = "direct" if direct["ok"] else "compensated"
             if not direct["ok"]:
+                if not final["ok"] and "centered" in states and states["centered"]["ok"]:
+                    problem(
+                        f"位移上限 {scope['max_shift_mm']:g} mm 内无法满足冻结的开孔和公差，"
+                        "请改看其他型号。",
+                        "scope",
+                    )
                 for issue in final["conflicts"]:
                     problem(
                         issue["message"],
@@ -510,14 +616,24 @@ def assess(
                 if errors:
                     problem(" / ".join(dict.fromkeys(errors)), "scope")
                 if not result["issues"]:
-                    route = route_candidate(
-                        design,
-                        trial,
-                        partial=True,
-                        pads_for=Footprints.read(design),
-                        protected=scope["protected"],
-                        rules=rules,
-                    )
+                    try:
+                        route = route_exchange(
+                            design,
+                            trial,
+                            anchored=anchored,
+                            pads_for=Footprints.read(design),
+                            protected=scope["protected"],
+                            rules=rules,
+                        )
+                    except ValueError:
+                        if fixture_pair:
+                            from .b5_impact import describe_frozen, frozen_copper
+
+                            if proof := frozen_copper(design, trial, ref, scope["protected"]):
+                                result["frozen_copper"] = proof
+                                for finding in describe_frozen(proof):
+                                    problem(field="copper", **finding)
+                        raise
                     result["routing_preview"] = {
                         k: route[k]
                         for k in (
@@ -528,13 +644,33 @@ def assess(
                             "via_count",
                         )
                     }
-                    if scope["preview_only"]:
+                    if anchored and fixture_pair:
+                        from ..eda.eprj3 import Eprj3IO
+                        from .b5_impact import contact_review, copper_witnesses, pending_evidence
+
+                        proof = copper_witnesses(
+                            trial,
+                            Eprj3IO.read_copper(design),
+                            trial.metadata["routing"],
+                            ref,
+                            route["changed_nets"],
+                        )
+                        result["contact_review"] = contact_review(proof)
+                        for issue in pending_evidence(proof):
+                            problem(issue, "copper", kind="review")
+                    if anchored and not fixture_pair:
+                        problem(
+                            "固定脚换型限隔离合成夹具。导入资料只读，原生器件关联需人工复验。",
+                            "scope",
+                            kind="review",
+                        )
+                    elif scope["preview_only"]:
                         problem(
                             "文字限定本次仅评估，未授权生成。若要另存副本，请关闭核对窗口，更新文字后重新预览。",
                             "scope",
                             kind="review",
                         )
-                    else:
+                    elif not result["issues"]:
                         result["outcome"] = result["selected"]
         except ValueError as exc:
             problem(str(exc), "scope")
@@ -580,7 +716,11 @@ def preview(draft, assessment, text, routing_rules):
                 if (assessment.get("plug") or {}).get("plug_clearance_verified")
                 else "插头包络待复核，"
             )
-            + "有效插深、未给出的制造及壳体公差、STEP 和实物试装待复核",
+            + (
+                "已核对合成插深及包胶止挡，实际壳体、三维模型及实物试装待复核"
+                if assessment.get("anchored") and assessment["outcome"] in READY
+                else "有效插深、未给出的制造及壳体公差、STEP 和实物试装待复核"
+            ),
         ],
         "locks": locks,
         "protected_nets": scope["protected"],
@@ -607,6 +747,26 @@ def preview(draft, assessment, text, routing_rules):
     }
 
 
+def _fixture_pattern(assessment):
+    """Derive the exchange family from the signed-off records, not just UI flags."""
+    pair = [PortRecord.model_validate(assessment[key]["record"]) for key in ("old", "new")]
+    if any(isinstance(record.pattern, AnchoredPattern) for record in pair) or assessment.get(
+        "anchored"
+    ):
+        from .b5_examples import is_fixture_record
+
+        if (
+            assessment.get("anchored") is not True
+            or assessment.get("synthetic_fixture") is not True
+            or assessment["ref"] != "J1"
+            or not all(is_fixture_record(record) for record in pair)
+        ):
+            raise ValueError("固定脚换型仅限已核对的隔离合成夹具")
+        check_center_limit(assessment.get("threshold_mm"))
+        return pair[1].pattern
+    return None
+
+
 def exchange_for(assessment):
     if (
         assessment["outcome"] not in READY
@@ -620,6 +780,7 @@ def exchange_for(assessment):
         assessment["new"]["record"]["model"],
         assessment["new"]["mm"]["body_z"],
         unmarked=_unmarked(assessment),
+        anchored_pattern=_fixture_pattern(assessment),
     )
 
 
@@ -642,7 +803,7 @@ def plug_for(assessment):
     return {assessment["ref"]: plug} if plug else {}
 
 
-def verify_exchange(original, actual, spec, assessment):
+def verify_exchange(original, actual, spec, assessment, *, zones=()):
     """Independent readback. No use of original/direct/solved state snapshots or target XY."""
     if digest(spec.model_dump()) != assessment["shell_digest"]:
         raise StalePlan("原壳开孔或高度基准与计划不一致。")
@@ -656,7 +817,7 @@ def verify_exchange(original, actual, spec, assessment):
     for key in ("old", "new"):
         record = PortRecord.model_validate(assessment[key]["record"])
         review = inspect_record(record)
-        if review["issues"] or any(s["count"] for s in review["structure_checks"].values()):
+        if review["issues"] or any(s["message"] for s in review["structure_checks"].values()):
             raise ValueError("冻结尺寸未通过重新核对")
         profiles.append(review)
     old, new = profiles
@@ -668,9 +829,25 @@ def verify_exchange(original, actual, spec, assessment):
         new["record"]["model"],
         new["mm"]["body_z"],
         unmarked=_unmarked(assessment),
+        anchored_pattern=_fixture_pattern(assessment),
     )
     before = exchange.check_source(original)
     after = exchange.check_saved(actual)
+    library_blocks = {}
+    if assessment.get("anchored"):
+        for document in ("SCH_PAGE", "PCB"):
+            left, right = (d._eprj3_source.docs[document][:-1] for d in (original, actual))
+            if [b._original for b in left] != [b._original for b in right]:
+                raise ValueError(f"{document} 前置库块未原样保留")
+            library_blocks[document] = {
+                "count": len(left),
+                "sha256": sha256("".join(b._original for b in right).encode()),
+            }
+        _, defects = compare_pattern(
+            original, ref, PortRecord.model_validate(old["record"]).pattern, before
+        )
+        if defects:
+            raise ValueError("原板封装复核失败 · " + " / ".join(defects))
     for key in ("SCH_PAGE", "PCB"):
         for name in ("footprint", "device", "symbol", "unique_id", "locked"):
             if before[key][name] != after[key][name]:
@@ -684,6 +861,12 @@ def verify_exchange(original, actual, spec, assessment):
     source = original.get_component(ref)
     if location.pcb_rotation != source.pcb_rotation or location.layer != source.layer:
         raise ValueError(f"{ref} 朝向或板面发生变化")
+    cap = assessment.get("scope", {}).get("max_shift_mm")
+    travel = round(
+        hypot(location.pcb_pos.x - source.pcb_pos.x, location.pcb_pos.y - source.pcb_pos.y), 8
+    )
+    if cap is not None and (type(cap) not in (int, float) or not 0 <= travel <= cap):
+        raise ValueError(f"{ref} 回读位移 {travel:g} mm 超出确认的位移上限 {cap} mm")
     if any(
         original.get_component(c.designator) != c for c in actual.components if c.designator != ref
     ):
@@ -711,15 +894,36 @@ def verify_exchange(original, actual, spec, assessment):
     if not prior["ok"] or not computed["ok"]:
         reasons = " / ".join(p["message"] for p in prior["conflicts"] + computed["conflicts"])
         raise ValueError(f"{ref} 回读插口复算不符 · " + reasons)
+    retention = {}
+    mounts = {}
+    if assessment.get("anchored"):
+        from ..eda.port_retention import check_retained
+        from .b5_installation import compare_installations
+
+        expected = rules_for(original, spec, zones).enclosure.model_dump(mode="json")
+        retention = check_retained(original, actual, ref, assessment["scope"]["allowed"], expected)
+        mounts = compare_installations(
+            original,
+            actual,
+            spec,
+            ref,
+            before=prior,
+            after=computed,
+            conditions=conditions,
+            threshold_mm=limit,
+        )
     return {
         "ref": ref,
         "identity": after,
+        **({"library_blocks": library_blocks, "retention": retention} if library_blocks else {}),
+        **({"installation": mounts} if mounts else {}),
         "prior_identity": before,
         "conditions": conditions,
         "original_assignment": assessment.get("original_assignment"),
         "pads": comparisons,
         "original": prior,
         "measured": computed,
+        **({"travel_mm": travel, "max_shift_mm": cap} if cap is not None else {}),
         "model": exchange.model,
         "passed": True,
         "shell_digest": assessment["shell_digest"],

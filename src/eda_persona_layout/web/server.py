@@ -50,18 +50,7 @@ from ..llm.provider import (
 from ..llm.settings import AppSettings, AppSettingsManager, ModelRef, resolve_model_config
 from ..llm.store import ProviderStoreManager
 from ..manufacturing.workflow import delivery_view, download_bytes, run_delivery
-from ..persona.learner import apply_learning, learn_from_edit, undo_learning
-from ..persona.profile import (
-    STYLE_LOCK,
-    PersonalStyle,
-    available_profiles,
-    edit_personal,
-    get_profile,
-    load_personal,
-    save_personal,
-)
-from ..persona.profiler import extract_personal
-from ..persona.schematic_restyler import restyle_project
+from ..persona.profile import available_profiles
 from ..simulation.optimizer import SimulationRequest
 from ..simulation.workflow import (
     artifact,
@@ -76,6 +65,7 @@ from .progress import live_summary, track_progress
 from .review import ReviewError, ReviewSession, next_revision
 from .simulation import apply_simulation
 from .workspace import (
+    RETIRED_INPUTS,
     SessionEdit,
     _restore_revision,
     cached_revision_diff,
@@ -95,7 +85,25 @@ from .workspace import (
 
 STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
+B5_ASSETS = {
+    "/b5.css": ("b5.css", "text/css"),
+    "/b5.js": ("b5.js", "text/javascript"),
+    "/b5_draw.js": ("b5_draw.js", "text/javascript"),
+    "/b5_lands.js": ("b5_lands.js", "text/javascript"),
+    "/b5_editor.js": ("b5_editor.js", "text/javascript"),
+    "/b5_registration.js": ("b5_registration.js", "text/javascript"),
+    "/b5_shortlist.js": ("b5_shortlist.js", "text/javascript"),
+    "/b5_real.js": ("b5_real.js", "text/javascript"),
+    "/b5_trial.js": ("b5_trial.js", "text/javascript"),
+    "/b5_reading.js": ("b5_reading.js", "text/javascript"),
+    "/b5_travel.js": ("b5_travel.js", "text/javascript"),
+    "/b5_mount.js": ("b5_mount.js", "text/javascript"),
+    "/b5_protection.js": ("b5_protection.js", "text/javascript"),
+    "/b5_compare.js": ("b5_compare.js", "text/javascript"),
+    "/b5_optics.js": ("b5_optics.js", "text/javascript"),
+}
 ASSETS = {
+    **B5_ASSETS,
     "/": ("index.html", "text/html"),
     "/entry.js": ("entry.js", "text/javascript"),
     "/boardfit.js": ("boardfit.js", "text/javascript"),
@@ -192,51 +200,6 @@ def ask_design(client, design, revision, history, question, on_event):
     }
 
 
-def _personal(body):
-    use = body.get("use_personal_style", False)
-    if not isinstance(use, bool):
-        raise TypeError("use_personal_style 必须是布尔值")
-    if not use:
-        return None
-    refs = body.get("reference_projects")
-    style = extract_personal(refs) if refs else load_personal()
-    return style.effective(body.get("once"))
-
-
-def _style_request(method, path, body, *, default_restyle_dir=None, bridge=None):
-    if method == "PUT" and path == "/api/style/personal":
-        return edit_personal(body["preferences"]).payload()
-    if method != "POST":
-        raise ValueError("无效操作")
-    if path == "/api/style/reset":
-        return save_personal(PersonalStyle()).payload()
-    if path == "/api/style/extract":
-        style = extract_personal(body["project_paths"])
-        if body.get("save") is True:
-            with STYLE_LOCK:
-                style.history = load_personal().history
-                save_personal(style)
-        return style.payload()
-    if path == "/api/restyle":
-        profile = _personal(body) or get_profile(body.get("style_preset", "modular_netlabel"))
-        preserve = body.get("preserve_net_names", True)
-        out_dir = (body.get("output_dir") or "").strip() or (
-            str(default_restyle_dir) if default_restyle_dir else ""
-        )
-        if not isinstance(preserve, bool) or not out_dir or not body.get("source_path"):
-            raise ValueError("请检查输入、输出路径及保留网名开关")
-        return restyle_project(
-            body["source_path"], out_dir, profile, preserve_net_names=preserve, bridge=bridge
-        )
-    if path == "/api/style/learn-from-edit":
-        return learn_from_edit(body["generated_dir"], body["edited_dir"])
-    if path == "/api/style/learn-apply":
-        return apply_learning(body["candidates"])
-    if path == "/api/style/learn-undo":
-        return undo_learning()
-    raise ValueError("未知风格接口")
-
-
 def extension_request(method, path, body):
     if method == "GET":
         if path == "/api/extensions/plugins":
@@ -327,7 +290,9 @@ def create_server(
     pick_directory=None,
     client_factory=UnifiedLLMClient,
     boardfit_model=None,
+    boardfit_survey=None,
     offline_models=False,
+    b5_only=False,
 ):
     if host not in {"localhost", "127.0.0.1"}:
         raise ValueError("Use a loopback host (127.0.0.1 or localhost)")
@@ -336,7 +301,7 @@ def create_server(
         manager.config_path.with_name("settings.json")
     )
     root = output_path(output_root)
-    panel_workspace = PanelWorkspace(root / "boardfit", boardfit_model)
+    panel_workspace = PanelWorkspace(root / "boardfit", boardfit_model, survey=boardfit_survey)
     cases_dir = resolve_cases_dir(cases_dir)
     previews = {}
     projects = {}
@@ -433,6 +398,28 @@ def create_server(
 
     def workflow_for(body, mode, settings):
         cfg = selected_model(body, mode, settings)
+        allowed = {
+            "wish_text",
+            "message",
+            "run_id",
+            "chat_mode",
+            "include_enclosure",
+            "provider",
+            "model_mode",
+            "profile",
+            "model",
+            "reasoning_effort",
+            "style_preset",
+            "progress_id",
+            "output_root",
+            "require_acceptance",
+            "base_rev",
+            "base_hash",
+            "change_plan",
+            "other_parts_policy",
+        }
+        if body.keys() - allowed:
+            raise ReviewError("invalid_fields", "设计请求包含不支持的字段", 400)
         role_refs = settings.role_models if mode == "role_routing" else None
         effort = body.get("reasoning_effort", settings.reasoning_effort)
 
@@ -448,7 +435,7 @@ def create_server(
 
         advisors = {}
         if role_refs:
-            for role in ("style_profiler", "schematic", "placement"):
+            for role in ("schematic", "placement"):
                 if advisor := getattr(role_refs, role):
                     advisors[role] = client(advisor)
         return HardwareWorkflowOrchestrator(
@@ -563,6 +550,25 @@ def create_server(
                 # Navigation or shutdown can close a tab while a background job finishes.
                 self.close_connection = True
 
+        def reject_unread(self, status, message):
+            # An early close with a body in flight can reset the TCP stream on
+            # Windows before the browser sees the error. Reply first. Discard
+            # only a bounded amount, never parse the refused body or wait for
+            # a slow sender indefinitely. This connection will not be reused.
+            self.close_connection = True
+            self.send_data({"error": message}, status=status)
+            try:
+                remaining = min(int(self.headers.get("Content-Length", 0)), 3 * 1024**2)
+                end = time.monotonic() + 0.75
+                if remaining > 0:
+                    self.connection.settimeout(0.2)
+                while remaining > 0 and time.monotonic() < end:
+                    if not (block := self.rfile.read1(min(65536, remaining))):
+                        break
+                    remaining -= len(block)
+            except (OSError, ValueError):
+                return
+
         def dispatch(self):
             authority = self.headers.get("Host", "")
             allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
@@ -572,9 +578,16 @@ def create_server(
                 authority not in allowed
                 or self.headers.get("Origin", f"http://{authority}") != f"http://{authority}"
             ):
-                return self.send_data({"error": "仅允许本机同源请求"}, status=403)
+                return self.reject_unread(403, "仅允许本机同源请求")
             try:
                 url = urlsplit(self.path)
+                if b5_only and not (
+                    self.command == "GET"
+                    and (url.path in {"/", "/favicon.ico"} or url.path in B5_ASSETS)
+                    or self.command == "POST"
+                    and url.path.startswith("/api/boardfit/b5-")
+                ):
+                    return self.reject_unread(404, "此本地进程只提供 B5 换型工作台")
                 if self.command == "GET":
                     if url.path.startswith("/api/runs/") and url.path.endswith(
                         ("/firmware", "/simulation", "/delivery-check")
@@ -589,17 +602,22 @@ def create_server(
                 body = {}
                 if self.command in {"POST", "PATCH", "PUT"}:
                     size = int(self.headers.get("Content-Length", 0))
-                    limit = 22 * 1024**2 if url.path == "/api/boardfit/b3-file" else 256 * 1024
+                    limit = {
+                        "/api/boardfit/b3-file": 22 * 1024**2,
+                        "/api/boardfit/b5-inspect": 2 * 1024**2,
+                    }.get(url.path, 256 * 1024)
                     if not 0 <= size <= limit:
-                        return self.send_data({"error": "请求过大"}, status=413)
+                        return self.reject_unread(413, "请求过大")
                     if size and self.headers.get_content_type() != "application/json":
-                        return self.send_data({"error": "需要 JSON 请求"}, status=415)
+                        return self.reject_unread(415, "需要 JSON 请求")
                     body = json.loads(
                         self.rfile.read(size) or b"{}",
                         parse_float=Decimal if url.path.endswith("/delivery-check/run") else float,
                     )
                     if not isinstance(body, dict):
                         raise ValueError
+                if url.path.startswith("/api/runs/") and not RETIRED_INPUTS.isdisjoint(body):
+                    raise ReviewError("invalid_fields", "设计请求包含不支持的字段", 400)
                 return self.mutate(url.path, body, parse_qs(url.query, keep_blank_values=True))
             except ReviewError as exc:
                 return self.send_data(
@@ -608,7 +626,9 @@ def create_server(
             except RevisionError as exc:
                 return self.send_data({"code": exc.code, "error": str(exc)}, status=400)
             except (ValidationError, ValueError, TypeError, KeyError):
-                return self.send_data({"error": "请求无效，请检查配置、风格或案例选择"}, status=400)
+                return self.send_data(
+                    {"error": "请求无效，请检查配置、排版模板或案例选择"}, status=400
+                )
             except OSError:
                 return self.send_data({"error": "本机文件读写失败"}, status=500)
 
@@ -663,14 +683,16 @@ def create_server(
                 )
 
         def get(self, path, query):
+            if path == "/" and (
+                b5_only or "classic" not in query and query.get("case", [""])[0].upper() == "B5"
+            ):
+                return self.send_data((STATIC / "b5.html").read_bytes(), "text/html")
             if path == "/api/extensions/plugins/template":
                 return self.send_data(
                     plugins.example_archive(), "application/zip", filename="bench-demo.zip"
                 )
             if path.startswith("/api/extensions/"):
                 return self.extensions(path, {})
-            if path == "/api/style/personal":
-                return self.send_data(load_personal().payload())
             if path == "/favicon.ico":
                 return self.send_data(b"", "image/x-icon", status=204)
             if path in ASSETS:
@@ -873,50 +895,6 @@ def create_server(
                 except (OSError, ValueError) as exc:
                     return self.send_data({"error": f"客户端模式切换失败：{exc}"}, status=502)
                 return self.send_data({"ok": True, "mode": mode})
-            if path.startswith("/api/style/") or path == "/api/restyle":
-                try:
-                    token = uuid4().hex[:12]
-                    settings = settings_manager.load()
-                    default_dir = (
-                        output_directory(settings.output_root, root, require_writable=True)
-                        / "restyle"
-                        / token
-                        if path == "/api/restyle"
-                        else None
-                    )
-                    restyle_bridge = None
-                    if (
-                        path == "/api/restyle"
-                        and os.getenv("EDA_PERSONA_OFFLINE_ONLY") != "1"
-                        and (exe := resolve_lceda(settings))
-                    ):
-                        restyle_bridge = LcedaCliBridge(exe, dry_run=False)
-                    payload = _style_request(
-                        self.command,
-                        path,
-                        body,
-                        default_restyle_dir=default_dir,
-                        bridge=restyle_bridge,
-                    )
-                    if path == "/api/restyle":
-                        project = Path(payload["project_path"]).parent
-                        payload["project_dir"] = str(project)
-                        with lock:
-                            projects[("restyle-" + token, 1)] = project_download(
-                                project, project.parent
-                            )
-                            for field, url_field in (
-                                ("before_svg", "before_svg_url"),
-                                ("after_svg", "after_svg_url"),
-                            ):
-                                svg = Path(payload[field])
-                                if published_file(svg):
-                                    key = f"restyle/{token}/{svg.name}"
-                                    previews[key] = svg
-                                    payload[url_field] = "/api/artifact?path=" + quote(key)
-                    return self.send_data(payload)
-                except ValueError as exc:
-                    return self.send_data({"error": str(exc)}, status=400)
             if self.command == "POST" and path == "/api/chat":
                 rid = body.get("run_id")
                 if not isinstance(rid, str) or not rid or "/" in rid or "%" in rid:
@@ -1459,14 +1437,13 @@ def create_server(
                     "profile": previous_model["profile"],
                     "model": previous_model["model"],
                 }
-            workflow = workflow_for(body, source, settings)
-            cfg = workflow.primary_client.config
             style = body.get("style_preset", prior.get("style_preset") or "modular_netlabel")
-            personal = _personal(body)
             if style not in available_profiles():
                 if not entry or "style_preset" in body:
-                    raise ValueError("Unknown style")
+                    raise ValueError("Unknown schematic template")
                 style = "modular_netlabel"
+            workflow = workflow_for(body, source, settings)
+            cfg = workflow.primary_client.config
             message = body.get("message" if entry else "wish_text")
             if mode == "revise" and message is None and isinstance(body.get("change_plan"), dict):
                 message = body["change_plan"].get("instruction")
@@ -1547,7 +1524,6 @@ def create_server(
                         change_plan=plan,
                         include_enclosure=include_enclosure,
                         style_preset=style,
-                        personal_style=personal,
                         max_repair_rounds=settings.max_repair_rounds,
                     )
                     if current is not None:
@@ -1588,7 +1564,6 @@ def create_server(
                     )
                     details.update(
                         style_preset=style,
-                        use_personal_style=personal is not None,
                         model=result.provider_info["model"],
                         vendor=result.provider_info["vendor"],
                         provider=source,

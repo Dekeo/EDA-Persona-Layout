@@ -149,11 +149,15 @@ def test_standard_suite_offline(tmp_path):
     for r in report.results:
         assert r.passed and r.official_validate_ok is None and r.duration_ms > 0
         assert r.artifacts and all(Path(path).is_file() for path in r.artifacts.values())
-    style = report.results[1]
-    assert style.metrics["recognized"] and style.metrics["equivalent"]
+    panel = report.results[1]
+    assert panel.case_id == "case02_panel_ring"
+    assert panel.metrics["windows"] == 8 and panel.metrics["max_offset_mm"] <= 0.1
+    assert panel.metrics["equivalent"] and not panel.metrics["unrouted_pairs"]
     assert report.results[2].metrics["reduction_pct"] >= 25
     assert report.results[3].metrics["blocked_exit_code"] == 2
-    assert report.results[4].metrics["fallback_fields"]
+    conflict = report.results[4]
+    assert conflict.case_id == "edge02_opening_rollback"
+    assert all(conflict.metrics[k] for k in ("intercepted", "accepted", "restored"))
     assert report.results[5].metrics["all_faults_detected"]
     case = discover_cases(CASES)[0]
     case.expected["overlaps"] = 12
@@ -250,7 +254,7 @@ def test_matrix_protocols_versions_redaction_and_dedup(tmp_path, monkeypatch):
 
 def test_cli_suite_matrix_and_invalid_selection(tmp_path):
     runner = CliRunner()
-    cid = "edge02_sparse_profile_fallback"
+    cid = "edge02_opening_rollback"
     args = [
         "run-cases",
         "--cases-dir",

@@ -1,21 +1,41 @@
 # BoardFit AI
 
-**按面板设计新板，换板时复用原壳。** 面向嘉立创 EDA 专业版的本地 AI Agent 工作台。
+面向嘉立创 EDA 专业版的本地工作台，支持**按既定面板设计新 PCB** 和**保留原有外壳升级电路（换板不换壳）**。
 
 Python 3.11+ · [MIT](LICENSE) · AI Agent 赛道 · #嘉立创EDA AI生态热身赛
 
-输入需求，拖动按键、灯窗和接口，审核坐标和锁定范围。确认后，程序把面板位置落实到可编辑的原理图和 PCB。改版时固定原板与原壳规格，比较局部避让和整体重排，在独立副本中逐网回读铜线。保留 `eda_persona_layout` 包、`eda-persona` 命令、原有工程工作流和可选的个人画图偏好。
+| 工作台案例 | 操作 | 如何核对 |
+| --- | --- | --- |
+| A · 555 八灯环 | 在「面板新建」拖动灯环 | 回读 PCB，检查八颗 LED 与灯窗的偏差、器件重叠和未布通对数 |
+| B · 旧壳限高 | 在「保留原壳改版」添加横梁限高，锁定面板和安装孔 | 在相同网表与锁定条件下，对比局部和整体方案的移动器件、改线网络 |
+| C · 单灯与按键 | 将 S1 移到 D2 灯窗，修正位置后生成候选 | 查看冲突定位、接受方案并回滚，核对原工程摘要 |
 
-[快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+工作台在独立副本上生成可编辑的原理图和 PCB。Python 包名 `eda_persona_layout` 和启动命令 `eda-persona` 保持兼容。
 
-**B3 · USB-C 换型，原壳不改**　双击本轮本地交付 `outputs/boardfit-b3/验收入口.html`。从 J1 的旧图纸开始，核对 BF-612 沿边偏移，预览补偿，确认后回读新型号和铜线。试选 BF-613，点击上沿定位高度冲突。BF 系列和焊盘表均为合成演示数据。打开编辑副本前请确认原板、原壳和料号依据。
+[B5 两分钟走查](docs/boardfit-b5.md) · [快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+
+## B5 · J1 停产，能保住原壳吗？
+
+先看两款真实 USB-C 母座。将六个焊盘对齐后，定位孔仍错开 **0.226822 mm**。试着把孔对齐，再看焊盘排。随后进入标有「合成演示」的十焊盘试验，比较原位替换和只移动 J1 的代价。实件资料用于只读筛查，BF 系列合成板用于验证换型、保存和回滚。
+
+在仓库根目录使用已配置的项目 `.venv`。以下命令不需要旧输出、厂商图纸、EDA 客户端、模型或网络。每次生成新目录，双击终端打印的 `验收入口.html`，保留旁边的 `验收资源`。
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe ui --case B3 --port 0 --output-root outputs/boardfit-b3/workbench
+$env:PYTHONUTF8 = '1'
+.\.venv\Scripts\python.exe -B -m scripts.boardfit_b5_local core
 ```
 
-上一轮 `outputs/boardfit/验收入口.html` 保留原始证据。代码变化后，旧复核可能提示版本不同。原案例 **B** 可在「局部」与「留线」之间切换，定位 RAMP 与 C3.1 的交点。**B2** 展示同一位姿下多改的网络。要核对结构余量，打开[四面窄槽案例](docs/boardfit-examples.md#横梁之间的窄槽)，在 PCB 上点 C3 并选择要测量的边。
+将 `core` 换成 `full` 可增加同板对照、锁线组合、故障注入与逐点试算。用 `workbench` 启动可交互的合成副本工作台，打开终端打印的回环地址。无归档时仅显示内置的少量实件尺寸摘录。详细步骤见 [B5 本地复现](docs/boardfit-b5.md)，包括可选的真实筛查、本机读图、独立回读及生成对照截图。
+
+**B3 六焊盘路径** 仍可单独启动。对 BF-612 预览沿边补偿，换成 BF-613 点上沿查看高度冲突。BF 系列均为合成演示。
+
+```powershell
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
+.\.venv\Scripts\eda-persona.exe ui --case B3 --port 0 --output-root outputs/demo-b3/workbench
+```
+
+原案例 **B** 可在「局部」与「留线」之间切换，定位 RAMP 与 C3.1 的交点。**B2** 展示同一位姿下多改的网络。要核对结构余量，打开[四面窄槽案例](docs/boardfit-examples.md#横梁之间的窄槽)，在 PCB 上点 C3 并选择要测量的边。
 
 从头验证可参考[空目录彩排](docs/boardfit-examples.md#在新目录完成本地彩排)。[缺少尺寸的旧工程样例](docs/boardfit-examples.md#旧工程缺失尺寸时)可用于体验导入、补录与原壳冻结。[孔柱避让示例](docs/boardfit-examples.md#用孔柱检验原布线保护)展示器件完全不动时，如何找出必须改变的网络。[文字输入](docs/boardfit-examples.md#用文字调整位置)覆盖灯环定位、限高和原线保护。
 
@@ -25,10 +45,10 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe ui --output-root outputs/boardfit/workbench
+.\.venv\Scripts\eda-persona.exe ui --output-root outputs/demo-classic/workbench
 ```
 
-已有本地交付时，也可以双击 `outputs/boardfit/启动工作台.cmd`。默认地址是 `http://127.0.0.1:8765/`。如果这个端口正在使用，已有服务继续运行。需要另开工作区时可用 `ui --port 0 --output-root outputs/boardfit/another-workbench`，浏览器会打开新分配的本机端口。
+通用工作台默认地址是 `http://127.0.0.1:8765/`。端口被占用时保留已有服务，向上面的命令追加 `--port 0`，按终端打印的地址访问。仅体验 B5 时可直接运行上方 `workbench` 命令。
 
 <details>
 <summary>仅首次配置 Python 环境时需要</summary>
@@ -62,10 +82,10 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 **需要继续编辑时**，在工作台接受方案，切回已接受的那一列，点「生成编辑副本」。把返回的工程索引路径复制到本机编辑器。原板、评审档案和验收页所引用的文件请保持只读。编辑副本与评审分开保存，回滚不会丢掉后续手工修改。详见[另存可编辑工程](docs/boardfit-examples.md#另存可编辑工程)。
 
-验收页中点「打开可编辑示例」可直接找到对应方案的独立工程。若要体验手工修改后的下一次避让，可按[从已编辑的 B 继续改版](docs/boardfit-examples.md#从已编辑的-b-继续改版)导入副本，核对原线、备注和回滚版本。
+若要体验手工修改后的下一次避让，可按[从已编辑的 B 继续改版](docs/boardfit-examples.md#从已编辑的-b-继续改版)导入独立副本，核对原线、备注和回滚版本。
 
 ```powershell
-& $eda boardfit --case all --out outputs/boardfit/replay
+& $eda boardfit --case all --out outputs/demo-classic/replay
 ```
 
 旧壳导入支持本地文件夹工程及原壳 JSON。点击「核对结构尺寸」查阅开孔、支柱和装配余量，筛选待复核项，点击位号定位。两层直线和过孔、实际焊盘、原理图引脚、器件高度等证据完整时才能自动改写副本。复杂铺铜、异形板或特殊焊盘需要额外处理。格式、离线连通性、二维净距、装配几何、原生 ERC/DRC 和实物验证分开记录。
@@ -74,13 +94,13 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 在示例 B 里输入「仅允许移动 C3，禁止重布 GND。」可查看沿原线寻找焊盘接点的结果。若只需保持线宽，写「GND 线宽不能改。」即可允许调整线路。选中网络后，差异图用淡蓝色标出保留段、橙色虚线标出移除段、青色标出新增段。详见[保护路径和保留尺寸](docs/boardfit-examples.md#保护路径和保留尺寸)。
 
-### 可选的电路与风格工具
+### 电路设计与问答
 
-1. 点工作台右上「电路与风格工具」，或打开[原有工作台](http://127.0.0.1:8765/?classic=1)。选「Mock · 离线生成」和「555 呼吸灯 + Type-C 充电」。
-2. 工作台默认生成裸板，可在输入框右侧的推理强度胶囊中切换各厂商模型的推理档位（自动 / 关闭 / 低 / 中 / 高 / 最高），再点「开始生成」。需要按原壳开孔与限高检查时，回到 BoardFit AI 主工作台或使用命令行。
+1. 点工作台右上「电路设计与问答」，或打开[经典工作台](http://127.0.0.1:8765/?classic=1)。选「Mock · 离线生成」和「555 呼吸灯 + Type-C 充电」。
+2. 在「原理图排版模板」选择固定模板，在输入框右侧调整推理强度，再点「开始生成」。检查既定开孔与限高时，回到面板工作台。
 3. 在右侧查看原理图、PCB 和审查结果。试着输入 **把 USB-C 移到左边缘，板宽增加到 80 mm，并增加测试排针**。预览改板计划，确认范围并生成候选，在「改版对照」中核对差异后再接受。
 
-`ui` 未指定输出目录时默认使用 `outputs/ui/`。端口占用时运行 `& $eda ui --port 0 --output-root outputs/boardfit/workbench`，只打印地址可加 `--no-browser`。
+`ui` 未指定输出目录时默认使用 `outputs/ui/`。端口占用时运行 `& $eda ui --port 0 --output-root outputs/demo-classic/workbench`，只打印地址可加 `--no-browser`。
 
 <details>
 <summary>可选的独立桌面窗口</summary>
@@ -122,7 +142,7 @@ $project = Join-Path $source '555-Breathing-Light.eprj3'
 
 ### 八灯环与单灯版
 
-在「电路与风格工具」选择「555 八灯环 + Type-C 充电」即可直接生成裸板。也可以沿用快速开始的离线配置，运行下面的命令。
+在「电路设计与问答」选择「555 八灯环 + Type-C 充电」可使用灯环模板。命令行生成裸板时显式指定 `--bare-board`。
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
@@ -137,7 +157,7 @@ $ringProject = Join-Path $ring 'BREATH-555\BREATH-555.eprj3'
 | 555 呼吸灯，命令行默认带安装孔 | 70 × 48 mm | 24 / 14 | 保留单灯电路，D1、D2 和开关在上侧，四角有安装孔 |
 | 555 八灯环，裸板 | 70 × 36 mm | 35 / 22 | 左侧充电与电池接口，右侧以 U2 为中心，LED 和串联电阻分列两圈 |
 
-用默认风格生成时，两套离线原理图都按输入、充电、电池、开关、振荡和驱动分区。安装孔单列在左下方。八灯环中，D1 和 D3 到 D9 以 U2 为中心，每隔 45° 排列在半径 15.5 mm 的外圈。内圈 R8 到 R15 各串联一路 LED。封装和位号沿半径旋转，程序根据焊盘方向让电阻输出端与 LED 阳极相对，间距允许时用一段顶层走线直连。D2 用于指示充电。
+使用默认原理图排版模板时，两套离线原理图都按输入、充电、电池、开关、振荡和驱动分区。安装孔单列在左下方。八灯环中，D1 和 D3 到 D9 以 U2 为中心，每隔 45° 排列在半径 15.5 mm 的外圈。内圈 R8 到 R15 各串联一路 LED。封装和位号沿半径旋转，程序根据焊盘方向让电阻输出端与 LED 阳极相对，间距允许时用一段顶层走线直连。D2 用于指示充电。
 
 离线模板的电阻环半径为 11.5 mm。使用真实器件库时，程序按符号尺寸排版原理图，电阻环半径调整为 10.1 mm，并检查包括焊盘与丝印在内的封装外框间距。八灯环的外框间距下限为 0.8 mm，项目指定更大间距时采用更严格的值。已有工程会保留导入的库和网络。
 
@@ -164,22 +184,19 @@ Import-Csv "$run\mcu_pinout.csv" | Where-Object 引脚名 -eq PA15
 
 引脚和去耦参考 ST 的 [STM32F103x8/xB 数据手册](https://www.st.com/resource/en/datasheet/stm32f103c8.pdf)、[AN2586 硬件设计指南](https://www.st.com/resource/en/application_note/an2586-getting-started-with-stm32f10xxx-hardware-development-stmicroelectronics.pdf) 和 [STM32F030 数据手册](https://www.st.com/resource/en/datasheet/stm32f030f4.pdf)。
 
-## 按自己的习惯重排
+## 对比 PCB 布局与改版差异
 
-以下命令沿用上面的变量。处理自己的项目时，把 `$source` 换成已保存的单页工程目录，`$project` 指向其中的同名索引。完整布局和审计还需要对应的 PCB。将输出放在源工程之外，每次重排使用新的目标目录。
+以下命令沿用上面的变量。`$source` 是已保存的工程目录，`$project` 指向同名索引。请把副本输出到源工程之外的新目录。
 
 ```powershell
-& $eda profile-extract $source --out "$run\my_style.json"
-& $eda restyle $source --profile compact_signal_flow --out "$run\restyled"
 & $eda layout-eval $project
 & $eda place $project --out "$run\placed" --compare-baseline --export-enclosure
 & $eda layout-eval (Join-Path "$run\placed" (Split-Path $source -Leaf))
 ```
 
-- **提取与重排**　`profile-extract` 可接收多个历史工程。把 `compact_signal_flow` 换成 `"$run\my_style.json"` 即可使用提取出的风格。对照 `restyled/` 中的 `sch_before.svg` 和 `sch_after.svg`，核对网表等价性及 A4 标题栏侵入数。
 - **布局与审计**　`place` 会在副本上重排器件，重算本工具生成的离线布线。两次 `layout-eval` 分别评估源工程和副本。`--compare-baseline` 使用算法生成的基准布局。外部工程的原生走线需要在编辑器中重新布线并复查。
 - **布线记录不一致**　如果 `validate` 报告 PCB 走线或过孔与索引不符，`preview` 和 `place` 会停止。先保留源工程，检查是否手动改过布线，或从上一个一致的版本重新生成。
-- **学习与改版**　`diff-learn` 对比生成版和手改版，预览候选偏好。确认和撤销请看[个人风格指南](docs/v0.15_personal_style.md)。`diff-revisions` 可独立比较两个版本目录，仓库内有一组可直接运行的样例。
+- **版本对比**　用 `diff-revisions` 比较两个版本目录。以下命令使用仓库自带的样例。
 
 ```powershell
 & $eda diff-revisions .\tests\fixtures\v18\rev1_base .\tests\fixtures\v18\rev2_move_only --out "$run\diff.json"
@@ -187,15 +204,15 @@ Import-Csv "$run\mcu_pinout.csv" | Where-Object 引脚名 -eq PA15
 
 ## 接入模型与嘉立创 EDA
 
-BoardFit AI 的新工作台默认使用 Mock。已有本机 GGUF 权重与支持 `--offline` 的 llama-server 时，可运行 `& $eda ui --local-model qwen3-vl:4b --output-root outputs/boardfit/workbench`，并在「计划模型」选择本机模型。加载本地文件，不会自动下载。离线开关无法替代供应商选择。下文是「电路与风格工具」的兼容功能，联网供应商和半离线切换均不属于本轮本地复现流程。
+BoardFit AI 的新工作台默认使用 Mock。已有本机 GGUF 权重与支持 `--offline` 的 llama-server 时，可运行 `& $eda ui --local-model qwen3-vl:4b --output-root outputs/demo-classic/workbench`，并在「计划模型」选择本机模型。加载本地文件，不会自动下载。离线开关无法替代供应商选择。下文是「电路设计与问答」的模型设置，联网供应商和半离线切换均不属于本轮本地复现流程。
 
 | 选择 | 影响 |
 | --- | --- |
 | `--provider mock` | 使用本地模板规划电路，适合复现示例。客户端可用时仍可能尝试原生建图 |
-| `--provider active` | 使用已激活的供应商。工作台还可分别为风格、架构、原理图、布局和审查五个角色指定模型与回退顺序 |
+| `--provider active` | 使用已激活的供应商。工作台可为架构、原理图、布局和审查分别绑定模型，并配置架构师的回退顺序 |
 | `EDA_PERSONA_OFFLINE_ONLY=1` | 停用原生建图、运行模式探测和切换。经典工作台仅可用 Mock，仍可显式运行官方格式校验。其他命令行工具的供应商选择独立，离线时须显式使用 Mock 或本机权重 |
 
-供应商与偏好默认保存在 `~/.eda-persona/`。用 `EDA_PERSONA_CONFIG_DIR` 改路径时请选择 Git 仓库外的目录。建议通过 `--api-key-env` 引用密钥，直接填写的密钥会保存在本地配置中。连接外部模型前，请确认允许发送相关设计信息和已启用的 Skill 内容。
+供应商与工作台设置默认保存在 `~/.eda-persona/`。用 `EDA_PERSONA_CONFIG_DIR` 改路径时请选择 Git 仓库外的目录。建议通过 `--api-key-env` 引用密钥，直接填写的密钥会保存在本地配置中。连接外部模型前，请确认允许发送相关设计信息和已启用的 Skill 内容。
 
 安装专业版客户端后可自动探测，也可将 `LCEDA_PRO_PATH` 或 `EASYEDA_PRO_PATH` 指向对应版本的可执行文件。先用下列命令检查生成的工程。
 
@@ -226,6 +243,6 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ## 进阶阅读
 
-- [插件、Skill 与并行设计](docs/workflows.md#插件与-skill) · [宿主 Agent 命令手册](skills/eda-persona-layout/SKILL.md) · [模型兼容性记录](benchmarks/MODEL_COMPATIBILITY.md)
+- [插件、Skill 与并行设计](docs/workflows.md#插件与-skill) · [宿主 Agent 命令手册](skills/eda-persona-layout/SKILL.md) · [评测案例与复现](benchmarks/boardfit_cases.md)
 - [交付与成本](docs/workflows.md#交付与成本) · [单极点 RC 仿真](docs/workflows.md#单极点-rc-仿真) · [STM32 固件核对](docs/workflows.md#固件核对)
-- [项目架构初稿](docs/architecture.md) · [v0.23 验收说明](docs/acceptance/v0.23.md)
+- [项目架构](docs/architecture.md) · [当前验收标准](docs/acceptance/boardfit.md)

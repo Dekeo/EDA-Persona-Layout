@@ -48,7 +48,6 @@ def test_case01_delivery(breathing):
     r = breathing
     assert r.exit_code == 0 and r.repair_rounds == 0
     assert [s.agent for s in r.traces] == [
-        "Style Profiler",
         "Architect",
         "Schematic",
         "Placement",
@@ -58,7 +57,6 @@ def test_case01_delivery(breathing):
     expected = {
         "eprj3",
         "design_snapshot",
-        "style_profile",
         "sch_preview",
         "pcb_preview",
         "enclosure_preview",
@@ -404,17 +402,13 @@ def test_cli_all_exit_codes_and_credentials(monkeypatch, tmp_path, faulty):
         assert json.loads(report.read_text("utf-8"))["exit_code"] == code
 
 
-def test_style_reference_and_fallback(breathing, tmp_path):
-    r = workflow().run_wish(
-        DesignBrief(wish_text="555", reference_projects=[Path(breathing.artifacts["eprj3"])]),
-        tmp_path / "ref",
+def test_workflow_only_accepts_registered_templates(tmp_path):
+    path = tmp_path / "unregistered.json"
+    path.write_text(get_builtin_profile("teaching_standard").model_dump_json())
+    result = workflow().run_wish(
+        DesignBrief(wish_text="555", style_preset=str(path)), tmp_path / "out"
     )
-    assert r.style_profile.profile_name == "extracted" and r.ok, r.critic_report
-    fallback = workflow().run_wish(
-        DesignBrief(wish_text="555", reference_projects=[tmp_path / "absent"]),
-        tmp_path / "fallback",
-    )
-    assert fallback.traces[0].status == "warning" and fallback.ok
+    assert not result.ok and "eprj3" not in result.artifacts
 
 
 def test_title_block_and_compact_upgrade(breathing, tmp_path):

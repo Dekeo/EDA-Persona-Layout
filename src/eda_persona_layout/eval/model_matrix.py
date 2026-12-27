@@ -154,7 +154,7 @@ class ModelMatrixEvaluator:
         only_vendor: str | None = None,
         only_model: str | None = None,
         case_ids: list[str] | None = None,
-        markdown_out: Path = Path("benchmarks/MODEL_COMPATIBILITY.md"),
+        markdown_out: Path = Path("benchmarks/BOARDFIT_MODEL_COMPATIBILITY.md"),
         verify_official_format: bool = True,
     ) -> MatrixReport:
         if (config is None) == (entries is None):

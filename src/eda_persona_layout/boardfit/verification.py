@@ -344,6 +344,7 @@ def check_candidate(
     expected_hash=None,
     gauges=None,
     replacement=None,
+    zones=(),
 ):
     fingerprint = project_hash(project)
     if expected_hash and expected_hash != fingerprint:
@@ -356,7 +357,7 @@ def check_candidate(
     if replacement:
         from .replacement import plug_for, verify_exchange
 
-        exchange_proof = verify_exchange(before.design, after, spec, replacement)
+        exchange_proof = verify_exchange(before.design, after, spec, replacement, zones=zones)
         mouths = {replacement["ref"]: Mouth.from_mm(replacement["new"]["mm"])}
         plugs = plug_for(replacement)
     errors, offsets, assembly = geometry(
@@ -445,13 +446,25 @@ def check_candidate(
         via_count=len(copper["vias"]),
         track_count=len(copper["tracks"]),
     )
-    evidence["checks.json"] = save(folder / "checks.json", checks)
     if exchange_proof:
+        if replacement.get("anchored"):
+            from .b5_impact import contact_review, copper_witnesses, pending_evidence
+
+            proof = copper_witnesses(
+                after, before.saved_copper, copper, replacement["ref"], report["changed_nets"]
+            )
+            if pending := pending_evidence(proof):
+                raise ValueError(" / ".join(pending))
+            checks["connector_trace_review"] = contact_review(proof)
+            if checks["connector_trace_review"] != replacement.get("contact_review"):
+                raise ValueError("换型回读的焊盘接触复核项与预览不一致")
+            exchange_proof["necessary_changes"] = proof
         expected = replacement["routing_preview"]
         for key in ("moved", "changed_nets", "other_nets", "via_count", "track_length_mm"):
             if expected[key] != report[key]:
                 raise ValueError(f"换型回读 {key} 与已确认改动范围不一致")
         report["exchange"] = exchange_proof
         evidence["exchange.json"] = save(folder / "exchange.json", exchange_proof)
+    evidence["checks.json"] = save(folder / "checks.json", checks)
     report["evidence"].update(evidence)
     return report

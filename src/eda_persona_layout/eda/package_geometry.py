@@ -13,6 +13,21 @@ def header_length(c):
 
 def package_pads(c):
     """Map pad number to (X, Y, width, height, drill). Zero degrees, top side."""
+    if c.package == "BF-SYNTH-6+4" and c.role == "connector":
+        # Fictional side-entry test article. Four separately numbered tabs go
+        # to an isolated shield net. No commercial footprint is inferred.
+        return {
+            "B12": (2.45, 2.75, 1.2, 0.8, 0),
+            "B9": (2.45, 1.50, 1.2, 0.7, 0),
+            "A5": (2.45, 0.50, 1.2, 0.6, 0),
+            "B5": (2.45, -0.50, 1.2, 0.6, 0),
+            "A9": (2.45, -1.50, 1.2, 0.7, 0),
+            "A12": (2.45, -2.75, 1.2, 0.8, 0),
+            "7": (-1.7, 4.45, 1.55, 1.2, 0),
+            "8": (1.5, 4.45, 1.55, 1.2, 0),
+            "9": (1.5, -4.45, 1.55, 1.2, 0),
+            "10": (-1.7, -4.45, 1.55, 1.2, 0),
+        }
     part = pinout(c)
     if part == F103 and re.match(r"LQFP[- _]?48(?:$|_)", c.package, re.IGNORECASE):
         # LQFP48, 7 x 7 mm body, 0.50 pitch, pin 1 on the bottom left.

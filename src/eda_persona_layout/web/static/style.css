@@ -972,7 +972,7 @@ main {
   margin: 0;
   padding: 14px 16px;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
   border-bottom: 1px solid var(--border-subtle);
 }

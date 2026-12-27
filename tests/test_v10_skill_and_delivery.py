@@ -263,8 +263,8 @@ def test_install_skill(tmp_path):
     assert front["name"] == skill.name and ".eprj3" in front["description"]
     for command in [
         "wish",
-        "profile-extract",
-        "restyle",
+        "boardfit",
+        "boardfit-inspect",
         "place",
         "audit",
         "format-check",
@@ -401,3 +401,11 @@ def test_acceptance_sync(tmp_path):
         m["cases"] = m["cases"][:1]
     summary.write_text(json.dumps(data), encoding="utf8")
     assert sync_model_matrix_to_acceptance(summary, acceptance) == 0
+    partial = acceptance.read_bytes()
+    data["case_ids"] = ["case02_stm32_style_transfer"]
+    for model in data["models"]:
+        model["cases"][0]["case_id"] = data["case_ids"][0]
+    summary.write_text(json.dumps(data), encoding="utf8")
+    with pytest.raises(ValueError, match="outside the current"):
+        sync_model_matrix_to_acceptance(summary, acceptance)
+    assert acceptance.read_bytes() == partial

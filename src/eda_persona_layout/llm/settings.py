@@ -1,5 +1,6 @@
 """Private application preferences. Model bindings refer to provider profiles by name."""
 
+import json
 from typing import Literal
 
 from pydantic import ConfigDict, Field, ValidationError
@@ -17,7 +18,6 @@ class ModelRef(Model):
 
 class RoleRoutingConfig(Model):
     model_config = ConfigDict(extra="forbid")
-    style_profiler: ModelRef | None = None
     architect: ModelRef | None = None
     schematic: ModelRef | None = None
     placement: ModelRef | None = None
@@ -56,10 +56,14 @@ class AppSettingsManager(AtomicConfigStore):
 
     def load(self) -> AppSettings:
         try:
-            return AppSettings.model_validate_json(self.config_path.read_bytes())
+            data = json.loads(self.config_path.read_bytes())
+            # Migrate only persisted bindings. Incoming settings remain strict.
+            if isinstance(data, dict) and isinstance(roles := data.get("role_models"), dict):
+                roles.pop("style_profiler", None)
+            return AppSettings.model_validate(data)
         except FileNotFoundError:
             return AppSettings()
-        except ValidationError:
+        except (ValidationError, json.JSONDecodeError, UnicodeDecodeError):
             raise ValueError("Invalid settings.json") from None
 
     def save(self, store: AppSettings):

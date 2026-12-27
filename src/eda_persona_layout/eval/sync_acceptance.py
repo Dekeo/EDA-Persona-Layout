@@ -12,10 +12,10 @@ from .model_matrix import MatrixReport, _vendor_file
 
 CASES = (
     "case01_555_breathing_led",
-    "case02_stm32_style_transfer",
+    "case02_panel_ring",
     "case03_buck_control_placement",
     "edge01_small_enclosure_conflict",
-    "edge02_sparse_profile_fallback",
+    "edge02_opening_rollback",
     "edge03_critic_self_heal",
 )
 
@@ -29,6 +29,8 @@ def sync_model_matrix_to_acceptance(summary_json_path: Path, acceptance_path: Pa
         report = MatrixReport.model_validate_json(summary_json_path.read_bytes())
     except ValidationError:
         raise ValueError("Invalid eval-models summary.json") from None
+    if set(report.case_ids) - set(CASES):
+        raise ValueError("Summary contains cases outside the current acceptance suite")
     if not report.models:
         raise ValueError("The summary contains no model runs")
 

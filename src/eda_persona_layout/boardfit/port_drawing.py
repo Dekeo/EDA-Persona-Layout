@@ -35,6 +35,9 @@ class Drawing:
     model: str
     numbers: dict
     tolerance: float = 0.03
+    mounting_note: str = "NO SHIELD PINS    /    NO LOCATING HOLES    /    NO SLOT"
+    pattern_name: str = "BF-6P"
+    contact_note: str = "USB-C   /   POWER   6P"
 
     def labels(self):
         for n, (name, callout) in enumerate(CALLOUTS.items()):
@@ -56,7 +59,7 @@ class Drawing:
     def scene(self):
         yield "rect", (0, 0, WIDTH, 78), DARK
         yield "text", (32, 51, self.model, 31, True), "#ffffff"
-        yield "text", (304, 48, "USB-C   /   POWER   6P", 19, True), "#ffffff"
+        yield "text", (304, 48, self.contact_note, 19, True), "#ffffff"
         yield (
             "text",
             (607, 48, f"UNIT  mm      TOL.  +/- {self.tolerance:.2f} mm", 22, True),
@@ -143,7 +146,7 @@ class Drawing:
             (
                 32,
                 654,
-                "PATTERN  BF-6P    |    A5 CC1     B5 CC2     A9 B9 VBUS     A12 B12 GND",
+                f"PATTERN  {self.pattern_name}    |    A5 CC1     B5 CC2     A9 B9 VBUS     A12 B12 GND",
                 17,
                 False,
             ),
@@ -151,7 +154,7 @@ class Drawing:
         )
         yield (
             "text",
-            (32, 679, "NO SHIELD PINS    /    NO LOCATING HOLES    /    NO SLOT", 16, True),
+            (32, 679, self.mounting_note, 16, True),
             SLATE,
         )
         yield "rect", (0, 700, WIDTH, 40), DARK

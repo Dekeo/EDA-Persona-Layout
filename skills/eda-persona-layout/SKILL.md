@@ -1,22 +1,24 @@
 ---
 name: eda-persona-layout
-description: 在嘉立创EDA专业版 .eprj3 工程中提取个人绘图习惯、重构原理图风格、执行物理约束与板壳协同 PCB 布局、检查 MCU 引脚与排针、导出外壳交接包、运行电气审计，或从自然语言许愿生成可编辑工程。
+description: 用 BoardFit AI 和嘉立创 EDA 专业版 .eprj3 工程按既定面板设计新 PCB，或保留原有外壳升级电路。核对开孔、限高和替代器件，比较布局布线、检查引脚连接并复验工程副本。
 ---
 
-# 嘉立创EDA个人风格与布局
+# BoardFit AI 面板设计与原壳改版
 
 在安装了 `eda-persona-layout` 的 Python 3.11+ 环境中调用 `eda-persona`。工程目录指包含同名 .eprj3 索引的文件夹。根据输入选择入口。
 
 | 用户已有的输入与目标 | 命令 |
 | --- | --- |
 | 自然语言需求，生成电路与板壳交接物 | `eda-persona wish "USB-C 供电的 555 呼吸灯" --out outputs/wish`。默认使用 Mock，已配置供应商可加 `--provider active`。 |
-| 历史工程，提取习惯 | `eda-persona profile-extract REFERENCE --out profile.json`，可连续给出多个参考目录。 |
-| 已有工程，迁移绘图风格 | `eda-persona restyle PROJECT --profile profile.json --out outputs/styled`，检查网表等价性与前后预览。 |
+| 确定面板，设计新板 | `eda-persona ui --case A` 拖动八灯环，或用 `eda-persona boardfit --case A --out outputs/ring` 核对八颗 LED 的偏差。 |
+| 保留原壳，升级电路 | `eda-persona ui --case B` 比较局部与整体改版。锁定原壳、安装孔和要求保留的网络，先确认计划，再生成独立候选。 |
+| 冲突定位与回滚 | `eda-persona boardfit --case C --out outputs/conflict` 演示重叠拦截、修正和回滚。 |
+| USB-C 换型与复核 | `eda-persona ui --case B5`。用 `eda-persona boardfit-inspect --template --ref J1` 生成量测表，用 `eda-persona boardfit-recheck REVIEW` 复验评审。BF 系列仅作合成演示，真实器件保留只读证据门槛。 |
 | 约束布局、基线对比和外壳交接 | `eda-persona place PROJECT --compare-baseline --export-enclosure --out outputs/placed`，可附加 `--enclosure enclosure.json`。 |
 | 定位电气与布局问题 | `eda-persona audit PROJECT --json-out audit.json`，按位号查看规则编号、严重度和涉及的网络。 |
 | 验证或打开交付工程 | `eda-persona format-check PROJECT` 后执行 `eda-persona open-in-eda PROJECT --live`。 |
 | 将摆件应用到正在编辑的 PCB | 先运行 `eda-persona live-apply PROJECT` 预览。在目标工程的 PCB 页运行 `eda-persona live-apply PROJECT --session ID --live`。查看事务和健康探测两行结果。 |
-| 配置模型、交互许愿或选择评测模型 | `eda-persona ui`，通过回环地址进入工作台。 |
+| 配置模型、交互许愿或选择评测模型 | `eda-persona ui`，通过回环地址进入「电路设计与问答」。 |
 
 ## 最小系统板和开发板
 

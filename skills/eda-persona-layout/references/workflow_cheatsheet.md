@@ -2,7 +2,10 @@
 
 | 参数 | 用法 |
 | --- | --- |
-| `wish --ref PATH` | 每个历史工程各传一次。无参考时可指定 `--profile compact_signal_flow`。 |
+| `ui --case A` | 在「面板新建」调整灯窗，核对实际 LED 坐标。 |
+| `ui --case B` | 比较原壳限高下的改版方案，先核对锁定项与改线范围。 |
+| `boardfit --case C --out outputs/conflict` | 在独立副本验证冲突、修正、接受与回滚。 |
+| `wish --provider mock --bare-board` | 按本轮需求生成裸板，另传需求文本和 `--out`。 |
 | `place --enclosure enclosure.json` | 长度单位 mm，坐标原点位于板框左下角。 |
 | `place --allow-dual-side` | 单面求解失败时允许低矮被动件翻面。 |
 | `--compare-baseline --export-enclosure` | 输出 PCB 对照图、开孔尺寸、螺柱与顶盖窗口、OpenSCAD 外壳。 |

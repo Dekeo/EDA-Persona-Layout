@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
@@ -107,10 +108,17 @@ def test_official_streams(tmp_path, case):
 
 @requires_editor
 def test_headless_placement(tmp_path):
+    bridge = LcedaCliBridge(dry_run=False)
+    if os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1":
+        try:
+            mode = bridge.run_mode()
+        except ValueError:
+            pytest.skip("Cannot verify a running offline client")
+        if mode != "OFFLINE":
+            pytest.skip("Live placement requires a fully offline desktop in offline-only runs")
     # The desktop client retains project names across independent pytest directories.
     root = project(tmp_path, "01", name=f"Case01_{uuid4().hex[:12]}")
     design = Eprj3IO.read(root)
-    bridge = LcedaCliBridge(dry_run=False)
     opened = CliRunner().invoke(app, ["open-in-eda", str(root), "--headless", "--live"])
     assert opened.exit_code == 0, opened.output
     session = bridge.project_session(root / (root.name + ".eprj3"), None)

@@ -1,4 +1,4 @@
-# EDA-Persona 进阶指南
+# BoardFit AI 进阶指南
 
 先按 [README 的快速开始](../README.md#快速开始) 安装。以下命令都在项目根目录的 Windows PowerShell 中运行。`$rev` 是**版本目录**，其中应包含 `design_snapshot.json`。首版用会话根目录，后续版本用对应的 `rev_N` 子目录。请把示例路径换成自己的路径。
 
@@ -17,17 +17,16 @@ $rev = '.\outputs\示例会话\rev_2'
 
 - **器件库**　半离线使用时，可把 `LCEDA_LIBRARY_PROJECT` 指向含真实器件库区块的文件夹工程，或将工程放到 `~/.eda-persona/catalog/`。设了 `EDA_PERSONA_CONFIG_DIR` 时，默认查找该目录下的 `catalog/`。未命中的器件可能通过客户端商城库检索。
 - **原生建图**　支持按实际引脚、型号、封装和数值核对料号，在客户端生成原理图、导入 PCB、双层布线及铺铜。检查 `workflow_trace.json` 中的 `delivery.mode`、ERC、DRC 和警告。若回退为离线工程，先根据 `fallback_reason` 处理原因。
-- **结构约束**　工作台默认生成裸板。选择「考虑外壳装配」后，布局会考虑导轨、接口净空和限高，输出装配清单及结构预览。机械安装孔采用无网络的 NPTH-3.2。命令行 `wish` 和未指定 `include_enclosure` 的生成请求默认考虑外壳装配。
+- **结构约束**　从「面板新建」或「保留原壳改版」核对接口、灯窗、安装孔和限高。经典工作台的电路请求与命令行 `wish` 默认考虑外壳装配，需要裸板时用 `wish --bare-board`。
 
 ### 模型分工与审查
 
-在「供应商管理」中选择模型接口，支持 OpenAI 兼容接口、Responses、Anthropic 和本地 Ollama 等。保存并激活供应商后，可用 `wish --provider active`。在「设置」中也可为五个角色分别绑定模型、指定回退顺序。模型请求可能产生费用，请先确认服务端和发送范围。
+在「供应商管理」中选择模型接口，支持 OpenAI 兼容接口、Responses、Anthropic 和本地 Ollama 等。保存并激活供应商后，可用 `wish --provider active`。从「电路设计与问答」进入「设置 → AI 角色模型」，选择「四角色分模型协同」。架构师可指定主模型和回退顺序，原理图与布局可选辅助建议模型，审查可绑定独立模型。模型请求可能产生费用，请先确认服务端和发送范围。
 
 | 阶段 | 主要工作 |
 | --- | --- |
-| Style Profiler | 从历史工程或预设确定信号流向、连线风格、网络命名和常用封装 |
 | Architect | 规划功能模块、元件、电源轨和网络连接 |
-| Schematic | 根据风格排版，避让 A4 标题栏，检查网表和引脚连接 |
+| Schematic | 按内置或已启用的插件模板排版，避让 A4 标题栏，检查网表和引脚连接 |
 | Placement | 本地算法求解板边、去耦、晶振、电源回路、安装孔和外壳约束 |
 | Critic | 按位号和 P0–P3 严重程度列出电气与布局问题，复查修复结果 |
 
@@ -43,7 +42,7 @@ $rev = '.\outputs\示例会话\rev_2'
 & $eda eval-models --from-saved --only-profile Relay --out .\outputs\eval --markdown-out .\outputs\eval\report.md
 ```
 
-查看 `outputs/eval/report.md` 和本次运行的 `summary.json`。统计按厂商选取一份完整结果，同一厂商不同模型的通过案例不会拼接。离线基线不计入在线厂商数。
+查看 `outputs/eval/report.md` 和本次运行的 `summary.json`。统计按厂商选取一份完整结果，同一厂商不同模型的通过案例不会拼接。离线基线不计入在线厂商数。[六案清单](../benchmarks/boardfit_cases.md)列出各项检查，案例 ID 与当前集合不符的历史矩阵不能用于同步。
 
 若已有本地验收表，可以用 `& $eda sync-acceptance $summary --acceptance $acceptance` 更新它。`$summary` 和 `$acceptance` 分别是该次 `summary.json` 和验收表的路径。命令会改写「三、全球模型厂商兼容性实测矩阵」下的表格，请先备份。仓库没有附带这个本地验收表。
 
@@ -51,7 +50,7 @@ $rev = '.\outputs\示例会话\rev_2'
 
 从「设置 → 插件管理」展开「插件清单规范」，点击「生成示例插件模板」下载 `bench-demo.zip`。粘贴 ZIP 路径或选择解压后的目录即可安装。启停和卸载即时保存，原始包不受影响。页面也会检测大陆版和国际版 EDA 客户端、Arm GCC、ngspice 与 CadQuery。
 
-安装示例后，在首页或旧图重排可选「打样示例 · 0805」，在「交付与成本」可以按需选择插件报价表。模板报价只用于演示，已标为过期。停用插件会撤下预设和报价表，并停用附带 Skill。重新启用时保留每条 Skill 原来的开关。
+安装示例后，在「电路设计与问答」的「原理图排版模板」可选「打样示例 · 0805」，在「交付与成本」可以按需选择插件报价表。模板报价只用于演示，已标为过期。停用插件会撤下预设和报价表，并停用附带 Skill。重新启用时保留每条 Skill 原来的开关。
 
 ### 开发声明式插件
 
@@ -173,5 +172,5 @@ CLI 的 `prices.json` 可使用下方对象，也可仅传报价数组。工作�
 
 - 仅支持 **STM32F030F4P6 / TSSOP-20**。引脚依据 [ST DS9773 Rev 5](https://www.st.com/resource/en/datasheet/stm32f030f4.pdf#page=27) 图 9、表 11 和表 12。I2C1 使用 PA9、PA10 的 AF4。GPIO 输出用大写的 `*_OUT` 网络名，或在设计快照的 `metadata.gpio_outputs` 中显式列出大写网络名。保留晶振、供电、复位、启动与 SWD 引脚。
 - 在 `PATH` 中提供 `arm-none-eabi-gcc`，或把 `ARM_GCC_PATH` 设为编译器文件或其 bin 目录，再启动工作台。内置最小寄存器模板参照 [STM32CubeF0 v1.11.5](https://github.com/STMicroelectronics/STM32CubeF0/tree/v1.11.5) 和 [RM0360 表 75](https://www.st.com/resource/en/reference_manual/dm00091010-stm32f030x4x6x8xc-and-stm32f070x6xb-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=557)，使用复位默认 HSI 8 MHz、I2C1 100 kHz 与外部上拉。默认不探测地址、不烧录、不打开串口。
-- 默认输出到当前版本的 `firmware/`。只在 `generated/` 内更新模板，`user/app_main.c` 仅首次创建。`preferences.json` 的 `macro_prefix` 默认是 `BOARD`，与 `personal_style.json` 分开。`pinmap.json` 记录映射，`build.json` 记录构建和观测证据，`build/` 保存 ELF、MAP 和日志。当前版本重新构建后，台架与实板状态恢复为未验证。
+- 默认输出到当前版本的 `firmware/`。只在 `generated/` 内更新模板，`user/app_main.c` 仅首次创建。`preferences.json` 的 `macro_prefix` 默认是 `BOARD`。`pinmap.json` 记录映射，`build.json` 记录构建和观测证据，`build/` 保存 ELF、MAP 和日志。当前版本重新构建后，台架与实板状态恢复为未验证。
 - 可在版本目录提供 `sch_pins.json` 与 `pcb_pads.json`，采用完整的端点到网络对象，如 `{"U2.17":"SCL","J3.3":"SCL"}`，未连接脚可用 `null`。原生交付有快照时也可从工程回读 PCB。只有快照时允许预览与试编译，未核实焊盘或仍有未布通连接时不能判为可交付。台架应答和实板观测可在构建后手动记录，分别判定。

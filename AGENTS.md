@@ -1,6 +1,6 @@
-# AGENTS.md — EDA-Persona-Layout 开发铁律（面向 Codex / AI 编码助手）
+# AGENTS.md — BoardFit AI 开发铁律（面向 Codex / AI 编码助手）
 
-本项目是面向 **嘉立创EDA专业版（EasyEDA Pro `.eprj3` + CLI）** 的“懂习惯、守物理”多智能体硬件协同设计系统（`#嘉立创EDA AI生态热身赛`）。
+BoardFit AI 面向 **嘉立创EDA专业版（EasyEDA Pro `.eprj3` + CLI）**，支持按既定面板设计新 PCB、保留原有外壳升级电路（换板不换壳）两个场景（`#嘉立创EDA AI生态热身赛`）。
 
 ## 1. 本地工具链与命令（Windows）
 
@@ -8,13 +8,19 @@
   - `.\.venv\Scripts\pytest.exe -q`
   - `.\.venv\Scripts\ruff.exe check src tests`
   - `.\.venv\Scripts\ruff.exe format --check src tests`
-- **本机嘉立创EDA专业版 CLI**（已就绪，可用于真实格式验证与文档自查）：
-  - 默认本机路径：`E:\lichuang\lceda-pro\lceda-pro.exe`（代码中**禁止硬编码**该私有路径，请通过 `LCEDA_PRO_PATH` 环境变量或自动探测回退）
-  - 官方离线格式强校验（毫秒级，无需打开 GUI）：
-    `& "E:\lichuang\lceda-pro\lceda-pro.exe" format validate <path_to_esch2_or_epcb2>`
-  - 查询精确官方字段定义（严禁猜字段名）：
-    `& "E:\lichuang\lceda-pro\lceda-pro.exe" doc format --search <keyword>`
-    `& "E:\lichuang\lceda-pro\lceda-pro.exe" doc api --search <keyword>`
+- **嘉立创EDA专业版 CLI** 可用于离线格式校验和文档自查。通过 `LCEDA_PRO_PATH`、`EASYEDA_PRO_PATH` 或自动探测定位程序，代码中**禁止硬编码**本机安装路径。按官方文档核实字段，严禁猜字段名。
+
+  ```powershell
+  $cli = $env:LCEDA_PRO_PATH
+  if (-not $cli) { $cli = $env:EASYEDA_PRO_PATH }
+  if (-not $cli) {
+      $cli = (Get-Command lceda-pro.exe,easyeda-pro.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  }
+  if (-not $cli) { throw '请先配置本机 EDA CLI 路径' }
+  & $cli format validate --file $file
+  & $cli doc format --search $keyword
+  & $cli doc api --search $keyword
+  ```
 - **已安装的官方 Skills**（位于 `%USERPROFILE%\.codex\skills\`）：
   - `easyeda-cli-skill`、`easyeda-eprj3-skill`、`easyeda-api-skill`
 
@@ -32,7 +38,7 @@
    - 工程索引 `<Project>.eprj3` 为单 JSON 对象；`.esch2`/`.epcb2`/`.ecfg` 为 `{header}||{body}|` 双竖线多文档流，必须兼容 `|||` 墓碑空壳并无损保留前置 `SYMBOL`/`FOOTPRINT`/`DEVICE` 区块；
    - 客户端打开工程时内存态优先，禁止在 GUI 打开同一工程时并发覆盖磁盘文件。
 4. **开源安全与测试自包含**：
-   - **严禁**在 `src/` 或 `tests/` 中硬编码依赖 `2026-12-08-10-18-08/` 或本地 `*.pdf`（已被 `.gitignore` 忽略，后续会删除）；
+   - **严禁**在 `src/` 或 `tests/` 中硬编码依赖 `.gitignore` 中的本地样本目录或本地 `*.pdf`。测试使用自包含的样例。
    - 所有提交到 Git 的 `pytest` 测试必须在无 EDA 客户端的干净环境中 100% 通过；涉及真实 `lceda-pro.exe` 的测试必须通过 `pytest.mark.skipif` 优雅跳过。
 
 ## 3. 提交前必检清单

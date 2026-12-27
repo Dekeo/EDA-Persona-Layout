@@ -1,38 +1,24 @@
-# EDA-Persona & Layout 技术架构设计（RFC v0.1）
+# BoardFit AI 技术架构
 
-## 1. 核心设计原则
+[工作台与示例](../README.md) · [工作流](workflows.md) · [验收标准](acceptance/boardfit.md)
 
-1. **LLM 与确定性几何计算解耦**：
-   - 大模型擅长**电路语义理解、个人习惯抽象、物理规则提取与审查诊断**；
-   - 确定性 Python 求解器擅长**无重叠几何排布、飞线最短化、引脚距离约束与冲突检测**。
-   - 这种解耦不仅让 PCB 布局质量远超纯 LLM 盲猜坐标，也让不同参数规模与厂商的模型都能稳定通过统一测试用例。
+## 面板与原壳
 
-2. **离线 `.eprj3` 与在线 `lceda-pro` CLI 双通道并轨**：
-   - 所有核心逻辑围绕中间领域模型（`CircuitDesign` / `StyleProfile` / `PlacementConstraint` / `BoardLayout`）运转；
-   - 底层提供两个可插拔后端：
-     - `Eprj3Backend`：直接读写嘉立创EDA专业版 `.eprj3` 文件夹格式（`*.eprj3` 单 JSON 索引 + `sch/<SchematicTitle>/<Sheet>.esch2` + `pcb/<PcbTitle>.epcb2`，双竖线记录流 `header||body|`，原理图单位 `10 mil / 0.01 inch`、PCB 单位 `1 mil / 0.001 inch`），并附带 SVG 渲染预览，实现无客户端依赖的快速开发与 CI 自动化评测；
-     - `LcedaCliBackend`：封装 `lceda-pro doctor / session / invoke` 命令桥接，用于嘉立创EDA专业版真机联调、立创实时选型与最终 DRC/制造输出。
+浏览器与桌面共用 `web/server.py` 的回环服务。首页提供「面板新建」「保留原壳改版」和「USB-C 换型」。`boardfit/panel.py` 读取原板、面板尺寸、开孔和限高区，或从单灯、八灯环模板建板。板框左下角为原点，领域坐标使用 mm，逆时针角度为正。
 
-## 2. 计划目录结构
+1. `boardfit/workflow.py` 将本轮需求、编辑操作和锁定范围汇总为待确认的计划。模型可以解释需求、读取机械图纸。图纸尺寸仍要经过来源、单位、方向和公差核对。
+2. `placement/` 与 `mechanical/` 处理板边、电气连接、器件高度、限位和插拔空间。原壳改版在同一组约束下比较局部避让与整体重排。换型还要核对引脚、焊盘和开孔。B5 的 BF 系列用于合成演示，实件筛查保持只读。
+3. `boardfit/verification.py` 从工程副本读回网表、器件位置和铜线，检查锁定、偏差、重叠和连通性。`boardfit/port_audit.py` 复核替代件证据。冲突时停止无效写入。
+4. `boardfit/store.py` 保存独立副本与评审记录。接受和回滚前核对工程摘要，另存的编辑副本独立保留。
 
-```text
-EDA-Persona-Layout/
-├── README.md                    # 中文主文档（含参赛话题与快速开始）
-├── ACCEPTANCE.md                # 目标验收表与多模型实测矩阵
-├── pyproject.toml               # Python 项目配置
-├── docs/
-│   └── architecture.md          # 本架构说明
-├── src/eda_persona_layout/
-│   ├── __init__.py
-│   ├── cli.py                   # 统一命令行入口
-│   ├── core/                    # 领域模型（原理图/网表/PCB/物理约束/风格画像）
-│   ├── eda/                     # .eprj3 读写校验器 + lceda-pro CLI 桥接 + SVG 预览
-│   ├── persona/                 # Style Profiler（习惯提取与风格化原理图排版）
-│   ├── placement/               # 物理约束提取 + 确定性 PCB 布局求解器 + 评测指标
-│   ├── llm/                     # 统一多模型 Provider 适配层（兼容多家云端与本地 Ollama）
-│   └── agents/                  # Architect / Schematic / Placement / Critic 协同工作流
-├── skills/                      # 面向 Claude Code / Antigravity / 嘉立创 Agent 的 Skill 封装
-├── cases/                       # 3 个正常测试案例 + 3 个异常测试案例
-├── benchmarks/                  # 各版本进化数据与多模型实测日志
-└── tests/                       # 自动化单元测试与集成测试
-```
+## 电路设计与问答
+
+经典工作台从 `?classic=1` 进入。`agents/orchestrator.py` 协调 Architect、Schematic、Placement、Critic。架构师规划器件与引脚连接，`persona/` 按固定模板确定性排版并核对网表，随后求解布局、审查并交付。原理图和布局的可选模型只提供建议。`llm/` 处理供应商协议、主模型、回退和推理强度。问答只使用架构师。
+
+`core/` 定义电路、改版计划、快照和版本差异。工作台对已接受的版本、待审候选和编辑副本分别管理。多模型比较由 `eval/` 执行，按[六案清单](../benchmarks/boardfit_cases.md)保留各次结果。
+
+## 工程格式与校验
+
+`eda/eprj3.py` 读写单 JSON 索引和 `{header}||{body}|` 文档流，保留 `|||`、前置库和源数据。原理图每单位 0.254 mm，PCB 每单位 0.0254 mm。原理图 Y 向上，A4 标题栏禁区为 x 465–1165、y 5–190。文件角度为 `(360 - rotation_api) % 360`。
+
+`eda/cli_bridge.py` 封装本机官方命令。逐文件检查 `format validate` 的错误数。原生 ERC、DRC、飞线数、客户端重开与实体装配分别记录。GUI 打开同一工程时严禁从磁盘并发覆盖。

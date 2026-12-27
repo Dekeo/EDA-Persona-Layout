@@ -11,14 +11,16 @@ from ..placement.constraints import EnclosureProfile
 from ..placement.enclosure_handoff import EnclosureSpec
 from ..placement.solver import PlacementResult
 
+WORKFLOW_STAGES = ("Architect", "Schematic", "Placement", "Critic")
+
 
 class DesignBrief(Model):
+    model_config = ConfigDict(extra="forbid")
+
     change_plan: ChangePlan | None = None
     wish_text: str = Field(min_length=1)
     project_name: str | None = None
     style_preset: str = "modular_netlabel"
-    personal_style: StyleProfile | None = None
-    reference_projects: list[Path] = Field(default_factory=list)
     enclosure: EnclosureProfile | None = None
     include_enclosure: bool = True
     allow_dual_side_fallback: bool = False

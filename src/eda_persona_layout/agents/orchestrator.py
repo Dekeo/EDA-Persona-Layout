@@ -30,8 +30,7 @@ from ..eda.native_builder import NativeLcedaBuilder
 from ..eda.svg_preview import render_enclosure_overlay_svg, render_pcb_svg, render_schematic_svg
 from ..extensions.skills import workflow_skills
 from ..llm.provider import LLMMessage, UnifiedLLMClient
-from ..persona.profile import get_builtin_profile, get_profile, load_profile_safe, save_profile
-from ..persona.profiler import StyleProfiler
+from ..persona.profile import get_builtin_profile, get_profile
 from ..persona.schematic_restyler import (
     SchematicRestyler,
     verify_netlist_equivalence,
@@ -48,7 +47,7 @@ from ..placement.extractor import ConstraintExtractor
 from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .architect import ArchitectAgent, ArchitectureContractError
-from .schemas import AgentStepTrace, DesignBrief, WorkflowResult
+from .schemas import WORKFLOW_STAGES, AgentStepTrace, DesignBrief, WorkflowResult
 
 eda_cli_lock = threading.Lock()
 
@@ -99,24 +98,6 @@ def route_offline_design(design: CircuitDesign):
 
 def _directory(path):
     return path.parent if path.is_file() and path.suffix.lower() == ".eprj3" else path
-
-
-def _style(brief):
-    warnings = []
-    if brief.personal_style is not None:
-        return brief.personal_style.model_copy(deep=True), warnings
-    if brief.reference_projects:
-        extraction = StyleProfiler.extract_from_projects(
-            [_directory(p) for p in brief.reference_projects]
-        )
-        warnings.extend(extraction.warnings)
-        if extraction.source_projects:
-            return extraction.profile, warnings
-    path = Path(brief.style_preset)
-    if path.is_file() or path.suffix.lower() == ".json":
-        profile, issues = load_profile_safe(path)
-        return profile, warnings + issues
-    return get_profile(brief.style_preset), warnings
 
 
 def _repair_connections(design, actions, package):
@@ -199,10 +180,12 @@ class HardwareWorkflowOrchestrator:
         self.primary_client = primary_client
         self.critic_client = critic_client
         self.fallback_clients = fallback_clients or []
-        self.role_clients = role_clients or {}
-        self.role_models = dict.fromkeys(
-            ("style_profiler", "architect", "schematic", "placement", "critic"), "确定性算法"
-        )
+        if set(role_clients or {}) - {"schematic", "placement"}:
+            raise ValueError("Unknown advisory role")
+        self.role_clients = dict(role_clients or {})
+        self.role_models = {stage.lower(): "确定性算法" for stage in WORKFLOW_STAGES}
+        if set(role_models or {}) - self.role_models.keys():
+            raise ValueError("Unknown workflow role")
         for role, client in {
             **self.role_clients,
             "architect": primary_client,
@@ -282,8 +265,7 @@ class HardwareWorkflowOrchestrator:
         self,
         project_dir: Path,
         output_dir: Path,
-        style_preset_or_path: str | None = None,
-        reference_projects: list[Path] | None = None,
+        template: str = "modular_netlabel",
         enclosure: EnclosureProfile | None = None,
         allow_dual_side_fallback: bool = False,
         max_repair_rounds: int = 3,
@@ -293,8 +275,7 @@ class HardwareWorkflowOrchestrator:
     ) -> WorkflowResult:
         brief = DesignBrief(
             wish_text="Upgrade existing project",
-            style_preset=style_preset_or_path or "modular_netlabel",
-            reference_projects=reference_projects or [],
+            style_preset=template,
             enclosure=enclosure,
             allow_dual_side_fallback=allow_dual_side_fallback,
             max_repair_rounds=max_repair_rounds,
@@ -340,13 +321,13 @@ class HardwareWorkflowOrchestrator:
                 critic_vendor=self.critic_client.config.redact(self.critic_client.config.vendor),
                 critic_model=self.critic_client.config.redact(self.critic_client.config.model),
             )
-        agent = "Style Profiler"
+        agent = WORKFLOW_STAGES[0]
         start = perf_counter()
         advisors = {}
         active_architect = self.primary_client
 
         def advise(context):
-            role = agent.lower().replace(" ", "_")
+            role = agent.lower()
             client = self.role_clients.get(role)
             if client is None:
                 return
@@ -388,6 +369,12 @@ class HardwareWorkflowOrchestrator:
             if on_event is not None:
                 if kind == "phase_start":
                     payload["role_models"] = labels.copy()
+                    payload["total_stages"] = len(WORKFLOW_STAGES)
+                    payload["stage_index"] = (
+                        len(WORKFLOW_STAGES)
+                        if agent == "Delivery"
+                        else WORKFLOW_STAGES.index(agent) + 1
+                    )
                 on_event({"type": kind, "agent": agent, **payload})
 
         def trace(status, summary, **details):
@@ -456,24 +443,12 @@ class HardwareWorkflowOrchestrator:
             architect = ArchitectAgent(
                 self.primary_client, self.fallback_clients, skill_context=design_skills
             )
-            emit(
-                "phase_start", stage_index=1, total_stages=5, message="正在分析原理图个人风格模板…"
-            )
-            advise(f"{brief.style_preset}\n{brief.wish_text}")
-            result.style_profile, warnings = _style(brief)
+            result.style_profile = get_profile(brief.style_preset)
             if not result.style_profile.avoid_a4_title_block:
                 result.style_profile.avoid_a4_title_block = True
-                warnings.append("The workflow reserves the calibrated A4 title block")
-            trace(
-                "warning" if warnings else "ok",
-                result.style_profile.profile_name,
-                warnings=warnings,
-            )
-            agent = "Architect"
+                result.warnings.append("The workflow reserves the calibrated A4 title block")
             emit(
                 "phase_start",
-                stage_index=2,
-                total_stages=5,
                 message="架构师正在基于当前设计执行增量修改…"
                 if current_design is not None
                 else "架构师正在规划电路拓扑与选型…",
@@ -577,12 +552,10 @@ class HardwareWorkflowOrchestrator:
             agent = "Schematic"
             emit(
                 "phase_start",
-                stage_index=3,
-                total_stages=5,
-                message="正在按风格重排原理图并校验网表等价…",
+                message="正在排版原理图并校验网表等价…",
             )
             advise(
-                f"{design.project_name}, {len(design.nets)} nets, style: {result.style_profile.profile_name}. {brief.wish_text}"
+                f"{design.project_name}, {len(design.nets)} nets, schematic template: {result.style_profile.profile_name}. {brief.wish_text}"
             )
             styled = SchematicRestyler.apply(design, result.style_profile)
             result.design = styled.design
@@ -591,7 +564,7 @@ class HardwareWorkflowOrchestrator:
             ]
             trace(
                 "repaired" if restyled else "ok",
-                "Restyled schematic",
+                "Laid out schematic",
                 actions=restyled,
                 equivalent=styled.equivalence.is_equivalent,
                 title_block_intrusions=styled.title_block_intrusions,
@@ -599,8 +572,6 @@ class HardwareWorkflowOrchestrator:
             agent = "Placement"
             emit(
                 "phase_start",
-                stage_index=4,
-                total_stages=5,
                 message="正在执行物理约束与板壳协同布局…"
                 if brief.include_enclosure
                 else "正在执行裸板物理布局…",
@@ -623,8 +594,6 @@ class HardwareWorkflowOrchestrator:
             agent = "Critic"
             emit(
                 "phase_start",
-                stage_index=5,
-                total_stages=5,
                 message="正在审查电气连接、MCU 引脚和布局约束…",
             )
             while True:
@@ -679,8 +648,6 @@ class HardwareWorkflowOrchestrator:
             agent = "Delivery"
             emit(
                 "phase_start",
-                stage_index=5,
-                total_stages=5,
                 message="正在生成立创EDA工程与3D外壳文件…"
                 if brief.include_enclosure
                 else "正在生成立创EDA裸板工程…",
@@ -846,7 +813,6 @@ class HardwareWorkflowOrchestrator:
                 (stage / "design_snapshot.json").write_text(
                     design.model_dump_json(), encoding="utf-8"
                 )
-                save_profile(result.style_profile, stage / "style_profile.json")
                 if result.delivery["mode"] != "native" or not (stage / "sch_preview.svg").exists():
                     render_schematic_svg(design, stage / "sch_preview.svg")
                 render_pcb_svg(design, stage / "pcb_preview.svg")

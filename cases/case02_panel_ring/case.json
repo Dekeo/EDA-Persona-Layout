@@ -1,0 +1,22 @@
+{
+  "case_id": "case02_panel_ring",
+  "kind": "normal",
+  "title": "面板驱动八灯环",
+  "description": "移动八个灯窗，回读 PCB 核对位置、连通性与原理图。",
+  "mode": "panel_review",
+  "input": {
+    "example": "A"
+  },
+  "expected": {
+    "exit_code": 0,
+    "overlaps": 0,
+    "unrouted_pairs": 0,
+    "equivalent": true,
+    "pin_errors": 0,
+    "title_intrusions": 0,
+    "windows": 8,
+    "max_offset_mm": {
+      "max": 0.1
+    }
+  }
+}

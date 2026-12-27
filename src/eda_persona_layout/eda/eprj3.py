@@ -48,6 +48,7 @@ from .eprj3_stream import (
     _new_id,
     compact,
     parse_document_blocks,
+    parse_index,
     serialize_document_blocks,
 )
 from .library_synth import embed_libraries, global_port
@@ -177,8 +178,8 @@ def _load(root: Path) -> tuple[_Project, tuple[str, str, str]]:
         hashes[rel] = hashlib.sha256(raw).hexdigest()
         return raw
 
-    index = json.loads(read_bytes(Path(f"{root.name}.eprj3")).decode("utf-8-sig"))
-    if not isinstance(index, dict) or index.get("format") != "folder":
+    index = parse_index(read_bytes(Path(f"{root.name}.eprj3")))
+    if index.get("format") != "folder":
         raise Eprj3FormatError('Project index requires format="folder"')
     if index.get("name", root.name) != root.name:
         raise Eprj3FormatError("Index name differs from project directory")
@@ -1419,7 +1420,7 @@ def publish_files(root: Path, files: dict[Path, bytes], *, create_only=False) ->
 
 def _sheet_design(root: Path) -> CircuitDesign:
     (index_path,) = root.glob("*.eprj3")
-    index = json.loads(index_path.read_bytes())
+    index = parse_index(index_path.read_bytes())
     sheets = index["profile"]["sheets"]
     paths = list(root.glob("sch/*/*.esch2"))
     if len(sheets) != 1 or len(paths) != 1:

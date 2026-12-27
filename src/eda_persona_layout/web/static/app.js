@@ -1,5 +1,5 @@
 "use strict";
-/* BoardFit AI — optional circuit and style console.
+/* BoardFit AI — circuit design and Q&A console.
  * CSP: default-src 'self'. Every piece of user / model text is written with
  * textContent or text nodes. */
 
@@ -43,8 +43,16 @@ const TEMPLATES = [
     "设计单极点 RC 低通，J1 接 IN 与 GND，R1 为 10k 串接 IN 和 OUT，C1 为 100nF 接 OUT 与 GND，输出空载。",
   ],
 ];
-const STAGES = ["Style Profiler", "Architect", "Schematic", "Placement", "Critic"];
-const STAGE_OF = { "Style Profiler": 0, Architect: 1, Schematic: 2, Placement: 3, Critic: 4, Delivery: 4 };
+const ROLE_NAMES = {
+  architect: "Architect",
+  schematic: "Schematic",
+  placement: "Placement",
+  critic: "Critic",
+};
+const ROLES = Object.keys(ROLE_NAMES);
+const STAGES = Object.values(ROLE_NAMES);
+const STAGE_OF = Object.fromEntries(STAGES.map((name, i) => [name, i]));
+STAGE_OF.Delivery = STAGES.length - 1;
 const SEVERITY_RANK = { ok: 0, repaired: 1, warning: 2, failed: 3 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -147,7 +155,7 @@ function ago(seconds) {
   return Math.floor(d / 86400) + "天前";
 }
 function styleLabel(name) {
-  return presets.style_labels[name] || name || "默认风格";
+  return presets.style_labels[name] || name || "默认排版模板";
 }
 const narrow = () => window.matchMedia("(max-width: 899px)").matches;
 
@@ -225,7 +233,6 @@ $("close-wish-result").addEventListener("click", () => {
 });
 
 /* ------------------------------------------------------------------ status */
-const ROLES = ["style_profiler", "architect", "schematic", "placement", "critic"];
 const MOCK_REF = { profile: "mock", model: "deterministic" };
 let settingsData = null; // last payload from GET/POST /api/settings
 let draftSettings = null; // editable copy shown on the settings page
@@ -257,7 +264,7 @@ async function loadStatus() {
   const ready = !!status?.lceda_available;
   $("side-model").textContent = status?.offline_models ? "仅 Mock · 外部模型已禁用" :
     status?.execution_mode === "role_routing"
-      ? "五角色协同 · " + (shortModel(status.role_models?.architect) || "主模型")
+      ? "四角色协同 · " + (shortModel(status.role_models?.architect) || "主模型")
       : status?.active_profile
         ? status.active_profile + " · " + (status.active_model || "default")
         : "未激活供应商 · Mock 离线";
@@ -336,7 +343,7 @@ function choiceModelLabel(c = currentChoice()) {
   if (c.mode === "mock") return "Mock 离线";
   if (c.mode === "role_routing") {
     const n = roleModelCount();
-    return "五角色协同 · " + (n ? n + " 模型" : "确定性");
+    return "四角色协同 · " + (n ? n + " 模型" : "确定性");
   }
   return status?.active_model || "未激活供应商";
 }
@@ -345,7 +352,7 @@ function choiceVendorLabel(c = currentChoice()) {
   if (c.mode === "mock") return "mock";
   if (c.mode === "role_routing") {
     const arch = status?.role_models?.architect || "";
-    return arch.includes(" / ") ? arch.split(" / ")[0] : "五角色协同";
+    return arch.includes(" / ") ? arch.split(" / ")[0] : "四角色协同";
   }
   return status?.active_vendor || status?.active_profile || "—";
 }
@@ -714,7 +721,6 @@ TEMPLATES.forEach(([title, text], i) => {
 });
 
 /* ------------------------------------------------------------------ live monitor */
-const STAGE_SHORT = ["Style", "Architect", "Schematic", "Placement", "Critic"];
 function monitorClass(m) {
   return (
     "monitor " +
@@ -735,7 +741,7 @@ function createMonitor(opts = {}) {
   const head = el("div", undefined, "mon-head");
   const title = el("div", undefined, "mon-title");
   m.dot = el("span", undefined, "mon-dot");
-  m.msg = el("span", m.ask ? "正在思考…" : "正在启动五角色硬件协同工作流…", "mon-msg");
+  m.msg = el("span", m.ask ? "正在思考…" : "正在启动四角色硬件协同工作流…", "mon-msg");
   m.msg.setAttribute("aria-live", "polite");
   title.append(m.dot, m.msg);
   const meta = el("div", undefined, "mon-meta");
@@ -752,7 +758,7 @@ function createMonitor(opts = {}) {
     const text = el("span", undefined, "step-text");
     const time = el("span", "等待中", "step-time");
     const model = el("span", undefined, "step-model");
-    text.append(el("span", m.compact ? STAGE_SHORT[i] : i + 1 + ". " + name, "step-name"), time, model);
+    text.append(el("span", m.compact ? name : i + 1 + ". " + name, "step-name"), time, model);
     li.append(mark, text, el("span", undefined, "step-bar"));
     stepper.append(li);
     return { li, mark, time, model };
@@ -844,7 +850,7 @@ function renderSteps(m, live, traces, state, roleModels) {
     agg[i].rank = Math.max(agg[i].rank, SEVERITY_RANK[t.status] ?? 0);
     agg[i].n++;
   }
-  const active = live ? Math.max(0, Math.min(4, (live.stage_index || 1) - 1)) : 0;
+  const active = live ? Math.max(0, Math.min(STAGES.length - 1, (live.stage_index || 1) - 1)) : 0;
   m.steps.forEach((s, i) => {
     const a = agg[i];
     let cls, mark, time;
@@ -894,13 +900,13 @@ function updateMonitor(m, live, traces, finalState) {
   const model = live.model || "模型";
   if (state === "running") {
     m.dot.textContent = "";
-    m.msg.textContent = live.message || "正在运行五角色硬件协同工作流…";
+    m.msg.textContent = live.message || "正在运行四角色硬件协同工作流…";
   } else if (state === "done") {
     m.dot.textContent = "✓";
     m.msg.textContent =
       live.thinking_chars || live.output_chars
         ? "已完成 · " + model + " 思考 " + num(live.thinking_chars) + " 字，输出 " + num(live.output_chars) + " 字"
-        : "已完成 · " + model + " 完成五角色协同设计";
+        : m.ask ? "问答已完成" : "四个设计环节已完成";
   } else {
     m.dot.textContent = "✕";
     const failed = (traces || []).filter((t) => t.status === "failed").pop();
@@ -1003,13 +1009,6 @@ let runsCache = [];
 let runFilter = ""; // "" | "__pinned__" | tag
 let chatMode = "revise";
 const QUICK_TAGS = ["已验证", "待修改", "给老师看", "外壳待调", "多模型协同"];
-const ROLE_NAMES = {
-  style_profiler: "Style Profiler",
-  architect: "Architect",
-  schematic: "Schematic",
-  placement: "Placement",
-  critic: "Critic",
-};
 
 function roleLabel(label) {
   if (!label) return "";
@@ -1408,7 +1407,7 @@ function metricsContent(rev) {
   }
   const statusText = ["通过", "已修复", "警告", "失败"];
   nodes.push(
-    sectionTitle("五角色耗时与分工"),
+    sectionTitle("四角色耗时与分工"),
     table(
       ["角色", "模型", "状态", "耗时"],
       STAGES.map((name, i) => [
@@ -1443,7 +1442,7 @@ function filesContent(rev) {
   }
   nodes.push(dl);
   const links = el("div", undefined, "files");
-  const order = ["enclosure_spec", "critic_report", "workflow_trace", "style_profile"];
+  const order = ["enclosure_spec", "critic_report", "workflow_trace"];
   const entries = Object.entries(rev.previews || {})
     .filter(([name]) => name !== "enclosure_shell" && !name.endsWith("_preview"))
     .sort(([a], [b]) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99);
@@ -2556,7 +2555,7 @@ function assistantMessage(m) {
       "span",
       ask
         ? (m.ok === false ? "问答失败" : "已回答") + " · " + secs(m.elapsed_ms)
-        : (m.ok === false ? "本轮未通过 · 已思考 " : "已思考 ") + secs(m.elapsed_ms) + " · " + done + "/5 环节完成",
+        : (m.ok === false ? "本轮未通过 · 耗时 " : "耗时 ") + secs(m.elapsed_ms) + " · " + done + "/" + STAGES.length + " 环节完成",
       "done-text",
     ),
     el("span", "展开思考过程与事件流", "done-more"),
@@ -2711,7 +2710,6 @@ function refreshCompletedRun(r) {
 function choicePayload(target) {
   const c = currentChoice();
   target.model_mode = c.mode;
-  target.use_personal_style = false;
   target.reasoning_effort = reasoningEffort;
   if (c.mode === "single") {
     target.profile = c.profile;
@@ -4805,9 +4803,8 @@ const sameRef = (a, b) => !!a && !!b && a.profile === b.profile && a.model === b
 const SLOT_TITLES = {
   default_model: "默认主模型",
   fallback: "添加回退模型",
-  "role:style_profiler": "Style Profiler · 风格画像师",
   "role:architect": "Circuit Architect · 电路架构师",
-  "role:schematic": "Schematic Restyler · 原理图师",
+  "role:schematic": "Schematic · 原理图师",
   "role:placement": "Placement Solver · 物理布局师",
   "role:critic": "Electrical Critic · 电气审查官",
 };
@@ -5218,13 +5215,13 @@ function removalButton(item, base, action, explanation) {
 }
 function pluginRow(plugin) {
   const { row, info, actions } = extensionRow(plugin.name, plugin.description, [
-    plugin.skills_count + " Skills", plugin.style_presets_count + " 风格预设", plugin.price_tables_count + " 报价表",
+    plugin.skills_count + " Skills", plugin.style_presets_count + " 排版模板", plugin.price_tables_count + " 报价表",
   ]);
   info.append(el("small", plugin.id + " · v" + plugin.version + (plugin.author ? " · " + plugin.author : "")));
   info.title = plugin.install_dir;
   actions.append(
     extensionButton("查看清单", () => viewExtension("plugin.json · " + plugin.id, JSON.stringify(plugin.manifest, null, 2))),
-    removalButton(plugin, "/api/extensions/plugins/", "卸载", "同时移除该插件提供的 Skill、风格预设和报价表。源文件保留。"),
+    removalButton(plugin, "/api/extensions/plugins/", "卸载", "同时移除该插件提供的 Skill、排版模板和报价表。源文件保留。"),
     extensionSwitch(plugin, "/api/extensions/plugins/toggle"),
   );
   return row;
@@ -5788,7 +5785,7 @@ $("eval-form").onsubmit = (e) => {
     const txt = el("div");
     txt.append(
       el("strong", "正在评测 " + selected.selections.length + " 个模型 × " + selected.case_ids.length + " 个案例"),
-      el("span", "每个模型会依次运行完整的五角色工作流，真实模型可能需要数分钟。", "muted"),
+      el("span", "每个模型会依次运行完整的四角色工作流，真实模型可能需要数分钟。", "muted"),
     );
     wait.append(el("span", undefined, "mon-dot"), txt, timer);
     $("ranking").replaceChildren(wait);

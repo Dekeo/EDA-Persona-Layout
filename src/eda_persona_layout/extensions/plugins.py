@@ -147,7 +147,7 @@ def _read_plugin(root):
             or key in styles
             or key == "personal"
         ):
-            raise ValueError(f"风格预设名称无效或已占用 {key}")
+            raise ValueError(f"排版模板名称无效或已占用 {key}")
         styles[key] = profile
     return Plugin(root, manifest, skills, styles)
 
@@ -224,7 +224,7 @@ def install_plugin(source_path: Path, overwrite: bool = False, *, config_dir=Non
                     continue
                 occupied.update(item["id"] for item in other.skills)
                 if conflicts := other.presets.keys() & plugin.presets.keys():
-                    raise ValueError(f"风格预设名称已占用 {sorted(conflicts)}")
+                    raise ValueError(f"排版模板名称已占用 {sorted(conflicts)}")
             if conflicts := ids & occupied:
                 raise ValueError(f"Skill ID 已占用 {sorted(conflicts)}")
             plugin.directory = registry.publish(validated, key, overwrite)

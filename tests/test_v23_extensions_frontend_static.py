@@ -1,4 +1,4 @@
-"""Settings, cross-session scheduling, and the complete v0.22 DOM contract."""
+"""Settings, cross-session scheduling, and supported workbench controls."""
 
 import re
 from pathlib import Path
@@ -18,15 +18,10 @@ side-eda switch-half-offline scrim canvas main-col expand-sidebar topbar-title t
 topbar-tags topbar-new close-wish-result pane-toggle pane-toggle-label scroll status wish
 welcome wish-form template-pick save-root-chip save-root-label model-pill template-btn
 template-menu model-choice model-hint send eda-float eda-float-dot eda-float-text wish-result
-persona ps-reset ps-tab-habits ps-tab-restyle ps-tab-learn ps-habits ps-hist-input
-ps-hist-pick ps-hist-add ps-hist-list ps-extract-preview ps-extract-save ps-pref-summary
-ps-preview-banner ps-pref-list ps-reset-bottom ps-restyle ps-src ps-out ps-use-personal
-ps-preset-wrap ps-preset ps-preserve ps-restyle-progress ps-restyle-msg ps-restyle-timer
-ps-restyle-run ps-restyle-result ps-learn ps-gen ps-edit ps-learn-run ps-cand-card
-ps-cand-count ps-cand-warn ps-cand-list ps-learn-apply ps-learn-undo ps-history providers add
+providers add
 cards presets eval eval-form choices cases ranking settings settings-search settings-nav
 set-group-models exec-mode val-default_model fallback-list role-mode-hint
-val-role-style_profiler val-role-architect val-role-schematic val-role-placement
+val-role-architect val-role-schematic val-role-placement
 val-role-critic set-group-project output-root-hint set-output-root pick-output-root
 reset-output-root set-group-desktop lceda-edition edition-detect set-lceda-path set-max-repair
 set-auto-open settings-empty settings-savebar savebar-text settings-discard settings-save
@@ -51,6 +46,13 @@ zoom-in zoom-out zoom-reset lightbox-original lightbox-close lightbox-img
 def test_settings_extensions_and_csp():
     ids = re.findall(r'\bid="([^"]+)"', HTML)
     assert len(set(ids)) == len(ids) and set(LEGACY_IDS.split()) <= set(ids)
+    assert "persona" not in ids and not any(name.startswith("ps-") for name in ids)
+    assert re.findall(r'data-slot="role:(\w+)"', HTML) == [
+        "architect",
+        "schematic",
+        "placement",
+        "critic",
+    ]
     for group, title in (("plugins", "插件管理"), ("skills", "Skill 管理")):
         assert f'data-target="set-group-{group}">{title}</button>' in HTML
         assert "set-group-" + group in ids

@@ -23,9 +23,10 @@ from ..core.revision_meta import (
     build_revision_meta,
     digest,
     read_revision_meta,
+    sha256,
 )
 from ..eda.eprj3 import publish_files
-from .workspace import write_json
+from .workspace import migrate_copy_metadata, write_json
 
 INDEX = "session_index.json"
 CHECKS = TypeAdapter(list[PlanCheckReport])
@@ -509,6 +510,9 @@ class ReviewSession:
         context = RevisionContext(
             run_id=self.root.name, rev=rev, parent_rev=base.rev, generation_mode="rollback"
         )
+        if {path.as_posix(): sha256(data) for path, data in files.items()} != source.hashes:
+            raise ReviewError("integrity_error", "回滚源文件在复制时已变化。", 409)
+        migrate_copy_metadata(files)
         meta = build_revision_meta(context, files)
         meta.rollback_from_rev = target
         if source.meta and meta.module_digests != source.meta.module_digests:
@@ -517,7 +521,7 @@ class ReviewSession:
         destination = self.folder(rev)
         publish_files(destination, files)
         copy = read_revision_files(self.root, rev)
-        if copy.hashes != source.hashes:
+        if copy.hashes != meta.raw_hashes:
             raise ReviewError("integrity_error", "回滚副本哈希不符。", 409)
         self.index.latest_revision = rev
         self.record(rev, "rollback", reason=reason, rollback_from=target)

@@ -60,6 +60,7 @@ class PortConditions(_Strict):
     ] = Field(default_factory=dict)
     projection_limit_mm: float | None = Field(default=None, ge=0, le=500)
     plug: PlugEnvelope | None = None
+    min_tip_length_mm: float | None = Field(default=None, gt=0, le=500)
 
 
 def port_conditions(data):
@@ -140,12 +141,60 @@ class LandPattern(_Strict):
         return checks
 
 
+class AnchoredPad(PatternPad):
+    """One physical land. Sharing a pin number never collapses two lands."""
+
+    # A partial drawing remains useful as a read-only inspection. No default
+    # geometry, layer, terminal assignment or plating is inferred.
+    function: str | None = Field(default=None, max_length=48)
+    x: float | None = None
+    y: float | None = None
+    width: float | None = Field(default=None, gt=0)
+    height: float | None = Field(default=None, gt=0)
+    layer: int | None = None
+    shape: str | None = None
+    drill_mm: float | None = Field(default=None, gt=0)
+    role: Literal["contact", "anchor"] | None = None
+    net: str | None = Field(default=None, max_length=80)
+    rotation_deg: float | None = None
+    plated: bool | None = None
+    hole: Literal["none", "round", "slot"] | None = None
+
+
+class AnchoredPattern(LandPattern):
+    family: Literal["power-6+4-smt", "power-6+2-smt"]
+    pads: list[AnchoredPad] = Field(max_length=128)
+    shields: list[str] | None = None
+    locators: list[str] | None = None
+    slots: list[str] | None = None
+    edge_cutouts: list[str] | None = None
+    insertion_mm: float | None = Field(default=None, gt=0, le=500)
+    insertion_tolerance_mm: float | None = Field(default=None, ge=0, le=500)
+    insertion_evidence: str = Field(default="", max_length=180)
+
+    def structure_checks(self):
+        checks = super().structure_checks()
+        # These are enumerated PADs and require separate pin, geometry and
+        # net checks. Legacy LandPattern still rejects every extra shield.
+        checks["shields"].update(
+            message=None, reason="按实体焊盘逐个核对编号、功能、符号和实际网络"
+        )
+        checks["edge_cutouts"] = {
+            "label": "板边切口",
+            "items": self.edge_cutouts,
+            "count": None if self.edge_cutouts is None else len(self.edge_cutouts),
+            "message": "要求板边切口，禁止修改板框" if self.edge_cutouts else None,
+            "reason": "仅支持无需切口的完整板边",
+        }
+        return checks
+
+
 class PortRecord(_Strict):
     model: str = Field(max_length=80)
     drawing_model: str = Field(max_length=80)
     unit: str = Field(max_length=20)
     source: Source
-    pattern: LandPattern
+    pattern: AnchoredPattern | LandPattern
     fields: dict[str, Reading]
     confirmed: bool = False
 
@@ -264,8 +313,10 @@ def inspect_record(record):
             {"field": field, "message": message, "source": source.name, "page": source.page}
         )
 
-    if not source.name or source.kind == "mock":
+    if source.kind == "mock":
         issue("source", "需要可核对的来源，Mock 结果不能授权换型")
+    elif not source.name:
+        issue("source", "缺少图纸或量测来源")
     if source.kind == "drawing" and not (source.sha256 and source.image_sha256):
         issue("source", "图纸缺少原件或所选页的摘要")
     if not record.model or not record.drawing_model:
@@ -282,6 +333,36 @@ def inspect_record(record):
     for feature in structures.values():
         if feature["count"] is None:
             issue("pattern", feature["label"] + "资料缺失，不能按无此结构处理")
+    anchored = isinstance(record.pattern, AnchoredPattern)
+    if anchored:
+        pattern = record.pattern
+        for pad in pattern.pads:
+            for key, name in (
+                ("function", "引脚功能"),
+                ("x", "中心 X"),
+                ("y", "中心 Y"),
+                ("width", "宽度"),
+                ("height", "高度"),
+                ("layer", "层"),
+                ("shape", "形状"),
+                ("role", "触点或固定脚用途"),
+                ("net", "实际网络"),
+                ("rotation_deg", "旋转角度"),
+                ("hole", "钻孔类型"),
+                ("plated", "镀层标记"),
+            ):
+                if getattr(pad, key) in (None, "", "?"):
+                    issue("pattern", f"焊盘 {pad.number} 缺少{name}依据")
+            if pad.hole in ("slot", "round") and pad.drill_mm is None:
+                issue("pattern", f"焊盘 {pad.number} 缺少钻孔尺寸依据")
+        if (
+            pattern.insertion_mm is None
+            or pattern.insertion_tolerance_mm is None
+            or not pattern.insertion_evidence
+        ):
+            issue("pattern", "缺少有效插深、插深公差或止挡依据")
+        elif pattern.insertion_mm <= pattern.insertion_tolerance_mm:
+            issue("pattern", "有效插深下限必须为正")
     values = {}
     tol = {}
     rows = []
@@ -301,6 +382,8 @@ def inspect_record(record):
                 if name not in ("offset", "projection") and t >= n:
                     raise ValueError("公差不应超过标称尺寸")
                 tol[name] = t
+            elif anchored:
+                problems.append("固定脚接口缺少制造公差")
         except ValueError as exc:
             problems.append(str(exc))
         if not value.confirmed:

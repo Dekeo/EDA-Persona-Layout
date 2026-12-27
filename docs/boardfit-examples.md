@@ -2,15 +2,15 @@
 
 [回到首页](../README.md) · [目标验收表](acceptance/boardfit.md) · #嘉立创EDA AI生态热身赛
 
-从仓库模板生成测试副本，不需要旧工程、个人资料或已运行的 EDA 客户端。示例都以板框左下角为原点，X 向右，Y 向上，单位 mm。若已有本机交付，直接打开 `outputs/boardfit/验收入口.html` 查看当轮输入、结果、证据和工程位置。
+从仓库模板生成测试副本，不需要旧工程、个人资料或已运行的 EDA 客户端。示例都以板框左下角为原点，X 向右，Y 向上，单位 mm。按[空目录彩排](#在新目录完成本地彩排)生成原四例的验收页，或按 [B5 本机复现](boardfit-b5.md)体验十焊盘换型与实件只读核对。
 
 ## B3 换型
 
-本地版本增加了 [USB-C 换型与尺寸核对](boardfit-b3.md)。双击 `outputs/boardfit-b3/验收入口.html` 查看这一轮的图纸、叠图、可编辑工程和离线验收记录。原命令 `--case all` 仍运行 A、B、B2、C 四例。单独指定 `--case B3` 生成新的换型副本。
+按 [USB-C 换型与尺寸核对](boardfit-b3.md)打开六焊盘工作台。`--case all` 仍运行 A、B、B2、C 四例。单独指定 `--case B3` 生成新的换型副本。
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe boardfit --case B3 --out outputs/boardfit-b3/replay
+.\.venv\Scripts\eda-persona.exe boardfit --case B3 --out outputs/demo-b3/replay
 ```
 
 ## 运行
@@ -19,20 +19,21 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe ui --output-root outputs/boardfit/workbench
+.\.venv\Scripts\eda-persona.exe ui --output-root outputs/demo-classic/workbench
 ```
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe boardfit --case all --out outputs/boardfit/replay
+.\.venv\Scripts\eda-persona.exe boardfit --case all --out outputs/demo-classic/replay
 ```
 
-可将 `all` 换成单个案例名。如果指定目录已经存在，命令会在其中新建 `replay-时间-编号` 子目录并显示实际位置，保留上次记录。输出根目录与用户工程分开。默认用本地 Mock 解读指令。已在本机安装相应权重和离线推理程序时，可另开目录使用 `--local-model qwen3-vl:4b`。该模式直接读取本地 GGUF，启动独立的本机回环服务。不会自动下载缺失模型。不要用不明转发地址替代本机权重。工作台的「电路与风格工具」保留既有可选个人偏好和模型适配，离线验收使用 Mock。
+可将 `all` 换成单个案例名。如果指定目录已经存在，命令会在其中新建 `replay-时间-编号` 子目录并显示实际位置，保留上次记录。输出根目录与用户工程分开。默认用本地 Mock 解读指令。已在本机安装相应权重和离线推理程序时，可另开目录使用 `--local-model qwen3-vl:4b`。该模式直接读取本地 GGUF，启动独立的本机回环服务。不会自动下载缺失模型。不要用不明转发地址替代本机权重。「电路设计与问答」提供电路模板和模型设置，离线验收使用 Mock。
 
-验收页是生成时的回读快照。交付目录中可双击 `复核验收.cmd`，或在项目根目录运行下方命令，查看首页、当前版本源文件和测试、页面资源、彩排各组文件和已登记回归结果是否仍然一致。
+在[新目录完成四例彩排](#在新目录完成本地彩排)后，用下列命令核对首页、当前版本源文件和测试、页面资源、彩排各组文件和已登记回归结果。单独运行 `--case all` 只生成案例。
 
 ```powershell
-.\.venv\Scripts\python.exe -B scripts/boardfit_integrity.py --root outputs/boardfit
+$env:EDA_PERSONA_OFFLINE_ONLY = '1'
+.\.venv\Scripts\python.exe -B scripts/boardfit_integrity.py --root outputs/demo-classic/rehearsal
 ```
 
 另开工作台或在其他目录生成的复现结果与原快照分开。复核只从本地文件读取数据，不能代替重新测试、第三方签名或原生规则检查。修改代码或本轮交付证据会使复核失效，请保留原始目录。
@@ -59,7 +60,7 @@ node scripts/boardfit_browser.cjs outputs/boardfit-channel-test --native-only --
 
 ## 另存可编辑工程
 
-在工作台确认计划并接受方案后，选择已接受的那一列，点击「生成编辑副本」。界面会给出可复制的本机工程索引路径。以默认工作台为例，文件保存在 `outputs/boardfit/workbench/boardfit/editable/` 下按时间和随机编号区分的目录中。
+在工作台确认计划并接受方案后，选择已接受的那一列，点击「生成编辑副本」。界面会给出可复制的本机工程索引路径。以默认工作台为例，文件保存在 `outputs/demo-classic/workbench/boardfit/editable/` 下按时间和随机编号区分的目录中。
 
 - 在本地编辑器打开工程文件夹中同名的 `.eprj3`，整套文件一起保留。旁边有开孔规格、约束和 `handoff.json`，可查生成时的版本、工程、原板和原壳摘要。导入原壳文件的评审还会附原始 JSON。
 - 每次另建目录。手工编辑不会改变评审档案，回滚也不会撤回编辑副本中的手工改动。后续要以手工版本为基准时，请关闭编辑器里的工程，再从「保留原壳改版」导入副本和原壳。
@@ -109,7 +110,7 @@ node scripts/boardfit_browser.cjs outputs/boardfit-channel-test --native-only --
 以下命令在新目录中复现接点搜索、横梁和线宽变化、原板净距不足及尺寸锁定。六组 `contact-*` 对照的 `contact.json` 保存原始线宽、折点高度、搜索统计与接点或拦截证据。离线页可按「压力输入」查找具体场景，筛选「改动其他网络」并点「看 PCB」核对干涉位置。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/boardfit/contact-demo --only contact-base contact-left contact-lower contact-wide contact-bad contact-short size-only missing-via no-wire
+.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/demo-classic/contact-demo --only contact-base contact-left contact-lower contact-wide contact-bad contact-short size-only missing-via no-wire
 ```
 
 ## 横梁之间的窄槽
@@ -129,7 +130,7 @@ node scripts/boardfit_browser.cjs outputs/boardfit-channel-test --native-only --
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/boardfit/slot-comparison --only slot-twin slot-four slot-shift slot-tight slot-short
+.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/demo-classic/slot-comparison --only slot-twin slot-four slot-shift slot-tight slot-short
 ```
 
 切换候选时工作台复查整组方案。原始输入已改变时，证据完整的旧评审仍可只读查看。如果有一份候选工程或报告丢失、被改写，整组对比会暂停，原先缓存的图和数字也会隐藏。请用完整备份恢复评审目录后点「重读评审记录」。不会自动接受改动。
@@ -186,8 +187,8 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\python.exe scripts/boardfit_language.py --out outputs/boardfit/language-demo
-.\.venv\Scripts\python.exe scripts/boardfit_language.py --out outputs/boardfit/language-local --local-model qwen3-vl:4b
+.\.venv\Scripts\python.exe scripts/boardfit_language.py --out outputs/demo-classic/language-demo
+.\.venv\Scripts\python.exe scripts/boardfit_language.py --out outputs/demo-classic/language-local --local-model qwen3-vl:4b
 ```
 
 ## 导入原工程与原壳
@@ -225,7 +226,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\python.exe scripts/boardfit_mounts.py --out outputs/boardfit/mount-demo
+.\.venv\Scripts\python.exe scripts/boardfit_mounts.py --out outputs/demo-classic/mount-demo
 ```
 
 1. 在「导入本地工程」按 `mount-demo/fixture.json` 给出的相对路径选择 `source/` 下的工程和 `measurement.json`。在尺寸表搜索 M9。孔中心为 (39, 32) mm，PCB 钻孔直径 3.2 mm，清单要求禁布半径 5 mm。孔柱外径由装配规则推算，仍待实测。
@@ -235,7 +236,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 若要批量比较有无余量、禁改走线、焊盘受阻和孔柱邻近两个网络的情况，可运行下面的六组压力输入。每组 `post.json` 直接从 PCB 的 LINE、VIA、PAD 记录核算铜线边界到孔柱的距离。生成整体方案的场景还会保存 `routing-pair.json`，固定同一套器件位姿，分别从矩形包围盒和圆周距离开始布线。文件保留试布记录，包含受阻分支。计时仅覆盖布线函数，未包含工程读写。失败的对照不进入可接受版本。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/boardfit/post-comparison --only post-track post-protected post-double post-pad post-channel post-locked
+.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/demo-classic/post-comparison --only post-track post-protected post-double post-pad post-channel post-locked
 ```
 
 ### 同网钻孔与保留原记录
@@ -243,8 +244,8 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 对照只在单灯模板的测试副本中给 Q1 的一个焊盘加入直径 0.35 mm 的电镀通孔。这个合成封装用来检验孔位相交和两面连通，不用于选型或制板。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/boardfit_drills.py --out outputs/boardfit/plated-demo
-.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/boardfit/plated-comparison --only pth-emit pth-ledk pth-locked
+.\.venv\Scripts\python.exe scripts/boardfit_drills.py --out outputs/demo-classic/plated-demo
+.\.venv\Scripts\python.exe scripts/boardfit_stress.py --out outputs/demo-classic/plated-comparison --only pth-emit pth-ledk pth-locked
 ```
 
 1. 按 `plated-demo/fixture.json` 选择工程与原壳清单。输入「仅允许移动 Q1，Q1 移到 (33.25,24.5)，禁止重布 LEDK」。确认后应提示 Q1.3 与 LEDK 的过孔相交，不能接受。
@@ -274,7 +275,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\python.exe scripts/boardfit_legacy.py --out outputs/boardfit/legacy-trial
+.\.venv\Scripts\python.exe scripts/boardfit_legacy.py --out outputs/demo-classic/legacy-trial
 ```
 
 ## 查找证据
@@ -293,7 +294,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\python.exe scripts/boardfit_rehearse.py --out outputs/boardfit/rehearsal
+.\.venv\Scripts\python.exe scripts/boardfit_rehearse.py --out outputs/demo-classic/rehearsal
 ```
 
 脚本使用临时配置和独立测试服务，依次运行 Mock 案例、约束压力测试、检错对照、进程恢复、Chrome 操作、十组文字输入和离线页面检查。若已备好本机权重和推理程序，在命令末尾增加 `--local-model qwen3-vl:4b` 即可插入实模命令行、文字输入和浏览器验证。默认彩排无实模步骤。经典工作台在上述离线开关下仅可选 Mock。请勿在彩排期间改动代码或评审目录。
@@ -301,13 +302,13 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 打开彩排目录的 `验收入口.html`，查看同目录 `round.json` 中的完成状态和 `logs/` 中的分项记录。仅当 `phase` 为 `passed` 时整轮彩排完成。若要将完整回归加入该目录的页面，可从项目根目录执行下面两行。日志标签不能复用。缺少嘉立创专业版时，每份官方格式检查将列为待验证。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/boardfit_validate.py --root outputs/boardfit/rehearsal --tag regression --final
-.\.venv\Scripts\python.exe scripts/boardfit_report.py --root outputs/boardfit/rehearsal --round . --final
+.\.venv\Scripts\python.exe scripts/boardfit_validate.py --root outputs/demo-classic/rehearsal --tag regression --final
+.\.venv\Scripts\python.exe scripts/boardfit_report.py --root outputs/demo-classic/rehearsal --round . --final
 ```
 
 合并回归时，最初的独立首页另存为「验收-独立彩排.html」。原始彩排检查在 `logs/offline.json` 中保留。要复核新页面，请在已设置本机 Playwright 模块路径的终端中执行下列命令。第一条会生成 `logs/offline-merged.json`，第二条检查文件摘要。如果模块没有安装在仓库内，请设置 `NODE_PATH` 指向本机已有的模块目录。
 
 ```powershell
-node scripts/boardfit_offline_check.cjs outputs/boardfit/rehearsal
-.\.venv\Scripts\python.exe -B scripts/boardfit_integrity.py --root outputs/boardfit/rehearsal
+node scripts/boardfit_offline_check.cjs outputs/demo-classic/rehearsal
+.\.venv\Scripts\python.exe -B scripts/boardfit_integrity.py --root outputs/demo-classic/rehearsal
 ```

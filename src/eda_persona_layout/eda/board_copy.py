@@ -123,7 +123,7 @@ def _move_native_labels(pcb, previous):
         angle = b.get("angle", 0) - a.get("angle", 0)
         dx, dy = oriented_offset(label["x"] - a["x"], label["y"] - a["y"], angle, "top")
         label.update(x=b["x"] + dx, y=b["y"] + dy)
-        if label.get("angle") is not None:
+        if angle and label.get("angle") is not None:
             label["angle"] = (label["angle"] + angle) % 360
 
 

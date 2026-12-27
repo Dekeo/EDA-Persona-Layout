@@ -66,6 +66,17 @@ _IC = {
         },
     ),
 }
+_IC["usb_shield"] = (
+    30,
+    75,
+    {
+        **_IC["usb"][2],
+        "7": (-40, 45, *_LEFT),
+        "8": (-40, 15, *_LEFT),
+        "9": (-40, -15, *_LEFT),
+        "10": (-40, -45, *_LEFT),
+    },
+)
 _DRIVER = {"1": (-30, 0, *_LEFT), "2": (20, -40, *_DOWN), "3": (20, 40, *_UP)}
 
 # Horizontal primitives run from pin one to pin two, or anode to cathode.

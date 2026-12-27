@@ -1,12 +1,14 @@
-"""Repeat a B3 measurement from frozen inputs and a local project, with no solver or writer."""
+"""Repeat a B3 or B5 measurement from frozen inputs, with no solver or writer."""
 
 import json
 from copy import deepcopy
+from datetime import datetime
 from math import dist
 from pathlib import Path
 
 from ..core.revision_diff import compare_revisions
 from ..core.revision_meta import digest
+from ..eda.board_copy import copper_records
 from ..eda.eprj3 import Eprj3IO
 from ..eda.port_exchange import read_identity
 from ..mechanical.port import Mouth, Placement
@@ -21,11 +23,14 @@ from .store import (
     ReviewStore,
     StalePlan,
     evidence_bytes,
+    file_hash,
+    guard,
     local_path,
     project_files,
     verify_project,
     verify_readback,
     verify_record,
+    verify_review,
 )
 from .verification import geometry, mounting_clearance, read_verified, revision
 
@@ -39,8 +44,14 @@ def _read_original(root):
     files = verify_record(saved)
     plan = json.loads(evidence_bytes(root / "plan.json", saved["evidence"]["plan.json"]))
     if "replacement" not in plan or plan != saved["plan"]:
-        raise ValueError("请选择含完整冻结计划的 B3 评审目录")
+        raise ValueError("请选择含完整冻结计划的 B3 或 B5 评审目录")
     info = deepcopy(plan["replacement"])
+    if info.get("anchored"):
+        from .b5_margins import check_center_limit
+
+        check_center_limit(info.get("threshold_mm"))
+        if plan.get("tolerance_mm") != info["threshold_mm"]:
+            raise StalePlan("B5 换型与整体评审的对中限值不一致。")
     # Deliberately remove the inverse-solver output, including the predicted alignment.
     for key in ("states", "selected", "delta_mm", "routing_preview", "old_plug", "plug"):
         info.pop(key, None)
@@ -52,13 +63,20 @@ def _read_original(root):
         info[key] = inspect_record(record)
     spec = EnclosureSpec.model_validate_json(evidence_bytes(before["spec"], before["spec_hash"]))
     frozen = evidence_bytes(root / "baseline" / "original-shell.json", info["shell_hash"])
-    source = port_conditions(shell_fields(frozen)).get(info["ref"], {})
+    fields = shell_fields(frozen)
+    source = port_conditions(fields).get(info["ref"], {})
     if source != info.get("conditions", {}):
         raise StalePlan("原壳专项公差或插头依据未能与冻结记录匹配。")
     design, copper = read_verified(
         before["project"], measurements=plan.get("component_measurements") or None
     )
     verify_readback(design, files)
+    if info.get("anchored"):
+        from .b5_installation import check_mount_source
+
+        zones = [HeightKeepoutZone.model_validate(z) for z in plan["zones"]]
+        if missing := check_mount_source(design, spec, fields, zones):
+            raise StalePlan("冻结的原壳记录缺少安装依据 · " + " / ".join(missing))
     if before["hash"] != info["base_hash"]:
         raise StalePlan("原板工程与换型基准不符。")
     return saved, info, design, copper, spec
@@ -98,14 +116,45 @@ def audit_replacement(review, project=None):
     }
     if not result["byte_identical"]:
         failures.append("工程字节与评审版本不同")
+    if info.get("anchored"):
+        try:
+            guard(saved["inputs"])
+            result["original_unchanged"] = True
+        except StalePlan as exc:
+            result["original_unchanged"] = False
+            failures.append(str(exc))
+        frozen_files = project_files(saved["baseline"]["project"])
+        result["file_differences"] = sorted(
+            k
+            for k in frozen_files.keys() | manifest.keys()
+            if frozen_files.get(k) != manifest.get(k)
+        )
+        result["attachments"] = {
+            k: frozen_files.get(k) == manifest.get(k)
+            for k in sorted(frozen_files.keys() | manifest.keys())
+            if Path(k).suffix.lower() not in (".esch2", ".epcb2", ".eprj3")
+        }
+        for path, ok in result["attachments"].items():
+            if not ok:
+                failures.append(f"附件或配置已改变 · {path}")
     try:
         actual = Eprj3IO.read(folder)
         verify_readback(actual, manifest)
         result["placement"] = vars(Placement.on_board(actual.get_component(ref), actual.board))
         result["identity"] = read_identity(actual, ref)
-        report = verify_exchange(original, actual, spec, info)
+        frozen_zones = [HeightKeepoutZone.model_validate(z) for z in saved["plan"]["zones"]]
+        report = verify_exchange(original, actual, spec, info, zones=frozen_zones)
         result["measured"] = report["measured"]
         result["old_measured"] = report["original"]
+        if info.get("anchored"):
+            result["pads"] = report["pads"]
+            result["library_blocks"] = report["library_blocks"]
+            result["retention"] = report["retention"]
+            result["installation"] = report["installation"]
+            result["fixed_components"] = len(original.components) - 1
+            result["worst_remaining_mm"] = min(
+                item["remaining_mm"] for item in report["measured"]["margins"].values()
+            )
         result["readback_passed"] = True
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         failures.append(f"型号与插口复算 · {exc}")
@@ -123,6 +172,9 @@ def audit_replacement(review, project=None):
             plug_overrides=plug_for(info),
         )
         result["assembly"] = assembly["status"]
+        result["assembly_reason"] = assembly.get("reason")
+        result["step_coverage"] = assembly["coverage"]
+        result["full_assembly_plug_verified"] = assembly["plug_clearance_verified"]
         result["plug"] = next((v for v in assembly["interfaces"] if v["ref"] == ref), None)
         if errors:
             failures.extend(dict.fromkeys(errors))
@@ -147,6 +199,24 @@ def audit_replacement(review, project=None):
         )
         result["via_count"] = len(copper["vias"])
         result["unrouted_pairs"] = len(copper["unrouted_pairs"])
+        if info.get("anchored"):
+            from .b5_impact import contact_review, copper_witnesses, pending_evidence
+
+            result["schematic"] = copper["schematic"]
+            result["net_count"] = len(original.nets)
+            result["drills_mm"] = copper["mounting_drills_mm"]
+            result["other_nets"] = diff.routing["other_nets"]
+            result["displacement_mm"] = round(sum(m["dist_mm"] for m in diff.layout["moved"]), 6)
+            result["records"] = copper_records(original, actual, result["preserved_nets"])
+            if result["readback_passed"]:
+                proof = copper_witnesses(actual, copper_before, copper, ref, result["changed_nets"])
+                result["necessary_changes"] = proof
+                result["connector_trace_review"] = contact_review(proof)
+                failures.extend(pending_evidence(proof))
+            if not (result["plug"] or {}).get("plug_clearance_verified"):
+                failures.append("插头扫掠未通过")
+            if copper["mounting_drills_mm"] != copper_before["mounting_drills_mm"]:
+                failures.append("固定安装孔孔径发生变化")
         enforce_protected(diff.routing, info["scope"]["protected"])
         if set(result["moved"]) - {ref} or set(result["changed_nets"]) - set(
             info["scope"]["allowed"]
@@ -159,3 +229,82 @@ def audit_replacement(review, project=None):
     verify_record(saved)
     result["passed"] = not failures
     return result
+
+
+def audit_handoff(review, copy):
+    """Recheck a B5 handoff against the sealed review, even after a rollback.
+
+    Only walk the exact synthetic handoff folder from this trial. A moved
+    or modified working project cannot be counted as the original receipt.
+    """
+    try:
+        root = local_path(review)
+        record = ReviewStore(root.parent).get(root.name)
+        old = record["baseline"]
+        candidate = record["candidates"]["local"]
+        replacement = record["plan"]["replacement"]
+        if not replacement.get("synthetic_fixture"):
+            raise ValueError("仅核对合成试验的移交记录")
+        _, references = verify_review(record)
+        project_name = Path(candidate["project"]).name
+        index = Path(project_name) / (project_name + ".eprj3")
+        supplied = Path(copy["project"])
+        # Neither the receipt nor the editable copy gets to choose a file
+        # outside the known handoff directory.
+        base = root.parent / "editable"
+        folder = supplied.parent.parent
+        if folder.parent != base or supplied != folder / index:
+            raise ValueError("不在本次合成评审的移交目录")
+        folder = local_path(folder)
+        receipt_file = local_path(folder / "handoff.json")
+        receipt_hash = file_hash(receipt_file)
+        receipt = shell_fields(evidence_bytes(receipt_file, receipt_hash))
+        created = datetime.fromisoformat(receipt["created"])
+        expected = {
+            "enclosure_spec.json": candidate["spec_hash"],
+            "constraints.json": record["evidence"]["constraints.json"],
+            "original-shell.json": old["evidence"]["original-shell.json"],
+            "exchange.json": candidate["evidence"]["exchange.json"],
+            **{
+                k: record["evidence"][k]
+                for k in ("old-connector.json", "new-connector.json", *replacement["attachments"])
+            },
+        }
+        generation = record["plan"]["generation"] + 1
+        binding = {
+            "created": receipt["created"],
+            "review": root.name,
+            "generation": generation,
+            "choice": "local",
+            "index": index.as_posix(),
+            "hash": candidate["hash"],
+            "baseline_hash": old["hash"],
+            "source_hash": record["inputs"]["source_hash"],
+            "shell_hash": record["inputs"]["shell_hash"],
+            "attachments": expected,
+        }
+        if (
+            created.tzinfo is None
+            or not folder.name.startswith(created.strftime("%Y%m%d-%H%M%S-"))
+            or digest(receipt) != digest(binding)
+            or copy["hash"] != candidate["hash"]
+            or copy["files"] != len(references["local"])
+        ):
+            raise ValueError("移交清单与已接受版本不符")
+        manifest = verify_project(local_path(folder / project_name), candidate["hash"])
+        if manifest != references["local"]:
+            raise ValueError("交付工程与冻结候选的文件清单不同")
+        result = audit_replacement(root, folder / index)
+        if not result["passed"]:
+            raise ValueError(" / ".join(result["issues"]))
+        for key, checksum in {**expected, "handoff.json": receipt_hash}.items():
+            evidence_bytes(folder / key, checksum)
+        result["handoff"] = {
+            "receipt_sha256": receipt_hash,
+            "attachments": expected,
+            "generation": generation,
+            "project_files": len(manifest),
+        }
+        return result
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise StalePlan(f"编辑副本复核未通过 · {exc}") from exc

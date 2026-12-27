@@ -7,8 +7,7 @@ from ..agents.topologies import controller
 from ..core.models import BoardOutline, CircuitDesign, ComponentSpec, Point2D, origin
 from ..critic.critic import DesignCritic
 from ..eda.eprj3 import Eprj3IO
-from ..persona.profile import get_builtin_profile, load_profile_safe, save_profile
-from ..persona.profiler import StyleProfiler
+from ..persona.profile import get_builtin_profile
 from ..persona.schematic_restyler import (
     SchematicRestyler,
     verify_netlist_equivalence,
@@ -97,38 +96,43 @@ def wish(case, out, workflow, record):
     )
 
 
-def style_transfer(case, out, workflow, record):
-    design = controller("STM32-Minimal").to_design()
-    details = {}
-    for preset in case.input["presets"]:
-        profile = get_builtin_profile(preset)
-        styled = SchematicRestyler.apply(design, profile)
-        project = _project(styled.design, out / preset)
-        readback = Eprj3IO.read(project.parent)
-        extracted = StyleProfiler.extract_from_projects([project.parent])
-        evidence = out / preset / "extracted_profile.json"
-        save_profile(extracted.profile, evidence)
-        record.artifacts.update({preset: str(project), preset + "_profile": str(evidence)})
-        details[preset] = {
-            "wiring": extracted.profile.wiring_style,
-            "power": extracted.profile.power_rail_style,
-            "recognized": extracted.profile.wiring_style == profile.wiring_style
-            and extracted.profile.power_rail_style == profile.power_rail_style,
-            "equivalent": verify_netlist_equivalence(
-                design, readback, styled.net_rename_map
-            ).is_equivalent
-            and not verify_pin_connections(readback),
-            "title_intrusions": len(DesignCritic.audit(readback).title_block_intrusions),
-        }
-    record.metrics.update(
-        styles=details,
-        equivalent=all(x["equivalent"] for x in details.values()),
-        recognized=all(x["recognized"] for x in details.values()),
-        distinct_styles=all(
-            len({x[key] for x in details.values()}) == 2 for key in ("wiring", "power")
-        ),
-        title_intrusions=sum(x["title_intrusions"] for x in details.values()),
+def panel_review(case, out, workflow, record):
+    """Replay the production panel workflow. run_case validates all saved streams."""
+    from ..boardfit.cases import example
+    from ..boardfit.verification import format_edition
+    from ..boardfit.workflow import Studio
+
+    key = case.input["example"]
+    if key not in {"A", "C"}:
+        raise ValueError("Unknown panel review example")
+    studio = Studio(out)
+    with format_edition(None):
+        result = example(studio, key)
+    run, evidence = result["run"], result["evidence"]
+    candidate = run["candidates"][run["recommended"]]
+    folder = Path(candidate["project"])
+    before = Eprj3IO.read(run["baseline"]["project"])
+    actual = Eprj3IO.read(folder)
+    record.artifacts.update(
+        evidence=str(studio.root / run["id"] / "case.json"),
+        eprj3=str(folder / (folder.name + ".eprj3")),
     )
+    record.metrics.update(
+        overlaps=len(actual.find_pcb_overlaps()),
+        unrouted_pairs=candidate["checks"]["unrouted_pairs"],
+        equivalent=verify_netlist_equivalence(before, actual, {}).is_equivalent,
+        title_intrusions=len(DesignCritic.audit(actual).title_block_intrusions),
+        pin_errors=len(verify_pin_connections(actual)),
+    )
+    if key == "A":
+        windows = evidence["windows"]
+        record.metrics.update(windows=len(windows), max_offset_mm=max(windows.values()))
+    else:
+        record.metrics.update(
+            intercepted=all(ref in evidence["intercepted"] for ref in ("S1", "D2")),
+            accepted=evidence["accepted_hash"] == candidate["hash"] != run["baseline"]["hash"],
+            restored=evidence["restored_hash"] == run["baseline"]["hash"],
+        )
 
 
 def placement(case, out, workflow, record):
@@ -220,31 +224,6 @@ def small_enclosure(case, out, workflow, record):
     )
 
 
-def sparse_profile(case, out, workflow, record):
-    profile, warnings = load_profile_safe(case.asset("profile"))
-    design = controller("Sparse").to_design()
-    for c in design.components:
-        c.package = ""
-    project = _project(design, out)
-    extracted = StyleProfiler.extract_from_projects([project.parent])
-    path = out / "profile_evidence.json"
-    path.write_text(extracted.model_dump_json(indent=2), encoding="utf-8")
-    record.artifacts.update(reference=str(project), evidence=str(path))
-    record.metrics.update(
-        warnings=warnings + extracted.warnings,
-        fallback_fields=extracted.fallback_fields,
-        warning_count=len(warnings + extracted.warnings),
-        fallback_count=len(extracted.fallback_fields),
-        profile_defaulted=bool(warnings)
-        and profile.grid_mm == 2.54
-        and profile.gnd_name == "VSS"
-        and profile.wiring_style == "net_label_modular",
-        project_defaulted=bool(extracted.source_projects)
-        and "preferred_passive_package" in extracted.fallback_fields
-        and extracted.profile.preferred_passive_package == "0603",
-    )
-
-
 def self_heal(case, out, workflow, record):
     design = controller("STM32-Faults").to_design()
     cap = design.get_component(case.input["electrolytic"])
@@ -307,7 +286,4 @@ def self_heal(case, out, workflow, record):
     )
 
 
-SCENARIOS = {
-    f.__name__: f
-    for f in (wish, style_transfer, placement, small_enclosure, sparse_profile, self_heal)
-}
+SCENARIOS = {f.__name__: f for f in (wish, panel_review, placement, small_enclosure, self_heal)}

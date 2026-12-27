@@ -12,7 +12,7 @@ import httpx
 from ..boardfit.port_records import millimetres
 from ..boardfit.source_page import raster_info
 from ..core.revision_meta import sha256
-from .local_gguf import offline_model
+from .local_gguf import LocalGGUF, offline_model
 from .provider import (
     LLMError,
     ProviderConfig,
@@ -42,6 +42,23 @@ _busy = Lock()
 
 
 def transcribe(model, image):
+    return _transcribe_local(model, image, PROMPT, SCHEMA)
+
+
+def transcribe_local_fields(model, image, *, prompt, fields):
+    """Alternate literal questions for a local drawing. Never consult a provider."""
+    if os.getenv("EDA_PERSONA_OFFLINE_ONLY") != "1" or not isinstance(model, LocalGGUF):
+        raise ValueError("需要离线模式和本次启动的本机 GGUF 进程")
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {k: {"type": "string", "maxLength": 24} for k in fields},
+        "required": list(fields),
+    }
+    return _transcribe_local(model, image, prompt, schema)
+
+
+def _transcribe_local(model, image, prompt, schema):
     mime, _, _ = raster_info(image)
     if not getattr(model, "projector_sha", None):
         raise ValueError("当前进程未加载经过校验的视觉投影文件")
@@ -59,7 +76,7 @@ def transcribe(model, image):
                     "url": f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
                 },
             },
-            {"type": "text", "text": PROMPT},
+            {"type": "text", "text": prompt},
         ]
         response = model._client.post(
             "/v1/chat/completions",
@@ -72,7 +89,7 @@ def transcribe(model, image):
                 "max_tokens": 400,
                 "response_format": {
                     "type": "json_schema",
-                    "json_schema": {"name": "measurements", "strict": True, "schema": SCHEMA},
+                    "json_schema": {"name": "measurements", "strict": True, "schema": schema},
                 },
             },
             timeout=210,
@@ -84,7 +101,7 @@ def transcribe(model, image):
         result = json.loads(message)
         if (
             not isinstance(result, dict)
-            or set(result) != set(FIELDS)
+            or set(result) != set(schema["required"])
             or any(not isinstance(n, str) or len(n) > 24 for n in result.values())
             or reply.get("finish_reason") != "stop"
         ):
@@ -97,8 +114,8 @@ def transcribe(model, image):
             "projector_sha256": model.projector_sha,
             "image_sha256": sha256(image),
             "mode": "llama-server --offline --mmproj (local) --chat-template chatml",
-            "prompt": PROMPT,
-            "schema": SCHEMA,
+            "prompt": prompt,
+            "schema": schema,
             "values": result,
             "raw": message,
             "usage": data["usage"],

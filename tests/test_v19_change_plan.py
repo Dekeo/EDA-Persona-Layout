@@ -340,21 +340,8 @@ def test_19_08_legacy_session_baseline_selection_and_official_download_guard(wor
             }
 
         before = hashes()
-        post(
-            c,
-            "/api/style/learn-apply",
-            candidates=[
-                {
-                    "key": "use_module_boxes",
-                    "value": True,
-                    "action": "save",
-                    "source": "review test",
-                    "evidence": "手动增加模块框",
-                }
-            ],
-        )
-        post(c, "/api/style/learn-undo")
-        post(c, "/api/style/reset")
+        for action in ("learn-apply", "learn-undo", "reset"):
+            assert c.post(f"/api/style/{action}", json={"candidates": []}).status_code == 404
         assert hashes() == before
 
 

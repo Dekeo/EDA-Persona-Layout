@@ -21,20 +21,17 @@ from eda_persona_layout.eda.eprj3_stream import parse_document_blocks, serialize
 from eda_persona_layout.persona.profile import (
     get_builtin_profile,
     list_builtin_profiles,
-    load_profile,
-    load_profile_safe,
-    save_profile,
 )
-from eda_persona_layout.persona.profiler import StyleProfiler
 from eda_persona_layout.persona.schematic_restyler import (
     SchematicRestyler,
+    layout_project_copy,
     verify_netlist_equivalence,
     verify_pin_connections,
 )
 
 
 def mcu_system() -> CircuitDesign:
-    """Case 02. Logical STM32 minimum system; footprints are placement envelopes."""
+    """Logical STM32 minimum system; footprints are placement envelopes."""
     parts: list[ComponentSpec] = []
     nets: dict[str, list[tuple[str, str]]] = {}
 
@@ -101,7 +98,7 @@ def test_discover_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     ("preset", "power", "package"),
     [("modular_netlabel", "+3V3", "0603"), ("compact_signal_flow", "3V3", "0402")],
 )
-def test_extract_projects(tmp_path: Path, preset: str, power: str, package: str) -> None:
+def test_template_round_trip(tmp_path: Path, preset: str, power: str, package: str) -> None:
     d = mcu_system()
     style = get_builtin_profile(preset)
     styled = SchematicRestyler.apply(d, style).design
@@ -110,46 +107,14 @@ def test_extract_projects(tmp_path: Path, preset: str, power: str, package: str)
             c.package = package
             c.lcsc_part = "C14663" if c.value == "100nF" else "C25804"
     root = Eprj3IO.write(styled, tmp_path)
-    report = StyleProfiler.extract_from_projects([root])
-    assert report.profile.wiring_style == style.wiring_style
-    assert power in {r.net_name for r in styled.power_rails}
-    assert report.profile.power_rail_style == style.power_rail_style
-    assert report.profile.preferred_passive_package == package
-    assert report.profile.preferred_lcsc_parts[f"100nF:{package}"] == "C14663"
-    assert report.stats["wire_count"] == len(styled.wires)
-    assert report.source_projects == [str(root)]
-
-
-def test_sparse_inputs(tmp_path: Path) -> None:
-    d = demo_design()
-    d.net_labels.clear()
-    for c in d.components:
-        c.package = ""
-    report = StyleProfiler.extract_from_projects([Eprj3IO.write(d, tmp_path), tmp_path / "missing"])
-    assert {
-        "net_labels",
-        "preferred_lcsc_parts",
-        "preferred_passive_package",
-        "source_projects",
-    } <= set(report.fallback_fields)
-    assert report.warnings and report.profile.preferred_passive_package == "0603"
-    path = tmp_path / "partial.json"
-    path.write_text('{"profile_name":"kept","grid_mm":0,"gnd_name":"VSS"}')
-    p, warnings = load_profile_safe(path)
-    assert warnings and p.grid_mm == 2.54 and p.gnd_name == "VSS" and p.profile_name == "kept"
-    path.write_text("{")
-    assert load_profile_safe(path)[1]
-    assert StyleProfiler.extract_from_designs([]).fallback_fields
-    save_profile(p, path)
-    assert load_profile(path) == p and not load_profile_safe(path)[1]
-
-
-def test_infer_vertical_flow() -> None:
-    d = demo_design()
-    for c in d.components:
-        c.sch_pos.x = 10
-        c.sch_pos.y = 100 if c.role in ("connector", "power") else 40
-    assert StyleProfiler.extract_from_designs([d]).profile.signal_flow == "top_to_bottom"
+    saved = Eprj3IO.read(root)
+    assert power in {rail.net_name for rail in styled.power_rails}
+    assert all(
+        c.package == package for c in saved.components if c.role in ("passive", "decoupling")
+    )
+    assert saved.get_component("C2").lcsc_part == "C14663"
+    assert len(saved.wires) == len(styled.wires)
+    assert verify_netlist_equivalence(styled, saved, {}).is_equivalent
 
 
 def test_mcu_comparison(tmp_path: Path) -> None:
@@ -283,33 +248,17 @@ def test_preserves_native_symbols_and_renames_existing_copper(tmp_path: Path) ->
     assert next(source.rglob("*.esch2")).read_bytes() == crlf + before[len(prefix) :]
 
 
-def test_cli(tmp_path: Path) -> None:
-    runner = CliRunner()
-    assert "modular_netlabel" in runner.invoke(app, ["profile-list"]).output
+def test_fixed_template_copy(tmp_path: Path) -> None:
     root = Eprj3IO.write(demo_design(), tmp_path / "source")
-    profile = tmp_path / "profile.json"
-    assert (
-        runner.invoke(
-            app, ["profile-extract", str(root), str(root), "--out", str(profile)]
-        ).exit_code
-        == 0
-    )
-    for choice in ("modular_netlabel", str(profile)):
-        out = tmp_path / "restyled"
-        result = runner.invoke(app, ["restyle", str(root), "--profile", choice, "--out", str(out)])
-        assert result.exit_code == 0, result.output
-        assert "100% equivalent" in result.output and "intrusions: 0" in result.output
-        assert (out / "sch_before.svg").exists()
-        after = ET.parse(out / "sch_after.svg").getroot()
-        assert after.find(".//*[@id='schematic-style']") is not None
-        if choice == "modular_netlabel":
-            assert after.findall(".//*[@data-module-box]")
-    assert (
-        runner.invoke(
-            app, ["restyle", str(root), "--profile", "unknown", "--out", str(out)]
-        ).exit_code
-        != 0
-    )
+    out = tmp_path / "copy"
+    result = layout_project_copy(root, out, bridge=LcedaCliBridge(dry_run=True))
+    assert result["audit"]["passed"] and not result["title_block_intrusions"]
+    assert (out / "sch_before.svg").exists()
+    after = ET.parse(out / "sch_after.svg").getroot()
+    assert after.find(".//*[@id='schematic-style']") is not None
+    assert after.findall(".//*[@data-module-box]")
+    with pytest.raises(ValueError):
+        layout_project_copy(root, out, "unknown")
 
 
 @pytest.mark.skipif(discover_lceda_executable() is None, reason="Official EasyEDA CLI unavailable")
@@ -322,10 +271,7 @@ def test_official_format(tmp_path: Path) -> None:
     source = Eprj3IO.write(mcu_system(), tmp_path / "input")
     for preset in list_builtin_profiles():
         dest = tmp_path / preset
-        result = runner.invoke(
-            app, ["restyle", str(source), "--profile", preset, "--out", str(dest)]
-        )
-        assert result.exit_code == 0, result.output
+        layout_project_copy(source, dest, preset, bridge=bridge)
         projects.append(dest / source.name)
     for project in projects:
         for suffix in ("esch2", "ecfg", "epcb2"):

@@ -459,7 +459,9 @@ class ReviewStore:
         if not path.exists() and not write:
             yield None
             return
-        mode = "rwc" if write and not marker.exists() else "rw"
+        # Reading an existing review must also work from read-only media.
+        # Only the explicit transactional write path can create a database.
+        mode = ("rwc" if not marker.exists() else "rw") if write else "ro"
         try:
             with (
                 closing(
@@ -474,7 +476,9 @@ class ReviewStore:
                     db.commit()
                     try:
                         self._checkpoint(db)
-                    except (sqlite3.DatabaseError, OSError, ReviewStorageError) as exc:
+                    except Exception as exc:
+                        # Any checkpoint failure occurs strictly after commit.
+                        # The caller must never move the saved project or retry.
                         raise CheckpointDelayed() from exc
         except sqlite3.DatabaseError as exc:
             raise ReviewStorageError("版本库正忙、不可读或已损坏") from exc

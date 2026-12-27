@@ -1,9 +1,7 @@
 """Synthetic folder projects only. No network or installed editor required."""
 
 from pathlib import Path
-from threading import Thread
 
-import httpx
 import pytest
 
 from eda_persona_layout.cli import demo_design
@@ -19,14 +17,12 @@ from eda_persona_layout.eda.eprj3_stream import (
 )
 from eda_persona_layout.eda.native_builder import _position_wire_names
 from eda_persona_layout.eda.sch_connectivity import resolve_part, trace_sheet
-from eda_persona_layout.persona.learner import learn_from_edit
-from eda_persona_layout.persona.profile import get_builtin_profile, load_personal
+from eda_persona_layout.persona.profile import get_builtin_profile
 from eda_persona_layout.persona.schematic_restyler import (
     SchematicRestyler,
-    restyle_project,
+    layout_project_copy,
     verify_restyle_independent,
 )
-from eda_persona_layout.web.server import create_server
 
 OFFLINE = LcedaCliBridge(dry_run=True)
 
@@ -59,9 +55,7 @@ def test_copy_and_cut(project, tmp_path):
     body["partId"] = "mismatched"
     save(path, blocks)
     before = path.read_bytes()
-    result = restyle_project(
-        project, tmp_path / "out", get_builtin_profile("modular_netlabel"), bridge=OFFLINE
-    )
+    result = layout_project_copy(project, tmp_path / "out", "modular_netlabel", bridge=OFFLINE)
     dest = Path(result["project_path"]).parent
     assert result["audit"]["passed"] and result["pcb_hash_unchanged"]
     assert result["audit"]["verification_source"] == "offline_sch_geometry"
@@ -91,9 +85,7 @@ def test_ambiguous_and_multi_page(project, tmp_path):
     save(path, blocks)
     before = path.read_bytes()
     with pytest.raises(ValueError, match="C1.*ambiguous"):
-        restyle_project(
-            project, tmp_path / "out", get_builtin_profile("modular_netlabel"), bridge=OFFLINE
-        )
+        layout_project_copy(project, tmp_path / "out", "modular_netlabel", bridge=OFFLINE)
     assert not (tmp_path / "out").exists()
     path.with_name("P2.esch2").write_bytes(before)
     with pytest.raises(ValueError, match="单页"):
@@ -109,130 +101,20 @@ def renamed(project, origin, target):
     save(path, blocks)
 
 
-@pytest.fixture
-def edited(project, tmp_path):
+def test_conflicting_names(project, tmp_path):
     renamed(project, "3V3", "5V")
-    d = Eprj3IO.read_schematic(project)
-    after = Eprj3IO.write(
-        SchematicRestyler.apply(d, get_builtin_profile("modular_netlabel")).design,
-        tmp_path / "edited",
-    )
-    renamed(after, "5V", "+5V")
-    path, blocks = sheet(after)
-    for b in blocks:
-        if b.doc_type == "FOOTPRINT":
-            for _, m in b.active("META"):
-                if m["title"] == "0402":
-                    m["title"] = "0603"
-    save(path, blocks)
-    return after
 
-
-def test_conflicting_names(project, edited, tmp_path):
-    rules = {r["key"]: r for r in learn_from_edit(project, edited)["candidates"]}
-    assert rules["use_module_boxes"]["value"] is True
-    assert rules["wiring_style"]["value"] == "net_label_modular"
-    assert rules["power_rail_style"]["value"] == "plus_prefix"
-    assert rules["preferred_passive_package"]["value"] == "0603"
-    assert "单独确认" in rules["preferred_passive_package"]["evidence"]
     renamed(project, "VBUS", "+5V")
-    result = restyle_project(
+    result = layout_project_copy(
         project,
         tmp_path / "safe",
-        get_builtin_profile("modular_netlabel"),
+        "modular_netlabel",
         bridge=OFFLINE,
         preserve_net_names=False,
     )
     assert result["warnings"] and "5V" not in result["net_rename_map"]
     nets = Eprj3IO.read_schematic(Path(result["project_path"])).nets
     assert {"5V", "+5V"} <= {n.net_name for n in nets}
-    assert not any(
-        r["key"] == "power_rail_style" for r in learn_from_edit(project, edited)["candidates"]
-    )
-
-
-def test_personal_api(project, edited, tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "eda_persona_layout.persona.schematic_restyler.discover_lceda_executable", lambda: None
-    )
-    monkeypatch.setattr("eda_persona_layout.persona.audit.discover_lceda_executable", lambda: None)
-    monkeypatch.setattr(
-        "eda_persona_layout.agents.orchestrator.discover_lceda_executable",
-        lambda: None,
-        raising=False,
-    )
-    with create_server(port=0, output_root=tmp_path / "runs") as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with httpx.Client(
-                base_url=f"http://127.0.0.1:{server.server_port}", timeout=90, trust_env=False
-            ) as client:
-
-                def post(path, **body):
-                    r = client.post("/api/" + path, json=body)
-                    r.raise_for_status()
-                    return r.json()
-
-                path = "/api/style/personal"
-                assert "modular_netlabel" in client.get(path).json()["builtin_profiles"]
-                extracted = post("style/extract", project_paths=[str(project)], save=True)
-                pref = extracted["preferences"]["preferred_passive_package"]
-                assert pref["sources"] == [project.name] and pref["support_count"] == 1
-                edited_pref = (
-                    client.put(
-                        path,
-                        json={
-                            "preferences": {
-                                "preferred_passive_package": {"enabled": False},
-                                "component_pitch_x_mm": {"value": 26.5},
-                            }
-                        },
-                    )
-                    .raise_for_status()
-                    .json()
-                )
-                assert edited_pref["profile"]["preferred_passive_package"] == "0603"
-                assert load_personal().effective().component_pitch_x_mm == 26.5
-                candidates = post(
-                    "style/learn-from-edit", generated_dir=str(project), edited_dir=str(edited)
-                )["candidates"]
-                for c in candidates:
-                    c["action"] = {
-                        "use_module_boxes": "save",
-                        "preferred_passive_package": "once",
-                    }.get(c["key"], "ignore")
-                result = post("style/learn-apply", candidates=candidates)
-                assert result["once"] == {"preferred_passive_package": "0603"}
-                assert load_personal().preferences["preferred_passive_package"].value == "0402"
-                assert load_personal().effective().use_module_boxes
-                assert not post("style/learn-undo")["profile"]["use_module_boxes"]
-                result = post(
-                    "restyle",
-                    source_path=str(project),
-                    output_dir=str(tmp_path / "copy"),
-                    use_personal_style=True,
-                )
-                assert result["audit"]["passed"] and Path(result["after_svg"]).exists()
-                assert Path(result["project_dir"]).is_dir()
-                assert client.get(result["before_svg_url"]).status_code == 200
-                assert client.get(result["after_svg_url"]).status_code == 200
-                auto_restyle = post("restyle", source_path=str(project), use_personal_style=True)
-                assert (
-                    auto_restyle["audit"]["passed"] and Path(auto_restyle["project_dir"]).is_dir()
-                )
-                run = post("wish", wish_text="555呼吸灯", use_personal_style=True)
-                assert run["style_profile"]["component_pitch_x_mm"] == 26.5
-                revised = post(
-                    "runs/" + run["run_id"] + "/chat",
-                    message="增加一颗指示灯",
-                    use_personal_style=False,
-                )
-                assert revised["style_profile"]["profile_name"] == "modular_netlabel"
-                assert post("style/reset")["profile"]["component_pitch_x_mm"] == 25.4
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 def test_unit_suffix_resolution():
@@ -313,11 +195,11 @@ def test_native_net_text_dedup():
 
 
 def test_rejects_source_and_modified_pcb(project, tmp_path):
-    preset = get_builtin_profile("modular_netlabel")
+    preset = "modular_netlabel"
     with pytest.raises(ValueError, match="separate"):
-        restyle_project(project, project.parent, preset, bridge=OFFLINE)
+        layout_project_copy(project, project.parent, preset, bridge=OFFLINE)
     project_copy = Path(
-        restyle_project(project, tmp_path / "other", preset, bridge=OFFLINE)["project_path"]
+        layout_project_copy(project, tmp_path / "other", preset, bridge=OFFLINE)["project_path"]
     ).parent
     next(project_copy.rglob("*.epcb2")).write_bytes(b"changed")
     check = verify_restyle_independent(project, project_copy, OFFLINE)

@@ -319,7 +319,6 @@ def test_mixed_providers_routing_chat_context_and_redaction(workspace, caplog):
                     "architect": refs[0],
                     "critic": refs[1],
                     "placement": refs[2],
-                    "style_profiler": refs[2],
                 },
             },
         ).raise_for_status()

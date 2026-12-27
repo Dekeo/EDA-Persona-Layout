@@ -43,6 +43,7 @@
               <option value="C">C　单灯与按键</option>
               <option value="import">导入本地工程</option>
             </select>
+            <a id="bf-b5" class="b5-entry" href="/?case=B5" target="_blank" rel="noopener">B5 · 原壳换型与真实件筛查 ↗</a>
             <div id="bf-import" hidden>
               <label for="bf-project">.eprj3 或工程目录</label>
               <input id="bf-project" placeholder="粘贴本机路径" autocomplete="off">
@@ -276,9 +277,9 @@
 
               <form id="wish-form" class="wish-form" novalidate>
                 <div class="chips">
-                  <label class="chip" title="原理图风格">
+                  <label class="chip" title="原理图排版模板">
                     <svg class="ic"><use href="#i-folder" /></svg>
-                    <select name="style_preset" aria-label="原理图风格"></select>
+                    <select name="style_preset" aria-label="原理图排版模板"></select>
                   </label>
                   <label class="chip" title="快捷模板">
                     <svg class="ic"><use href="#i-bolt" /></svg>
@@ -310,7 +311,7 @@
                       </div>
                       <select name="model_choice" id="model-choice" class="mini-select" aria-label="模型与调度方式">
                         <optgroup label="智能编排">
-                          <option value="mode:role_routing">✨ 五角色分模型协同（按设置）</option>
+                          <option value="mode:role_routing">✨ 四角色分模型协同（按设置）</option>
                           <option value="mode:active">⚡ 当前激活供应商</option>
                           <option value="mode:mock">🧪 Mock · 离线生成</option>
                         </optgroup>
@@ -403,12 +404,12 @@
                       <h3>执行方式</h3>
                       <p>选择硬件设计工作流的模型调度方式。</p>
                     </header>
-                    <div class="set-row" data-keywords="execution_mode 调度模式 单模型 五角色 role_routing single">
+                    <div class="set-row" data-keywords="execution_mode 调度模式 单模型 四角色 role_routing single">
                       <div class="set-label"><strong>调度模式</strong><small>execution_mode</small></div>
                       <div class="set-control">
                         <div class="segmented" id="exec-mode" role="radiogroup" aria-label="调度模式">
                           <button type="button" role="radio" data-mode="single">单模型统一执行</button>
-                          <button type="button" role="radio" data-mode="role_routing">五角色分模型协同</button>
+                          <button type="button" role="radio" data-mode="role_routing">四角色分模型协同</button>
                         </div>
                       </div>
                     </div>
@@ -417,7 +418,7 @@
                   <article class="set-card">
                     <header class="set-card-head">
                       <h3>主模型与自动回退</h3>
-                      <p>当未为单个角色指定模型时，使用默认主模型；主模型失败时按回退链切换。</p>
+                      <p>架构师默认使用主模型，失败时按回退链切换。其余环节默认运行确定性算法。</p>
                     </header>
                     <div class="set-row" data-keywords="default_model 默认主模型 主模型">
                       <div class="set-label"><strong>默认主模型</strong><small>留空时使用当前激活供应商默认模型</small></div>
@@ -437,40 +438,33 @@
 
                   <article class="set-card">
                     <header class="set-card-head">
-                      <h3>五角色独立模型编排（SubAgent 路由）</h3>
+                      <h3>四角色独立模型编排（SubAgent 路由）</h3>
                       <p>支持跨不同供应商、不同中转站、官方 API 与本地 Ollama 自由混搭（例如：供应商 A 做架构师，供应商 B 做独立审查官）。</p>
                     </header>
-                    <p class="set-mode-hint" id="role-mode-hint" hidden>当前为「单模型统一执行」，切换为「五角色分模型协同」后以下编排才会生效。</p>
-                    <div class="set-row" data-keywords="role_models style_profiler 风格画像师">
-                      <div class="set-label"><strong>1. Style Profiler · 风格画像师</strong><small>role_models.style_profiler</small></div>
-                      <div class="set-control">
-                        <span class="set-value" id="val-role-style_profiler"></span>
-                        <button type="button" class="pick-model" data-slot="role:style_profiler">选择模型…</button>
-                      </div>
-                    </div>
+                    <p class="set-mode-hint" id="role-mode-hint" hidden>当前为「单模型统一执行」，切换为「四角色分模型协同」后以下编排才会生效。</p>
                     <div class="set-row" data-keywords="role_models architect 电路架构师">
-                      <div class="set-label"><strong>2. Circuit Architect · 电路架构师</strong><small>role_models.architect</small></div>
+                      <div class="set-label"><strong>1. Circuit Architect · 电路架构师</strong><small>role_models.architect</small></div>
                       <div class="set-control">
                         <span class="set-value" id="val-role-architect"></span>
                         <button type="button" class="pick-model" data-slot="role:architect">选择模型…</button>
                       </div>
                     </div>
                     <div class="set-row" data-keywords="role_models schematic 原理图师">
-                      <div class="set-label"><strong>3. Schematic Restyler · 原理图师</strong><small>role_models.schematic</small></div>
+                      <div class="set-label"><strong>2. Schematic · 原理图师</strong><small>role_models.schematic</small></div>
                       <div class="set-control">
                         <span class="set-value" id="val-role-schematic"></span>
                         <button type="button" class="pick-model" data-slot="role:schematic">选择模型…</button>
                       </div>
                     </div>
                     <div class="set-row" data-keywords="role_models placement 物理布局师">
-                      <div class="set-label"><strong>4. Placement Solver · 物理布局师</strong><small>role_models.placement</small></div>
+                      <div class="set-label"><strong>3. Placement Solver · 物理布局师</strong><small>role_models.placement</small></div>
                       <div class="set-control">
                         <span class="set-value" id="val-role-placement"></span>
                         <button type="button" class="pick-model" data-slot="role:placement">选择模型…</button>
                       </div>
                     </div>
                     <div class="set-row" data-keywords="role_models critic 电气审查官">
-                      <div class="set-label"><strong>5. Electrical Critic · 电气审查官</strong><small>role_models.critic</small></div>
+                      <div class="set-label"><strong>4. Electrical Critic · 电气审查官</strong><small>role_models.critic</small></div>
                       <div class="set-control">
                         <span class="set-value" id="val-role-critic"></span>
                         <button type="button" class="pick-model" data-slot="role:critic">选择模型…</button>
@@ -761,48 +755,6 @@ prices/demo.json</pre>
         <button type="button" id="reasoning-auto" aria-label="自动推理" title="自动" aria-pressed="true">∞</button>
       </div>
     </section>
-
-    <!-- Retired view. Keep its public fragment IDs inert for older integrations. -->
-    <div id="persona" hidden inert>
-      <span id="ps-reset"></span>
-      <span id="ps-tab-habits"></span>
-      <span id="ps-tab-restyle"></span>
-      <span id="ps-tab-learn"></span>
-      <span id="ps-habits"></span>
-      <span id="ps-hist-input"></span>
-      <span id="ps-hist-pick"></span>
-      <span id="ps-hist-add"></span>
-      <span id="ps-hist-list"></span>
-      <span id="ps-extract-preview"></span>
-      <span id="ps-extract-save"></span>
-      <span id="ps-pref-summary"></span>
-      <span id="ps-preview-banner"></span>
-      <span id="ps-pref-list"></span>
-      <span id="ps-reset-bottom"></span>
-      <span id="ps-restyle"></span>
-      <span id="ps-src"></span>
-      <span id="ps-out"></span>
-      <span id="ps-use-personal"></span>
-      <span id="ps-preset-wrap"></span>
-      <span id="ps-preset"></span>
-      <span id="ps-preserve"></span>
-      <span id="ps-restyle-progress"></span>
-      <span id="ps-restyle-msg"></span>
-      <span id="ps-restyle-timer"></span>
-      <span id="ps-restyle-run"></span>
-      <span id="ps-restyle-result"></span>
-      <span id="ps-learn"></span>
-      <span id="ps-gen"></span>
-      <span id="ps-edit"></span>
-      <span id="ps-learn-run"></span>
-      <span id="ps-cand-card"></span>
-      <span id="ps-cand-count"></span>
-      <span id="ps-cand-warn"></span>
-      <span id="ps-cand-list"></span>
-      <span id="ps-learn-apply"></span>
-      <span id="ps-learn-undo"></span>
-      <span id="ps-history"></span>
-    </div>
 
     <dialog id="extension-preview" class="extension-dialog" aria-labelledby="extension-title">
       <div class="dialog-head">

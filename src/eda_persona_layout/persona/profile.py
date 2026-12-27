@@ -1,13 +1,8 @@
-"""Serializable schematic style preferences."""
+"""Fixed schematic templates and validated presets from enabled plugins."""
 
-import json
-import os
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from threading import RLock
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Name = Annotated[str, Field(min_length=1)]
@@ -81,7 +76,7 @@ def get_profile(name: str) -> StyleProfile:
         return get_builtin_profile(name)
     profile = available_profiles().get(name)
     if profile is None:
-        raise ValueError(f"未知或已停用的风格预设 {name}")
+        raise ValueError(f"未知或已停用的排版模板 {name}")
     return profile.model_copy(deep=True)
 
 
@@ -89,137 +84,3 @@ def get_builtin_profile(name: str) -> StyleProfile:
     if name not in _PROFILES:
         raise ValueError(f"Unknown profile {name!r}. Available: {', '.join(_PROFILES)}")
     return _PROFILES[name].model_copy(deep=True)
-
-
-def save_profile(profile: StyleProfile, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(profile.model_dump_json(indent=2) + "\n", encoding="utf-8")
-
-
-def load_profile(path: Path) -> StyleProfile:
-    return StyleProfile.model_validate_json(path.read_text(encoding="utf-8-sig"))
-
-
-def load_profile_safe(path: Path) -> tuple[StyleProfile, list[str]]:
-    profile = StyleProfile(profile_name=path.stem or "fallback")
-    warnings = []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            raise TypeError("expected an object")
-    except (OSError, ValueError, TypeError) as exc:
-        return profile, [f"{path}: using default profile ({exc})"]
-    for name in StyleProfile.model_fields:
-        if name not in data:
-            warnings.append(f"{name}: missing, using default")
-            continue
-        try:
-            setattr(profile, name, data[name])
-        except ValidationError as exc:
-            warnings.append(f"{name}: using default ({exc.errors()[0]['msg']})")
-    warnings.extend(
-        f"{k}: unknown field ignored" for k in data.keys() - StyleProfile.model_fields.keys()
-    )
-    return profile, warnings
-
-
-PERSONAL_FIELDS = tuple(
-    k for k in StyleProfile.model_fields if k not in ("profile_name", "description")
-)
-STYLE_LOCK = RLock()
-
-
-class Preference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    value: Any
-    enabled: bool = True
-    sources: list[str] = Field(default_factory=list)
-    support_count: int = Field(default=0, ge=0)
-    confidence: float = Field(default=0, ge=0, le=1)
-    fallback_reason: str | None = None
-
-
-def default_preferences():
-    default = StyleProfile(profile_name="personal")
-    return {
-        key: Preference(value=getattr(default, key), fallback_reason="暂无工程证据，使用默认值")
-        for key in PERSONAL_FIELDS
-    }
-
-
-class PersonalStyle(BaseModel):
-    preferences: dict[str, Preference] = Field(default_factory=default_preferences)
-    history: list[dict] = Field(default_factory=list)
-
-    def effective(self, once=None):
-        # Validate stored values even if a preference is temporarily disabled.
-        values = StyleProfile(
-            profile_name="personal", **{k: p.value for k, p in self.preferences.items()}
-        )
-        result = StyleProfile(profile_name="personal")
-        for k, p in self.preferences.items():
-            if p.enabled:
-                setattr(result, k, getattr(values, k))
-        for k, value in (once or {}).items():
-            if k not in PERSONAL_FIELDS:
-                raise ValueError("未知个人风格项")
-            setattr(result, k, value)
-        return result
-
-    def payload(self):
-        return {
-            **self.model_dump(),
-            "profile": self.effective().model_dump(),
-            "builtin_profiles": list_builtin_profiles(),
-        }
-
-
-def personal_path():
-    return (
-        Path(os.environ.get("EDA_PERSONA_CONFIG_DIR") or Path.home() / ".eda-persona")
-        / "personal_style.json"
-    )
-
-
-def load_personal():
-    path = personal_path()
-    if not path.exists():
-        return PersonalStyle()
-    style = PersonalStyle.model_validate_json(path.read_bytes())
-    style.preferences = {**default_preferences(), **style.preferences}
-    style.effective()
-    return style
-
-
-def save_personal(style):
-    style.effective()
-    with STYLE_LOCK:
-        path = personal_path()
-        path.parent.mkdir(exist_ok=True, parents=True)
-        with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf8", delete=False) as f:
-            f.write(style.model_dump_json(indent=2))
-        try:
-            Path(f.name).replace(path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
-    return style
-
-
-def edit_personal(changes):
-    with STYLE_LOCK:
-        style = load_personal()
-        for key, change in changes.items():
-            if key not in PERSONAL_FIELDS:
-                raise ValueError("未知个人风格项")
-            current = style.preferences[key].model_dump()
-            if not isinstance(change, dict):
-                change = {"value": change}
-            if (
-                change.get("value", current["value"]) != current["value"]
-                and "sources" not in change
-            ):
-                current.update(
-                    sources=["手动设置"], support_count=1, confidence=1, fallback_reason=None
-                )
-            style.preferences[key] = Preference.model_validate({**current, **change})
-        return save_personal(style)

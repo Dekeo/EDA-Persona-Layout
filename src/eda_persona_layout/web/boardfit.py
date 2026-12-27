@@ -15,6 +15,7 @@ from ..eda.board_shape import outline_radius
 from ..eda.component_dimensions import KEY as MEASUREMENTS
 from ..eda.eprj3 import Eprj3IO
 from ..eda.saved_pads import Footprints
+from .b5_workspace import B5Workspace
 from .port_workspace import PortWorkspace
 
 
@@ -84,13 +85,14 @@ def board_view(design, *, copper=False):
 class PanelWorkspace:
     _drawing_limit = 4 * 1024 * 1024
 
-    def __init__(self, root, model=None):
+    def __init__(self, root, model=None, *, survey=None):
         self.studio = Studio(root, model)
         self.drafts = {}
         self.lock = Lock()
         self._native_lock = Lock()
         self._drawings = OrderedDict()
         self.ports = PortWorkspace(self)
+        self.b5 = B5Workspace(self.studio.root / "b5", model, survey)
 
     def _drawing(self, artifact, manifest, measurements=None):
         # Each request verifies the files first. Only the immutable rendering
@@ -184,6 +186,8 @@ class PanelWorkspace:
             return self._open(body)
         if action.startswith("b3-"):
             return self.ports.handle(action, body)
+        if action.startswith("b5-"):
+            return self.b5.handle(action, body)
         if action == "history":
             return self.studio.store.history_page(before=body.get("before"))
         if action == "plan":

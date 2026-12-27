@@ -350,7 +350,6 @@ def test_slider_anchors_and_csp():
             "pointerdown",
             "PATCH",
             "/api/reasoning",
-            "use_personal_style = false",
             "target.reasoning_effort",
         )
     )
@@ -359,6 +358,9 @@ def test_slider_anchors_and_csp():
     for marker in (
         'data-view="persona"',
         "个人风格与旧图重排",
+        "use_personal_style",
+        "style_profiler",
+        "Style Profiler",
         "data-enclosure-toggle",
         "data-persona-toggle",
         "persona-state",

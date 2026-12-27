@@ -2,14 +2,14 @@
 
 [返回工作台说明](../README.md) · [G1–G6 验收表](acceptance/boardfit.md) · [其他案例与原壳格式](boardfit-examples.md)
 
-双击本机的 `outputs/boardfit-b3/验收入口.html`，可直接检查原件、直接替换、补偿后三栏，打开工程位置和原始证据。工作台需要启动本机服务。从项目根目录运行下列 PowerShell 命令。
+在仓库根目录运行以下 PowerShell 命令。工作台从仓库模板新建合成测试副本，可检查原件、直接替换、补偿后三栏。六触点加四个固定焊盘的示例另见 [B5](boardfit-b5.md)。
 
 ```powershell
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
-.\.venv\Scripts\eda-persona.exe ui --case B3 --port 0 --output-root outputs/boardfit-b3/workbench
+.\.venv\Scripts\eda-persona.exe ui --case B3 --port 0 --output-root outputs/demo-b3/workbench
 ```
 
-默认在本机随机空闲端口打开工作台。也可双击验收入口同目录的「启动工作台.cmd」。按 Ctrl+C 结束这次服务。若 Windows 询问是否终止该批处理，输入 Y。重启后点击「评审记录」，可打开已生成的方案或查看回滚历史。未生成的核对草稿只在当前会话保留。
+默认在本机随机空闲端口打开工作台。按 Ctrl+C 结束这次服务。重启后点击「评审记录」，可打开已生成的方案或查看回滚历史。未生成的核对草稿只在当前会话保留。
 
 ## 五分钟操作
 
@@ -85,8 +85,8 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 $eda = '.\.venv\Scripts\eda-persona.exe'
 $py = '.\.venv\Scripts\python.exe'
-& $eda boardfit --case B3 --out outputs/boardfit-b3/replay
-& $eda boardfit --case all --out outputs/boardfit-b3/legacy-replay
+& $eda boardfit --case B3 --out outputs/demo-b3/replay
+& $eda boardfit --case all --out outputs/demo-b3/legacy-replay
 ```
 
 B3 命令从新目录构造示例。若目标已存在，会创建独立的 `replay-时间-编号` 目录。命令打印实际结果和编辑副本位置。`B3/scenario.json` 按分组记录测量、冲突和候选。`B3/inputs` 提供各型号的原图、JSON 和一份七页 PDF。`all` 保持四例兼容性。命令行演示不调用视觉模型。
@@ -104,7 +104,7 @@ B3 命令从新目录构造示例。若目标已存在，会创建独立的 `rep
 若要从保存的评审再核对一份工程，使用以下只读命令。请将 `$root` 指向命令实际生成的 B3 文件夹。结果使用冻结原壳与两份核定 JSON，独立读取原理图、PCB、焊盘和铜线。即使项目哈希改变，也会尝试给出具体几何或电气差异。通过时退出码为 0。命令不会改写输入工程和档案。
 
 ```powershell
-$root = 'outputs/boardfit-b3/replay/B3'
+$root = 'outputs/demo-b3/replay/B3'
 $record = Get-Content -Raw -Encoding utf8 "$root/scenario.json" | ConvertFrom-Json
 $case = $record.groups.shift
 & $eda boardfit-recheck "$root/$($case.id)" --project $case.editable.project
@@ -117,21 +117,21 @@ $case = $record.groups.shift
 前两条命令使用本地 `pdftoppm`。独立图像实测还需本地权重、投影和 `llama-server`。原生保存重开复核需要完全离线的嘉立创 EDA 专业版，使用 `LCEDA_PRO_PATH` 或自动探测。每次使用新目录，所有测试只确认合成夹具。无需联网。
 
 ```powershell
-& $py scripts/boardfit_b3_materials.py --out outputs/boardfit-b3/materials-replay
-& $py scripts/boardfit_b3_controls.py --out outputs/boardfit-b3/controls-replay
-& $py scripts/boardfit_b3_blind.py --out outputs/boardfit-b3/blind-replay
-& $py scripts/boardfit_b3_vision_stress.py --out outputs/boardfit-b3/vision-stress-replay
-& $py scripts/boardfit_b3_leaders.py --out outputs/boardfit-b3/leaders-replay
-& $py scripts/boardfit_b3_native.py (Split-Path -Parent $case.editable.project) --out outputs/boardfit-b3/native-replay
+& $py scripts/boardfit_b3_materials.py --out outputs/demo-b3/materials-replay
+& $py scripts/boardfit_b3_controls.py --out outputs/demo-b3/controls-replay
+& $py scripts/boardfit_b3_blind.py --out outputs/demo-b3/blind-replay
+& $py scripts/boardfit_b3_vision_stress.py --out outputs/demo-b3/vision-stress-replay
+& $py scripts/boardfit_b3_leaders.py --out outputs/demo-b3/leaders-replay
+& $py scripts/boardfit_b3_native.py (Split-Path -Parent $case.editable.project) --out outputs/demo-b3/native-replay
 ```
 
 浏览器复测使用本机 Chrome 和已安装的 Node Playwright。脚本通过项目虚拟环境启动私有工作台，限定同源回环。需要时设置 `NODE_PATH` 指向本机现有模块目录。可分别省去 `--vision`、`--native`，仅测结构化操作。浏览器输出目录必须是新目录。
 
 ```powershell
-node scripts/boardfit_b3_browser.cjs outputs/boardfit-b3/browser-replay --vision --native
-node scripts/boardfit_b3_browser.cjs outputs/boardfit-b3/old-board-replay --import
-node scripts/boardfit_b3_browser.cjs outputs/boardfit-b3/constraints-replay --constraints
-node scripts/boardfit_b3_browser.cjs outputs/boardfit-b3/correction-replay --leaders
+node scripts/boardfit_b3_browser.cjs outputs/demo-b3/browser-replay --vision --native
+node scripts/boardfit_b3_browser.cjs outputs/demo-b3/old-board-replay --import
+node scripts/boardfit_b3_browser.cjs outputs/demo-b3/constraints-replay --constraints
+node scripts/boardfit_b3_browser.cjs outputs/demo-b3/correction-replay --leaders
 ```
 
 四条命令分别检查读图交付、无料号板导入、文字保护、无表格箭头图和校正。第一条和第四条命令所用的模型文件不随工程提供。导入脚本只在其新建的夹具中改动材料，测试生成前原图变化及接受前 JSON 变化的拦截。第二条命令输出的 `input` 保留旧板和原壳，`materials` 保留独立记录和关联 PDF。
@@ -139,8 +139,8 @@ node scripts/boardfit_b3_browser.cjs outputs/boardfit-b3/correction-replay --lea
 单文件格式校验可能提示 `REF_UNVERIFIABLE`，因为 META 引用了同一工程的其他文档。对于本轮每份单板、单页的合成样例，可用下列命令保存原始回执，再离线核对 `.eprj3` 索引中的页、原理图、PCB 和板卡编号。第二条命令只适用于这些文档和提示结构符合预期的样例。
 
 ```powershell
-& $py scripts/boardfit_b3_validate.py $root --out outputs/boardfit-b3/format-replay
-& $py scripts/boardfit_b3_validate.py --link-receipts outputs/boardfit-b3/format-replay --out outputs/boardfit-b3/references-replay
+& $py scripts/boardfit_b3_validate.py $root --out outputs/demo-b3/format-replay
+& $py scripts/boardfit_b3_validate.py --link-receipts outputs/demo-b3/format-replay --out outputs/demo-b3/references-replay
 ```
 
 各台机器的模型输出、工程 UUID、运行时长和文件摘要可能不同，应按输入与实际回读重新核实。历史 `outputs/boardfit` 中的代码指纹属于当时版本。不要覆盖该目录或使用旧证据替代本次结果。

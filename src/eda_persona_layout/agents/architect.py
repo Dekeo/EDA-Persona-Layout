@@ -328,10 +328,7 @@ class ArchitectAgent:
                 )
             else:
                 plan = controller(brief.project_name, buck=True)
-            if current_design is None and (
-                brief.personal_style is not None
-                or style.profile_name not in list_builtin_profiles()
-            ):
+            if current_design is None and style.profile_name not in list_builtin_profiles():
                 # Apply defaults only to generic chip passives on a new draft.
                 dimensions = {"0402": (1, 0.5), "0603": (1.6, 0.8), "0805": (2, 1.25)}
                 package = style.preferred_passive_package
