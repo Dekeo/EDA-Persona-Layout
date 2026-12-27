@@ -12,7 +12,11 @@ Python 3.11+ · [MIT](LICENSE) · AI Agent 赛道 · #嘉立创EDA AI生态热�
 
 工作台在独立副本上生成可编辑的原理图和 PCB。Python 包名 `eda_persona_layout` 和启动命令 `eda-persona` 保持兼容。
 
-[B5 两分钟走查](docs/boardfit-b5.md) · [快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+[B6 原壳限移与补证](docs/boardfit-b6.md) · [B5 两分钟走查](docs/boardfit-b5.md) · [快速开始](#快速开始) · [B3 换型与图纸核对](docs/boardfit-b3.md) · [案例与原壳格式](docs/boardfit-examples.md) · [目标验收表](docs/acceptance/boardfit.md) · [开发检查](#开发检查) · [进阶指南](docs/workflows.md)
+
+## B6 · 原壳最多让 0.32 mm，够不够？
+
+在「真实错孔 → 量测导入」用合成示例试 0.299、0.300 和 0.320 mm。沿刻度看最少要挪多少、离对中还差多少，再补一项插深读数，核对前后变化。[两分钟操作与命令行复算](docs/boardfit-b6.md) 还展示了怎样核对“只能原位”和“只出报告”的生效范围。外部量测始终只读。
 
 ## B5 · J1 停产，能保住原壳吗？
 

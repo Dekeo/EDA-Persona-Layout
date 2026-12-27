@@ -3,6 +3,7 @@
 This module only makes new synthetic projects. It never annotates an import.
 """
 
+from decimal import Decimal
 from itertools import pairwise
 from uuid import uuid4
 
@@ -64,6 +65,14 @@ def fixture_profile():
     """Build just the in-memory teaching case. No routing, files or approvals."""
     design = _test_board()
     spec = build_enclosure_spec(design, ConstraintExtractor.extract(design))
+    # Specify the S-10 drawing from its exact nominal dimensions. Deriving the
+    # opening from two world coordinates first would give a 5.3999999999999995
+    # datum for a 5.4 mm drawing. Never round values on an imported sheet.
+    opening = next(row for row in spec.side_cutouts if row.designator == "J1")
+    gap = Decimal(str(opening.tolerance_mm))
+    opening.width_mm = float(Decimal(str(design.get_component("J1").footprint_depth_mm)) + gap)
+    thicknesses = (spec.wall_thickness_mm, spec.standoff_height_mm, spec.board_thickness_mm)
+    opening.z_bottom_mm = float(sum(Decimal(str(v)) for v in thicknesses) - gap / 2)
     data = spec.model_dump()
     data["connector_checks"] = {
         "J1": {

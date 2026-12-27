@@ -15,8 +15,11 @@ from ..mechanical.port import Mouth, Placement
 from ..persona.schematic_restyler import verify_netlist_equivalence
 from ..placement.constraints import HeightKeepoutZone
 from ..placement.enclosure_handoff import EnclosureSpec
-from ..placement.local_revision import enforce_protected
+from ..placement.local_revision import enforce_protected, pose
+from .b5_authorization import require_receipt, travel_mm
+from .b5_constraints import constraints
 from .panel import rules_for, shell_fields
+from .pcb_travel import check_disk_travel, disk_displacement
 from .port_records import PortRecord, inspect_record, port_conditions
 from .replacement import plug_for, verify_exchange
 from .store import (
@@ -46,12 +49,19 @@ def _read_original(root):
     if "replacement" not in plan or plan != saved["plan"]:
         raise ValueError("请选择含完整冻结计划的 B3 或 B5 评审目录")
     info = deepcopy(plan["replacement"])
+    permission_issue = None
     if info.get("anchored"):
         from .b5_margins import check_center_limit
 
         check_center_limit(info.get("threshold_mm"))
         if plan.get("tolerance_mm") != info["threshold_mm"]:
             raise StalePlan("B5 换型与整体评审的对中限值不一致。")
+        try:
+            require_receipt(saved)
+        except StalePlan as exc:
+            # An old review is still readable. Never synthesize the permission
+            # it would have needed under today's parser or rewrite its files.
+            permission_issue = exc.reason
     # Deliberately remove the inverse-solver output, including the predicted alignment.
     for key in ("states", "selected", "delta_mm", "routing_preview", "old_plug", "plug"):
         info.pop(key, None)
@@ -79,7 +89,7 @@ def _read_original(root):
             raise StalePlan("冻结的原壳记录缺少安装依据 · " + " / ".join(missing))
     if before["hash"] != info["base_hash"]:
         raise StalePlan("原板工程与换型基准不符。")
-    return saved, info, design, copper, spec
+    return saved, info, design, copper, spec, permission_issue
 
 
 def audit_replacement(review, project=None):
@@ -89,7 +99,7 @@ def audit_replacement(review, project=None):
     No files in the candidate or report directory are written.
     """
     root = local_path(review)
-    saved, info, original, copper_before, spec = _read_original(root)
+    saved, info, original, copper_before, spec, permission_issue = _read_original(root)
     candidate = saved["candidates"]["local"]
     folder = Eprj3IO.project_root(
         local_path(project if project is not None else candidate["project"])
@@ -142,6 +152,32 @@ def audit_replacement(review, project=None):
         verify_readback(actual, manifest)
         result["placement"] = vars(Placement.on_board(actual.get_component(ref), actual.board))
         result["identity"] = read_identity(actual, ref)
+        if info.get("anchored"):
+            origin, observed = (pose(d.get_component(ref)) for d in (original, actual))
+            result["travel_mm"] = travel_mm(ref, origin, observed, None)
+            result["pcb_displacement"] = disk_displacement(original, actual, ref)
+            result["authorization_version"] = info.get("authorization", {}).get("version")
+            if permission_issue:
+                # A measurement and today's interpretation can explain a
+                # legacy failure. Neither is evidence of past consent.
+                try:
+                    _, literal = constraints(
+                        saved["plan"]["instruction"],
+                        ref,
+                        {c.designator for c in original.components},
+                        {n.net_name for n in original.nets},
+                    )
+                    result["unconfirmed_limits"] = literal
+                    if literal["preview_only"]:
+                        failures.append("原文限定只读，未授权改版副本。")
+                    travel_mm(ref, origin, observed, literal["max_shift_mm"])
+                    check_disk_travel(ref, result["pcb_displacement"], literal["max_shift_mm"])
+                except (KeyError, ValueError) as exc:
+                    failures.append(f"原文复核 · {exc}")
+                raise ValueError(permission_issue)
+            result["max_shift_mm"] = info["authorization"]["max_shift_mm"]
+            result["preview_only"] = info["authorization"]["preview_only"]
+            result["approval_digest"] = saved["plan"]["approval_digest"]
         frozen_zones = [HeightKeepoutZone.model_validate(z) for z in saved["plan"]["zones"]]
         report = verify_exchange(original, actual, spec, info, zones=frozen_zones)
         result["measured"] = report["measured"]
@@ -206,7 +242,7 @@ def audit_replacement(review, project=None):
             result["net_count"] = len(original.nets)
             result["drills_mm"] = copper["mounting_drills_mm"]
             result["other_nets"] = diff.routing["other_nets"]
-            result["displacement_mm"] = round(sum(m["dist_mm"] for m in diff.layout["moved"]), 6)
+            result["displacement_mm"] = result["travel_mm"]
             result["records"] = copper_records(original, actual, result["preserved_nets"])
             if result["readback_passed"]:
                 proof = copper_witnesses(actual, copper_before, copper, ref, result["changed_nets"])
@@ -228,6 +264,50 @@ def audit_replacement(review, project=None):
     verify_project(folder, checksum)
     verify_record(saved)
     result["passed"] = not failures
+    return result
+
+
+def recheck(review, project=None, *, strict=False):
+    """Report the forward calculation and sealed file integrity independently."""
+    errors = (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError)
+    try:
+        result = audit_replacement(review, project)
+    except errors as exc:
+        result = {"passed": False, "issues": [str(exc)]}
+
+    result["project_passed"] = result["passed"]
+    result["project_scope"] = (
+        "指定工程与冻结基准、回读、几何及离线连通。"
+        if project is not None
+        else "评审工程与冻结基准、回读、几何及离线连通。"
+    )
+    integrity = {
+        "checked": strict,
+        "passed": None,
+        "issues": [],
+        "scope": "评审目录的冻结基准、计划、约束、全部候选工程及登记的评审文件。"
+        if strict
+        else "未核验全部评审文件。加 --strict 可核验评审目录。",
+    }
+    result["review_integrity"] = integrity
+    if strict:
+        try:
+            root = local_path(review)
+            saved = ReviewStore(root.parent).get(root.name)
+            if local_path(Path(saved["baseline"]["project"]).parent.parent) != root:
+                raise StalePlan("评审编号与冻结的基准目录不匹配。")
+            verify_review(saved)
+            required = {"exchange.json", "checks.json", "routing-impact.json"}
+            for kind, artifact in saved["candidates"].items():
+                missing = required - set(artifact.get("evidence", {}))
+                if missing:
+                    raise StalePlan(f"候选目录 {kind} 缺少评审摘要 " + "、".join(sorted(missing)))
+            integrity["passed"] = True
+        except errors as exc:
+            integrity["passed"] = False
+            integrity["issues"].append(str(exc))
+            result["issues"].append(f"评审文件核验 · {exc}")
+            result["passed"] = False
     return result
 
 

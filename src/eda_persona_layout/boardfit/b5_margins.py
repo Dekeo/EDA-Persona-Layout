@@ -6,7 +6,7 @@ must be present even to report this bound. No setting or authority flows
 from these conditional calculations into a writer or a placement solver.
 """
 
-from math import fsum
+from decimal import Decimal, localcontext
 
 from ..mechanical.port import ASSEMBLY_CLEARANCE_MM
 
@@ -19,43 +19,46 @@ def check_center_limit(value):
         raise ValueError(f"B5 对中限值须大于零且不超过 {B5_CENTER_LIMIT_MM:g} mm")
 
 
-def _round(v):
-    return round(v, 10) + 0.0
+def _number(v):
+    return None if v is None else float(v or 0)
 
 
 def _balance(label, terms, costs, *, support=0):
     """Each entry is a named observation and a multiplier in the same mm system."""
 
     def total(seq):
-        return fsum(value * weight for _, value, weight in seq if value is not None)
+        return sum(
+            (
+                Decimal(str(value)) * Decimal(str(weight))
+                for _, value, weight in seq
+                if value is not None
+            ),
+            Decimal(0),
+        )
 
     if any(v is not None and v < 0 or factor < 0 for _, v, factor in costs):
         raise ValueError("余量扣减项不可为负")
     missing = [name for name, v, _ in terms + costs if v is None]
-    nominal = _round(total(terms)) if all(v is not None for _, v, _ in terms) else None
-    ceiling = None if nominal is None else _round(nominal - total(costs))
+    nominal = total(terms) if all(v is not None for _, v, _ in terms) else None
+    ceiling = None if nominal is None else nominal - total(costs)
     bound = None
     # Independently solve each vertical half space, even when the locked
     # standoff has not yet been measured. Never substitute its limit for it.
     if support and all(k == "支柱高" or v is not None for k, v, _ in terms + costs):
         base = total([item for item in terms if item[0] != "支柱高"])
-        bound = _round((total(costs) - base) / support)
+        bound = (total(costs) - base) / support
     return {
         "label": label,
         "status": (
-            "blocked"
-            if ceiling is not None and ceiling < -1e-7
-            else "review"
-            if missing
-            else "within"
+            "blocked" if ceiling is not None and ceiling < 0 else "review" if missing else "within"
         ),
-        "nominal_mm": nominal,
-        "upper_bound_mm": ceiling,
-        "remaining_mm": None if missing else ceiling,
+        "nominal_mm": _number(nominal),
+        "upper_bound_mm": _number(ceiling),
+        "remaining_mm": None if missing else _number(ceiling),
         "missing": missing,
         "terms": [{"name": k, "mm": v, "coefficient": s} for k, v, s in terms],
         "deductions": [{"name": k, "mm": v, "coefficient": s} for k, v, s in costs],
-        "standoff_bound_mm": bound,
+        "standoff_bound_mm": _number(bound),
     }
 
 
@@ -73,10 +76,20 @@ def _vertical_bounds(rows, current):
     contradictions = (
         floor is not None
         and ceiling is not None
-        and floor > ceiling + 1e-7
+        and floor > ceiling
         or any(rows[k]["status"] == "blocked" for k in ("bottom", "plug_bottom", "top", "plug_top"))
     )
     complete = floor is not None and ceiling is not None and current is not None
+    # The individual balances already include the exact input stack. Taking
+    # their minimum avoids subtracting rounded JSON endpoints again.
+    margin = (
+        min(
+            current,
+            *(rows[k]["remaining_mm"] for k in ("bottom", "plug_bottom", "top", "plug_top")),
+        )
+        if complete
+        else None
+    )
     return {
         "low_mm": floor,
         "high_mm": ceiling,
@@ -85,7 +98,7 @@ def _vertical_bounds(rows, current):
         "upper_bounds": high,
         "missing": sorted(absent | ({"支柱高"} if current is None else set())),
         "status": "blocked" if contradictions else "within" if complete else "review",
-        "remaining_mm": _round(min(current - floor, ceiling - current)) if complete else None,
+        "remaining_mm": margin,
     }
 
 
@@ -193,7 +206,11 @@ def _one(sheet, side, profile):
 
 def independent_margins(sheet, profiles):
     """Bounds only. No new position, approved dimension or clearance is returned."""
-    return {side: _one(sheet, side, profile) for side, profile in profiles.items()}
+    with localcontext() as context:
+        # Keep the same precision as the signed travel study even when inputs
+        # differ by hundreds of decimal places. Round only in the UI.
+        context.prec = 660
+        return {side: _one(sheet, side, profile) for side, profile in profiles.items()}
 
 
 def report_conflicts(limits, add):
@@ -210,7 +227,7 @@ def report_conflicts(limits, add):
             )
         height = report["standoff"]
         lo, hi = height["low_mm"], height["high_mm"]
-        if lo is not None and hi is not None and lo > hi + 1e-7:
+        if lo is not None and hi is not None and lo > hi:
             add(
                 side + ".limits.standoff",
                 f"{name} · 支柱高下界 {lo:g} mm 高于上界 {hi:g} mm，竖向约束无交集。",

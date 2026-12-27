@@ -1,5 +1,6 @@
 """BoardFit AI. Preview, freeze, solve on copies, reread, then review."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,12 @@ from ..placement.local_revision import (
 from ..placement.metrics import evaluate_layout
 from ..placement.solver import PhysicsEnclosurePlacer
 from ..placement.wire_sizes import describe_gauges, gauge_locks
+from .b5_authorization import (
+    bind_confirmed_write,
+    comparison_choice,
+    require_authorization,
+    require_plan,
+)
 from .dimensions import dimensions
 from .panel import (
     Draft,
@@ -189,6 +196,8 @@ class Studio:
         self.root = output_path(root)
         self.store = ReviewStore(self.root)
         self._plans = {}
+        self._inflight = {}
+        self._comparisons = {}
         self._lock = Lock()
         self.model = model
 
@@ -678,9 +687,20 @@ class Studio:
         self._remember(draft, preview, spec, rules, locks, {})
         return preview
 
-    def _remember(self, draft, preview, spec, rules, locks, files):
+    def _remember(self, draft, preview, spec, rules, locks, files, *, request=None):
         self._guard(draft)
         with self._lock:
+            if request is not None and self._inflight.get(draft.key) is not request:
+                raise StalePlan("试算期间需求已更新或取消，未签发旧计划。")
+            if "comparison_digest" in preview:
+                approved = self._require_comparison(draft, preview["comparison_digest"])
+                result = preview["replacement"]
+                if (
+                    not result.get("anchored")
+                    or comparison_choice(result, draft.generation, preview["instruction"])
+                    not in approved
+                ):
+                    raise StalePlan("本次原话、保护范围或候选与比选结果不一致。")
 
             def cost(blobs):
                 return sum(map(len, blobs.values()))
@@ -690,20 +710,81 @@ class Studio:
                 or sum(cost(p[-1]) for p in self._plans.values()) + cost(files) > 64 * 1024 * 1024
             ):
                 self._plans.pop(next(iter(self._plans)))
-            self._plans[preview["id"]] = deepcopy((draft, preview, spec, rules, locks, files))
+            # Keep the issued digest outside the mutable plan. Re-hashing a
+            # different instruction cannot renew an old confirmation.
+            issued = preview.get("approval_digest")
+            self._plans[preview["id"]] = deepcopy(
+                (draft, preview, spec, rules, locks, issued, files)
+            )
 
     def discard(self, rid):
         with self._lock:
             self._plans.pop(rid, None)
 
-    def discard_replacements(self, draft, *, plan_id=None):
+    def discard_replacements(self, draft, *, plan_id=None, keep_comparison=False):
         """An edit supersedes the prior approval. Back cancels just the displayed plan."""
         with self._lock:
-            for rid, (prior, preview, *_) in list(self._plans.items()):
-                if plan_id is not None and rid != plan_id:
-                    continue
-                if "replacement" in preview and prior.key == draft.key:
-                    del self._plans[rid]
+            self._drop_replacements(draft, plan_id)
+            if not keep_comparison and plan_id is None:
+                self._comparisons.pop(draft.key, None)
+
+    def begin_comparison(self, draft, *, session_bound):
+        """A submitted workbench comparison lives only in its issuing Studio."""
+        with self._lock:
+            self._drop_replacements(draft)
+            self._comparisons.pop(draft.key, None)
+            if not session_bound:
+                return None
+            ticket = object()
+            self._comparisons[draft.key] = ticket
+            return ticket
+
+    def finish_comparison(self, draft, ticket, reviewed, choices):
+        if ticket is None:
+            return
+        with self._lock:
+            if self._comparisons.get(draft.key) is not ticket:
+                raise StalePlan("比选期间需求已更新，旧结果已失效。")
+            self._comparisons[draft.key] = (reviewed, frozenset(choices))
+
+    def choose_comparison(self, draft, reviewed):
+        with self._lock:
+            self._require_comparison(draft, reviewed)
+            self._drop_replacements(draft)
+
+    def _require_comparison(self, draft, reviewed):
+        bound = self._comparisons.get(draft.key)
+        if not isinstance(reviewed, str) or not isinstance(bound, tuple) or bound[0] != reviewed:
+            raise StalePlan("本次比选已失效，请按新要求重新比选。")
+        return bound[1]
+
+    def _drop_replacements(self, draft, plan_id=None):
+        if plan_id is None:
+            self._inflight.pop(draft.key, None)
+        for rid, (prior, preview, *_) in list(self._plans.items()):
+            if plan_id is not None and rid != plan_id:
+                continue
+            if "replacement" in preview and prior.key == draft.key:
+                del self._plans[rid]
+
+    @contextmanager
+    def _assessing_replacement(self, draft, comparison_digest):
+        # Keep unrelated projects responsive during geometry and route checks.
+        # The publication check and all revocations share one critical section.
+        request = object()
+        with self._lock:
+            if comparison_digest is not None:
+                self._require_comparison(draft, comparison_digest)
+            else:
+                self._comparisons.pop(draft.key, None)
+            self._drop_replacements(draft)
+            self._inflight[draft.key] = request
+        try:
+            yield request
+        finally:
+            with self._lock:
+                if self._inflight.get(draft.key) is request:
+                    del self._inflight[draft.key]
 
     def plan_replacement(
         self,
@@ -724,81 +805,95 @@ class Studio:
         transcriptions=None,
         original_assignment=None,
         b5_advice=None,
+        comparison_digest=None,
     ):
         """Assessment is read-only. A usable ID requires a reviewed, bounded exchange."""
-        self.discard_replacements(draft)
-        self._guard(draft)
-        bundle = SourceBundle()
-        for key, raw, page in (("old", old, old_page), ("new", new, new_page)):
-            rec = bundle.add(key, raw, page, json_file=(json_files or {}).get(key))
-            if snapshot := (json_snapshots or {}).get(key):
-                bundle.files[key + "-source.json"] = snapshot
-            data = (transcriptions or {}).get(key)
-            verify_transcription(rec, data)
-            if data:
-                import json
+        with self._assessing_replacement(draft, comparison_digest) as request:
+            self._guard(draft)
+            bundle = SourceBundle()
+            for key, raw, page in (("old", old, old_page), ("new", new, new_page)):
+                rec = bundle.add(key, raw, page, json_file=(json_files or {}).get(key))
+                if snapshot := (json_snapshots or {}).get(key):
+                    bundle.files[key + "-source.json"] = snapshot
+                data = (transcriptions or {}).get(key)
+                verify_transcription(rec, data)
+                if data:
+                    import json
 
-                bundle.files[key + "-vision.json"] = json.dumps(
-                    data, ensure_ascii=False, indent=2, allow_nan=False
-                ).encode()
-        result, rules, poses = assess(
-            draft,
-            bundle.checked(),
-            ref,
-            text,
-            original_assignment=original_assignment,
-            approve_scope=approve_scope,
-            locked=locked,
-            protected=protected,
-            tolerance=tolerance,
-        )
-        plan = replacement_preview(draft, result, text, routing_rules(draft.design))
-        plan["mounting_keepouts_mm"] = {
-            r.designator: r.keepout_radius_mm for r in rules.mounting_keepouts
-        }
-        self._guard(draft)
-        bundle.checked()
-        if result["outcome"] in READY:
-            # This stays outside the engineering result. Seal the display-only
-            # transcript for this very instruction in the one-use approval.
-            if b5_advice is not None:
-                from .b5_reading import frozen_reading
+                    bundle.files[key + "-vision.json"] = json.dumps(
+                        data, ensure_ascii=False, indent=2, allow_nan=False
+                    ).encode()
+            result, rules, poses = assess(
+                draft,
+                bundle.checked(),
+                ref,
+                text,
+                original_assignment=original_assignment,
+                approve_scope=approve_scope,
+                locked=locked,
+                protected=protected,
+                tolerance=tolerance,
+            )
+            plan = replacement_preview(draft, result, text, routing_rules(draft.design))
+            plan["mounting_keepouts_mm"] = {
+                r.designator: r.keepout_radius_mm for r in rules.mounting_keepouts
+            }
+            self._guard(draft)
+            bundle.checked()
+            if result["outcome"] in READY:
+                if result.get("anchored"):
+                    require_authorization(result, original=draft.design, spec=draft.spec)
+                if comparison_digest is not None:
+                    plan["comparison_digest"] = comparison_digest
+                # This stays outside the engineering result. Seal the display-only
+                # transcript for this very instruction in the one-use approval.
+                if b5_advice is not None:
+                    from .b5_reading import frozen_reading
 
-                if not result.get("anchored") or not result.get("synthetic_fixture"):
-                    raise ValueError("本机文字比照仅支持十焊盘合成夹具")
-                reading = frozen_reading(text, result, b5_advice)
-                plan["b5_advice"] = deepcopy(reading["advice"])
-            plan["id"] = uuid4().hex
-            plan["approval_digest"] = digest(plan)
-            self._remember(draft, plan, draft.spec, rules, poses, bundle.files)
-        return plan
+                    if not result.get("anchored") or not result.get("synthetic_fixture"):
+                        raise ValueError("本机文字比照仅支持十焊盘合成夹具")
+                    reading = frozen_reading(text, result, b5_advice)
+                    plan["b5_advice"] = deepcopy(reading["advice"])
+                plan["id"] = uuid4().hex
+                plan["approval_digest"] = digest(plan)
+                self._remember(draft, plan, draft.spec, rules, poses, bundle.files, request=request)
+            return plan
 
     def confirm(self, rid, *, approval_digest=None):
         with self._lock:
             if rid not in self._plans:
                 raise ValueError("计划已使用或失效，请重新预览")
-            draft, plan, spec, rules, locks, files = self._plans.pop(rid)
+            draft, plan, spec, rules, locks, issued, files = self._plans.pop(rid)
         replacement = plan.get("replacement")
         exchange = None
         inputs = _inputs(draft)
-        if replacement:
+        if issued is not None or "replacement" in plan:
             if (
-                not approval_digest
-                or plan["approval_digest"] != approval_digest
+                not isinstance(replacement, dict)
+                or plan.get("id") != rid
+                or not approval_digest
+                or plan.get("approval_digest") != approval_digest
                 or digest({k: v for k, v in plan.items() if k != "approval_digest"})
                 != approval_digest
             ):
                 raise StalePlan("请复核换型目标和尺寸，再明确确认本次换型。")
+            if replacement.get("anchored") and plan.get("tolerance_mm") != replacement.get(
+                "threshold_mm"
+            ):
+                raise StalePlan("B5 换型与整体评审的对中限值不一致。")
+            if issued != approval_digest:
+                raise StalePlan("本次确认与签发时的计划及约束不一致。")
             exchange = exchange_for(replacement)
             inputs["replacement_inputs"] = replacement["bindings"]
             guard(inputs)
             if replacement.get("anchored"):
                 from .b5_installation import draft_gaps
 
-                if plan.get("tolerance_mm") != replacement["threshold_mm"]:
-                    raise StalePlan("B5 换型与整体评审的对中限值不一致。")
+                require_plan(plan, locks)
+                auth = require_authorization(replacement, original=draft.design, spec=spec)
                 if missing := draft_gaps(draft):
                     raise StalePlan("原壳证据不完整 · " + " / ".join(missing))
+                exchange = bind_confirmed_write(exchange, auth)
         self._guard(draft)
         start = perf_counter()
         folder = output_path(self.root) / rid
@@ -828,6 +923,14 @@ class Studio:
                 "dimensions": plan["dimensions"],
                 "zone_origin": "PCB lower-left, mm",
                 "pose_origin_mm": draft.design.board.origin.model_dump(),
+                **(
+                    {
+                        "authorization": replacement["authorization"],
+                        "approval_digest": plan["approval_digest"],
+                    }
+                    if replacement and replacement.get("anchored")
+                    else {}
+                ),
             },
         )
         frozen = folder / "baseline"
@@ -931,6 +1034,9 @@ class Studio:
                 extra = {}
                 routed = None
                 if exchange:
+                    if replacement.get("anchored"):
+                        require_plan(plan, locks)
+                        require_authorization(replacement, original=original, spec=spec)
                     new = apply_target_poses(base, locks)
                     routed = route_exchange(
                         original if replacement.get("anchored") else base,

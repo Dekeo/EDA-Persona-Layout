@@ -5,6 +5,7 @@ from collections import Counter
 from math import hypot
 
 from ..core.revision_meta import digest
+from .b5_authorization import comparison_choice
 from .b5_brief import FIXTURES, mentioned, read_advice
 from .b5_examples import B5_TEXT, DRAWINGS, demo_record
 from .b5_margins import B5_CENTER_LIMIT_MM, independent_margins
@@ -48,6 +49,12 @@ def _next_step(status, info):
         return "保留指定铜线。点选冲突查看原位置与试摆位置，改看不需动这条网的候选。"
     if any(i["field"] == "copper" for i in info["issues"]):
         return "请检查铜线接触位置，改看其他候选或重新核对可移动范围。"
+    if info["scope"]["clarifications"]:
+        return "请先明确约束对象和允许的动作，再重新比选。"
+    if "centered" in info["states"] and info["states"].get("compensated", {}).get("ok") is False:
+        return "可试算开孔中心位置与允许位移的差距。试算不会改变位移上限。"
+    if info["scope"]["preview_only"] and info.get("routing_preview"):
+        return "可继续查看公差与铜线接触。以上为离线试算，尚未做实物验证。"
     if status == "eligible":
         return (
             "原位即可替换，复核型号后再另存。"
@@ -101,10 +108,16 @@ def card(key, data, names):
     margins = states.get(selected, {}).get("margins", {})
     minimum = min(margins, key=lambda k: margins[k]["remaining_mm"]) if margins else None
     issues = [{**i, "focus": _bind(i)} for i in data["issues"]]
+    label = STATUS[status]
+    if status == "review" and metrics and all(i["field"] == "scope" for i in issues):
+        if data["scope"]["preview_only"]:
+            label = "只读分析"
+        elif data["scope"]["clarifications"]:
+            label = "待澄清"
     return {
         "key": key,
         "status": status,
-        "label": STATUS[status],
+        "label": label,
         "outcome": data["outcome"],
         "model": data["new"]["record"]["model"],
         "source": data["new"]["record"]["source"],
@@ -144,6 +157,9 @@ def describe_scope(draft, scope, text, ref):
         "intent": scope["intent"],
         "locked": scope["user_locked"] or scope["file_locked"],
         "preview_only": scope["preview_only"],
+        "clarifications": scope["clarifications"],
+        "basis": scope["basis"],
+        "coverage_gaps": scope["coverage_gaps"],
         "requested_models": scope["requested_models"],
         "excluded_models": scope["excluded_models"],
         "max_shift_mm": scope["max_shift_mm"],
@@ -156,18 +172,21 @@ def describe_scope(draft, scope, text, ref):
     }
 
 
-def rank_fixture(studio, draft, text=B5_TEXT, *, protected=(), locked=(), use_model=False):
+def rank_fixture(
+    studio, draft, text=B5_TEXT, *, protected=(), locked=(), use_model=False, comparison_id=None
+):
     """Never remember an approval, allocate an ID, or write candidate files while ranking."""
     from .b5_intake import InspectionSheet, example_sheet
 
     ref = "J1"
-    studio.discard_replacements(draft)
+    ticket = studio.begin_comparison(draft, session_bound=comparison_id is not None)
     studio._guard(draft)
     scope = _scope(draft, ref, text, locked, protected, anchored=True)
     scope_card = describe_scope(draft, scope, text, ref)
     advice = explain(scope_card, read_advice(text, studio.model if use_model else None))
     source = None
     cards = []
+    choices = set()
     intervals = {}
     for key in CANDIDATES:
         bundle = SourceBundle()
@@ -199,6 +218,8 @@ def rank_fixture(studio, draft, text=B5_TEXT, *, protected=(), locked=(), use_mo
                 "xy_fit_per_side_mm": sheet.housing.xy_fit_per_side_mm,
             }
         cards.append(card(key, info, [n.net_name for n in draft.design.nets]))
+        if ticket is not None and info["outcome"] in READY:
+            choices.add(comparison_choice(info, draft.generation, text))
         limits = independent_margins(sheet, {"original": info["old"], "candidate": info["new"]})
         if "original" not in intervals:
             intervals["original"] = limits["original"]
@@ -225,27 +246,57 @@ def rank_fixture(studio, draft, text=B5_TEXT, *, protected=(), locked=(), use_mo
         "protected": sorted(protected),
         "generation": draft.generation,
     }
-    return {**frozen, "review_digest": digest(frozen), "advice": advice}
+    if comparison_id is not None:
+        # In the workbench a new submission must supersede the previous page
+        # even if the user edited a field and then typed the original text.
+        frozen["comparison_id"] = comparison_id
+    reviewed = digest(frozen)
+    studio.finish_comparison(draft, ticket, reviewed, choices)
+    return {**frozen, "review_digest": reviewed, "advice": advice}
+
+
+def validate_ranking(draft, ranking):
+    """Check the evidence and reconstruct the scope without using model advice."""
+    frozen = {k: v for k, v in ranking.items() if k not in ("review_digest", "advice")}
+    if (
+        digest(frozen) != ranking.get("review_digest")
+        or draft.generation != ranking.get("generation")
+        or ranking.get("synthetic") is not True
+    ):
+        raise StalePlan("候选清单、工程或约束已有变化，请重新比选。")
+    try:
+        text = ranking["scope"]["text"]
+        scope = _scope(draft, "J1", text, ranking["locked"], ranking["protected"], anchored=True)
+        if digest(describe_scope(draft, scope, text, "J1")) != digest(ranking["scope"]):
+            raise StalePlan("比选记录与原文或原板约束不一致，请重新比选。")
+    except (KeyError, TypeError) as exc:
+        raise StalePlan("比选缺少原文或保护范围，请重新比选。") from exc
 
 
 def select_fixture(studio, draft, ranking, key, *, approve_scope):
     """Re-evaluate the chosen fixture. Approval is bound to the actual comparison."""
-    studio.discard_replacements(draft)
+    reviewed = None
+    if "comparison_id" in ranking:
+        reviewed = ranking.get("review_digest")
+        studio.choose_comparison(draft, reviewed)
+    else:
+        studio.discard_replacements(draft)
     if approve_scope is not True:
         raise ValueError("请先确认仅允许在合成副本中更换 J1 和调整必要直连走线")
-    frozen = {k: v for k, v in ranking.items() if k not in ("review_digest", "advice")}
-    if (
-        digest(frozen) != ranking.get("review_digest")
-        or draft.generation != ranking["generation"]
-        or any(
-            ranking["scope"].get(k) != getattr(draft, k)
-            for k in ("source_hash", "base_hash", "shell_hash")
+    validate_ranking(draft, ranking)
+    if ranking["scope"]["preview_only"] is not False:
+        raise ValueError("只读是本次硬约束，不能生成写入预览。请更新需求并重新比选。")
+    if ranking["scope"]["clarifications"]:
+        raise ValueError(
+            "约束待澄清，请重新比选 · " + " / ".join(ranking["scope"]["clarifications"])
         )
-    ):
-        raise StalePlan("候选清单、工程或约束已有变化，请重新比选。")
     selected = next((r for r in ranking["candidates"] if r["key"] == key), None)
     if not selected or selected["status"] != "eligible":
-        raise ValueError("只有通过硬约束和证据核对的合成候选才能预览写入")
+        detail = ""
+        if selected:
+            reasons = [item["message"] for item in selected["issues"][:2]]
+            detail = " · " + " / ".join([*reasons, selected["next_step"]])
+        raise ValueError("只有通过硬约束和证据核对的合成候选才能预览写入" + detail)
     plan = studio.plan_replacement(
         draft,
         ranking["scope"]["text"],
@@ -255,9 +306,10 @@ def select_fixture(studio, draft, ranking, key, *, approve_scope):
         locked=ranking["locked"],
         protected=ranking["protected"],
         b5_advice=ranking["advice"],
+        comparison_digest=reviewed,
     )
     observed = card(key, plan["replacement"], [n.net_name for n in draft.design.nets])
     if not plan.get("id") or digest(selected) != digest(observed):
-        studio.discard_replacements(draft)
+        studio.discard(plan.get("id"))
         raise StalePlan("所选器件复算与候选清单不一致。")
     return plan

@@ -56,7 +56,7 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 
 按终端打印的 `127.0.0.1` 随机端口访问。服务只提供 B5 功能。也可用 `eda-persona ui --case B5 --port 0 --no-browser --output-root outputs/boardfit-b5/workbench`。前者通过 `--survey`、后者通过 `--b5-survey` 接受已复验的本机筛查目录。按 Ctrl+C 关闭本次服务。重启时使用同一输出根目录以恢复评审。
 
-- 在「候选比选」点「新建合成原板并比选」。输入「J1 停产，保留外壳、安装孔、按键和灯窗，只能调整 J1 和必要走线。」检查固定器件、保护网络及原文定位。「只作比较」不应开放保存。
+- 在「候选比选」点「新建合成原板并比选」。输入「J1 停产，保留外壳、安装孔、按键和灯窗，只能调整 J1 和必要走线。」检查固定器件、保护网络及原文定位。「只作比较」不应开放保存。另见 [B6 原话与保存复验](boardfit-b6.md)。
 - 试「限移 0.320 mm」并重新排序。BF-1002 移动 −0.320 mm 后仍偏 +0.030 mm，扣除公差后剩 +0.020 mm 的对中余量。在「位移与接触」尝试完全回中，−0.350 mm 超出用户限移，应拦截。恢复初始要求并重新排序。
 - 选择 BF-1002，核对改动范围后点「确认范围，生成预览」。读完摘要再勾选保存确认，点「保存副本并回读」。也可拒绝全部。保存只产生待评审的独立合成副本。
 - 对照新旧原理图、PCB、附件、插口偏差和网络。接受后可「另存编辑副本」并「回滚到原板」。在「保存回读」刷新评审记录，核对当前版本与留存的历史结果。修改输入、锁线或更换版本后须重新生成预览。
@@ -88,10 +88,13 @@ $env:EDA_PERSONA_OFFLINE_ONLY = '1'
 $fixture = Join-Path $run 'fixture/B5'
 $record = Get-Content (Join-Path $run 'fixture/B5.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $shift = $record.B5.evidence.groups.shift
+& $eda boardfit-recheck $shift.folder --strict
 & $eda boardfit-recheck $shift.folder --project $shift.editable.project
 & $eda boardfit-inspect --file (Join-Path $fixture 'teaching-measurement.json')
 & $eda boardfit-inspect --template
 ```
+
+工程回读用 `project_passed` 判断，严格模式另查 `review_integrity.passed`。只检查工程时后者为 `null`。指定可编辑副本不会改变严格模式核验的原评审目录。
 
 真实量测从「真实错孔 → 量测导入」下载空表，或将 `--template` 的 JSON 存为 UTF-8。填入型号与料号、版次页码、证据摘要、口面基准、尺寸和公差、各物理 PAD 的层与网络、孔槽和安装信息。可用 `boardfit-inspect --template --project <已关闭的工程副本> --shell <原壳JSON>` 从独立副本预填。复核时改用 `--file <量测表>`，仍传同一对副本和原壳。表中数值不等于用户授权。
 

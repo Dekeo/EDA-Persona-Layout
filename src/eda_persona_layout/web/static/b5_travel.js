@@ -14,8 +14,9 @@ window.BoardFitTravel = (ctx, active) => {
     if (!s || !a.ok || !prototype.includes(key) || s.locked) return false;
     if (staticView) return Boolean(report?.sweep?.[key]);
     const c = a.ranking.candidates.find(v => v.key === key);
-    return Boolean(a.session && c && c.states.direct && !s.excluded_models.includes(c.model)
-      && (!s.requested_models.length || s.requested_models.includes(c.model)));
+    const matches = model => model.toUpperCase() === c.model.toUpperCase();
+    return Boolean(a.session && c && c.states.direct && !s.excluded_models.some(matches)
+      && s.requested_models.every(matches));
   };
   const tint = x => x === "checked" ? "eligible" : x;
   const traceTag = row => chip(states[row.state], row.state === "inside" ? "eligible" :

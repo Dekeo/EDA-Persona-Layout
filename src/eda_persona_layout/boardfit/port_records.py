@@ -303,6 +303,29 @@ def millimetres(raw, unit, *, tolerance=False):
     return float(n)
 
 
+def pad_gaps(pattern):
+    """Keep the row index as well as the displayed pin for repeated physical lands."""
+    for index, pad in enumerate(pattern.pads):
+        for key, name in (
+            ("function", "引脚功能"),
+            ("x", "中心 X"),
+            ("y", "中心 Y"),
+            ("width", "宽度"),
+            ("height", "高度"),
+            ("layer", "层"),
+            ("shape", "形状"),
+            ("role", "触点或固定脚用途"),
+            ("net", "实际网络"),
+            ("rotation_deg", "旋转角度"),
+            ("hole", "钻孔类型"),
+            ("plated", "镀层标记"),
+        ):
+            if getattr(pad, key) in (None, "", "?"):
+                yield index, pad, key, name
+        if pad.hole in ("slot", "round") and pad.drill_mm is None:
+            yield index, pad, "drill_mm", "钻孔尺寸"
+
+
 def inspect_record(record):
     """Per-field evidence. Keep incomplete rows for the UI instead of inventing dimensions."""
     errors = []
@@ -336,25 +359,10 @@ def inspect_record(record):
     anchored = isinstance(record.pattern, AnchoredPattern)
     if anchored:
         pattern = record.pattern
-        for pad in pattern.pads:
-            for key, name in (
-                ("function", "引脚功能"),
-                ("x", "中心 X"),
-                ("y", "中心 Y"),
-                ("width", "宽度"),
-                ("height", "高度"),
-                ("layer", "层"),
-                ("shape", "形状"),
-                ("role", "触点或固定脚用途"),
-                ("net", "实际网络"),
-                ("rotation_deg", "旋转角度"),
-                ("hole", "钻孔类型"),
-                ("plated", "镀层标记"),
-            ):
-                if getattr(pad, key) in (None, "", "?"):
-                    issue("pattern", f"焊盘 {pad.number} 缺少{name}依据")
-            if pad.hole in ("slot", "round") and pad.drill_mm is None:
-                issue("pattern", f"焊盘 {pad.number} 缺少钻孔尺寸依据")
+        for _, pad, key, name in pad_gaps(pattern):
+            issue(
+                "pattern", f"焊盘 {pad.number} 缺少{name}" + ("" if key == "drill_mm" else "依据")
+            )
         if (
             pattern.insertion_mm is None
             or pattern.insertion_tolerance_mm is None

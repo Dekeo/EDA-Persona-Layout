@@ -11,13 +11,12 @@ from uuid import uuid4
 from ..boardfit.b5_examples import B5_TEXT, make_original
 from ..boardfit.b5_intake import (
     blank_sheet,
-    decode_sheet,
     example_sheet,
     inspect_sheet,
     intro_sheet,
 )
 from ..boardfit.b5_library_sheet import curated, sheet_components
-from ..boardfit.b5_review import rank_fixture, select_fixture
+from ..boardfit.b5_review import rank_fixture, select_fixture, validate_ranking
 from ..boardfit.b5_survey_view import load_catalogue
 from ..boardfit.b5_sweep import Sweep
 from ..boardfit.port_audit import audit_handoff, audit_replacement
@@ -117,7 +116,15 @@ class Session:
     draft: object
     ranking: dict
     revision: str
+    review_digest: str
     preview: str | None = None
+    edited: bool = False
+
+    def check_comparison(self, *, restoring=False):
+        if self.edited and not restoring:
+            raise StalePlan("需求已经编辑，请重新比选再继续。")
+        if not self.ranking or self.ranking.get("review_digest") != self.review_digest:
+            raise StalePlan("本页比选摘要已失效，请重新比选。")
 
 
 class B5Workspace:
@@ -130,6 +137,8 @@ class B5Workspace:
         self.catalogue = load_catalogue(survey)
 
     def _get(self, body):
+        if not isinstance(body, dict) or not {"session", "revision"} <= body.keys():
+            raise ValueError("请求字段不符，请提供当前会话和比选版本。")
         session = self.sessions.get(_identifier(body["session"]))
         if not session or session.revision != body["revision"]:
             raise StalePlan("本页候选已更新或服务已重启，请重新读取合成原板。")
@@ -138,12 +147,12 @@ class B5Workspace:
     def _new(self):
         project, shell = make_original(self.studio.root / "sources")
         draft = self.studio.open_project(project, shell)
-        ranking = rank_fixture(self.studio, draft)
+        ranking = rank_fixture(self.studio, draft, comparison_id=uuid4().hex)
         token = uuid4().hex
         if len(self.sessions) >= 8:
             _, old = self.sessions.popitem(last=False)
             self.studio.discard_replacements(old.draft)
-        current = Session(draft, ranking, uuid4().hex)
+        current = Session(draft, ranking, uuid4().hex, ranking["review_digest"])
         self.sessions[token] = current
         return {
             "session": token,
@@ -155,21 +164,54 @@ class B5Workspace:
     def _change(self, action, body):
         common = {"session", "revision"}
         allowed = {
+            "b5-edit": set(),
             "b5-rank": {"text", "protected", "use_model"},
+            "b5-refresh": set(),
             "b5-preview": {"review_digest", "key", "approve_scope"},
             "b5-sample": {"review_digest", "key", "um"},
             "b5-save": {"id", "approval_digest"},
             "b5-discard": {"id"},
             "b5-decline": set(),
         }
-        _fields(body, common | allowed[action])
         session = self._get(body)
         draft = session.draft
-        if action == "b5-rank":
-            self.studio.discard_replacements(draft)
+        if action in ("b5-edit", "b5-rank", "b5-refresh", "b5-preview", "b5-decline"):
+            self.studio.discard_replacements(
+                draft, keep_comparison=action in ("b5-refresh", "b5-preview")
+            )
             session.preview = None
-            # Invalidate the previous comparison even when the new text fails.
-            session.ranking = {}
+        if action in ("b5-edit", "b5-rank"):
+            # Revoke before field validation. Keep the last submitted text for
+            # reference on reload, but never use it for a new authorization.
+            session.edited = True
+        try:
+            _fields(body, common | allowed[action])
+        except ValueError:
+            if (
+                action in ("b5-save", "b5-discard")
+                and session.preview
+                and session.preview == body.get("id")
+            ):
+                self.studio.discard(session.preview)
+                session.preview = None
+            raise
+        if action == "b5-edit":
+            session.revision = uuid4().hex
+            return {"session": body["session"], "revision": session.revision, "requires_rank": True}
+        if action == "b5-refresh":
+            # Recover only the last submitted comparison. Neither confirmation
+            # survives a reload, and the browser supplies no scope or plan.
+            session.check_comparison(restoring=True)
+            self.studio._guard(draft)
+            validate_ranking(draft, session.ranking)
+            session.revision = uuid4().hex
+            return {
+                "session": body["session"],
+                "revision": session.revision,
+                "ranking": session.ranking,
+                "requires_rank": session.edited,
+            }
+        if action == "b5-rank":
             if not isinstance(body["protected"], list) or type(body["use_model"]) is not bool:
                 raise TypeError("请提供保护网络数组和明确的本机模型选择")
             if body["use_model"] and not isinstance(self.studio.model, LocalGGUF):
@@ -180,12 +222,16 @@ class B5Workspace:
                 body["text"],
                 protected=body["protected"],
                 use_model=body["use_model"],
+                comparison_id=uuid4().hex,
             )
             session.ranking = ranking
+            session.review_digest = ranking["review_digest"]
+            session.edited = False
             session.revision = uuid4().hex
             return {"session": body["session"], "revision": session.revision, "ranking": ranking}
         if action in ("b5-sample", "b5-preview"):
-            if not session.ranking or body["review_digest"] != session.ranking["review_digest"]:
+            session.check_comparison()
+            if body["review_digest"] != session.review_digest:
                 raise StalePlan("本页比选摘要已失效")
             if action == "b5-sample":
                 if session.preview:
@@ -195,7 +241,11 @@ class B5Workspace:
                 info = sweep.info
                 um = body["um"]
                 if um is None:
-                    um = info["picked_um"] if info["picked_um"] is not None else info["center_um"]
+                    # A literal cap can put the proposed position outside the
+                    # aperture window. Show why its centre is forbidden.
+                    um = info["picked_um"]
+                    if um is None or not info["from_um"] <= um <= info["to_um"]:
+                        um = info["center_um"]
                 sample = sweep.sample(um)
                 self.studio._guard(draft)
                 return {"info": info, "sample": sample}
@@ -207,9 +257,14 @@ class B5Workspace:
                 approve_scope=body["approve_scope"],
             )
             session.preview = plan["id"]
+            auth = plan["replacement"]["authorization"]
             return {
                 "id": plan["id"],
                 "approval_digest": plan["approval_digest"],
+                "authorization_version": auth["version"],
+                "basis_digest": auth["basis_digest"],
+                "operation": auth["operation"],
+                "review_digest": session.review_digest,
                 "key": body["key"],
                 "model": plan["replacement"]["new"]["record"]["model"],
                 "locks": plan["locks"],
@@ -220,7 +275,6 @@ class B5Workspace:
                 "records_digest": plan["replacement"]["records_digest"],
             }
         if action == "b5-decline":
-            self.studio.discard_replacements(draft)
             del self.sessions[body["session"]]
             return {
                 "declined": True,
@@ -234,7 +288,13 @@ class B5Workspace:
         if action == "b5-discard":
             self.studio.discard(rid)
             return {"discarded": True}
-        run = self.studio.confirm(rid, approval_digest=body["approval_digest"])
+        try:
+            session.check_comparison()
+            validate_ranking(draft, session.ranking)
+            run = self.studio.confirm(rid, approval_digest=body["approval_digest"])
+        finally:
+            self.studio.discard(rid)
+        self.studio.discard_replacements(draft)
         del self.sessions[body["session"]]
         return review_view(self.studio, run["id"])
 
@@ -271,6 +331,19 @@ class B5Workspace:
                 "template": blank_sheet(),
                 "intro": inspect_sheet(json.dumps(sheet, ensure_ascii=False).encode()),
                 "teaching": sheet,
+                "teaching_variants": {
+                    key: intro_sheet(key)
+                    for key in (
+                        "direct",
+                        "negative",
+                        "tall",
+                        "stack",
+                        "shoulder",
+                        "unknown",
+                        "mismatch",
+                        "drawing",
+                    )
+                },
                 "sheets": curated(self.catalogue),
                 "readings": sheet_components(self.catalogue),
                 "model": self.studio.model.config.model
@@ -278,20 +351,26 @@ class B5Workspace:
                 else None,
             }
         if action == "b5-inspect":
-            _fields(body, {"raw"})
-            if not isinstance(body["raw"], str):
-                raise TypeError("请提供完整的 JSON 原文")
-            raw = body["raw"].encode("utf-8")
-            result = inspect_sheet(raw, survey=self.catalogue)
+            _fields(
+                body, {"raw"}, {"max_shift_mm", "before_raw", "before_max_shift_mm", "probe_mm"}
+            )
+            options = dict(body)
+            for key in ("raw", "before_raw"):
+                if key in options:
+                    if not isinstance(options[key], str):
+                        raise TypeError("请提供完整的 JSON 原文")
+                    options[key] = options[key].encode("utf-8")
             # The structured editor never reparses arbitrary JSON with a
             # last-key-wins browser parser. It starts from validated fields.
-            return {**result, "sheet": decode_sheet(raw).model_dump()}
+            return inspect_sheet(survey=self.catalogue, include_sheet=True, **options)
         with self.lock:
             if action == "b5-open":
                 _fields(body)
                 return self._new()
             if action in (
+                "b5-edit",
                 "b5-rank",
+                "b5-refresh",
                 "b5-preview",
                 "b5-sample",
                 "b5-save",

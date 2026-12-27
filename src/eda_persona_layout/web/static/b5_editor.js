@@ -16,7 +16,15 @@ window.BoardFitEditor = ctx => {
       if (t === "") return null;
       if (kind === "literal") return value;
       const n = Number(t);
-      return /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(t) && Number.isFinite(n) ? n : value;
+      if (!/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(t) || !Number.isFinite(n)) return value;
+      // Keep unsupported precision invalid instead of rounding a smaller
+      // or larger measurement onto a limiting boundary before submission.
+      const decimal = t.replace(/^[-+]/,"").replace(/^\./,"0.").replace(/^0+(?=\d)/,"")
+        .replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
+      const normalized = String(Math.abs(n)).replace(/^(\d)(?:\.(\d+))?e-(\d+)$/,
+        (_,first,rest,exponent) => "0." + "0".repeat(Number(exponent)-1) + first + (rest || ""));
+      if (normalized !== decimal) return value;
+      return n;
     }
     function input(id, title, obj, key, kind = "length", edited, plain = false, locked = false) {
       const control = el("input", {
@@ -282,19 +290,20 @@ window.BoardFitEditor = ctx => {
 };
 
 // Common read-only explanation for a field worksheet and the synthetic trial.
-window.BoardFitBounds = (ctx, original, candidate, id, chart = false) => {
+window.BoardFitBounds = (ctx, original, candidate, id, chart = false, vertical = null) => {
   const {el, div, p, small, bold, chip, table, details, btn, row, num, signed, keyVal, note, draw, figure} = ctx;
   const panel = div({id:id + "-breakdown",class:"bound-details"});
   const flag = r => chip(r.status === "blocked" ? "不足" : r.status === "review" ? "待核" : "单项满足",
     r.status === "within" ? "eligible" : r.status);
-  const format = n => n == null ? "—" : signed(n,4);
+  const format = n => n == null ? "—" : n!==0 && Math.abs(n)<.0001 ? String(n) : signed(n,4);
   const bounds = [original.standoff,candidate.standoff];
-  const complete = bounds.every(s => Number.isFinite(s.low_mm) && Number.isFinite(s.high_mm));
-  const low = complete && Math.max(...bounds.map(s=>s.low_mm));
-  const high = complete && Math.min(...bounds.map(s=>s.high_mm));
-  const overlap = !complete ? "缺少推导完整高度区间的依据。" : high < low ?
+  const complete = vertical ? vertical.standoff.low_mm!=null && vertical.standoff.high_mm!=null :
+    bounds.every(s => Number.isFinite(s.low_mm) && Number.isFinite(s.high_mm));
+  const low = complete && (vertical ? vertical.standoff.low_mm : Math.max(...bounds.map(s=>s.low_mm)));
+  const high = complete && (vertical ? vertical.standoff.high_mm : Math.min(...bounds.map(s=>s.high_mm)));
+  const overlap = vertical?.conflict || (!complete ? "缺少推导完整高度区间的依据。" : high < low ?
     "原件和候选没有共同支柱高度，区间相差 " + num(low-high) + " mm。" :
-    "两款的共同竖向区间为 " + num(low) + " 到 " + num(high) + " mm。";
+    "两款的共同竖向区间为 " + num(low) + " 到 " + num(high) + " mm。");
   const boundText = r => r.low_mm == null || r.high_mm == null ? "待核" :
     r.low_mm > r.high_mm ? "空集" : num(r.low_mm) + " ~ " + num(r.high_mm);
   function explain(k) {
@@ -325,10 +334,10 @@ window.BoardFitBounds = (ctx, original, candidate, id, chart = false) => {
   explain(keys.find(k=>candidate.checks[k].status==="blocked") || "top");
   return details(id,"分项扣除公差与预留 · 支柱高度反推",
     p("每行独立判断。点名称可查参与计算的原值和系数。横向、竖向合计只判断两侧余量之和，不能证明两侧各自满足。", "hint"),
-    note(overlap+" 支柱、板厚及安装位置固定。高度区间只考虑插口和金属端上下沿，不授权改变支柱。",complete && low>high ? "amber" : ""),
+    note(overlap+" 支柱、板厚及安装位置固定。高度区间只考虑插口和金属端上下沿，不授权改变支柱。",vertical?.conflict || complete && low>high ? "amber" : ""),
     keyVal([["锁定支柱高",bounds[0].current_mm == null ? "待核" : num(bounds[0].current_mm)+" mm"],
       ["原件区间 mm",boundText(bounds[0])], ["候选区间 mm",boundText(bounds[1])]]),
-    chart && complete && figure("竖向容许区间",draw.standoff(original,candidate),
+    chart && !vertical && complete && figure("竖向容许区间",draw.standoff(original,candidate),
       [["old","原件"],["limit","候选"],["cut","锁定支柱"]],"图示仅核对顶贴、矩形开孔和输入的竖向公差。"),
     p("读数未确认或资料不全时，最坏余量留空。仅扣已知项所得的上限若已为负，可独立判定冲突。", "hint"),
     table(["项目","原件 mm","原件状态","候选 mm","候选状态"],tableRows,"按分项与合计查看最坏空间"),

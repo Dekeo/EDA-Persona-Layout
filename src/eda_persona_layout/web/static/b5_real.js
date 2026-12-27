@@ -4,7 +4,7 @@ window.BoardFitReal = ctx => {
   const {
     data, state, staticView, draw, $, el, div, p, small, bold, chip, tag, quote, hash, bullets,
     label, link, btn, toggle, group, box, details, split, row, keyVal, metric, unit, head, note,
-    table, select, range, figure, download, period, margins, message, attempt, redraw, api, num, signed,
+    table, select, range, figure, download, period, margins, message, redraw, num, signed,
   } = ctx;
   const survey = data.survey, summary = survey.summary;
   const parts = new Map(survey.items.map(x => [x.code, x]));
@@ -16,8 +16,9 @@ window.BoardFitReal = ctx => {
   };
   let panel = survey.panel;
   let standoff = panel.nominal.standoff_mm, lateral = 0, overmold = false, recess = 0;
-  let raw = "", imported = null, draft = null, touched = false, pending = null;
   const editor = window.BoardFitEditor(ctx);
+  const worksheet = window.BoardFitIntake(ctx, editor, inspectResult);
+  const requestFill = worksheet.requestFill;
   const tabNames = {holes: "错孔实验", catalogue: "料号核查",
     ...(survey.shortlist?.observations ? {shortlist:"原件比选"} : {}),
     ...(survey.aligned?.length ? {register:"逐脚配准"} : {}), panel: "插头试算",
@@ -643,9 +644,13 @@ window.BoardFitReal = ctx => {
     const charts = current && states.original && states.direct ? div("twocol",
       figure("原位  /  外部录入", draw.face(states.original, states.direct),
         [["old", "原件"], ["part", "候选"]], "仅按提供的尺寸核对。"),
-      figure("尝试对中  /  未写入", draw.face(states.original, states.aligned),
-        [["old", "原件"], ["part", "候选"]], states.limits)) : null;
-    return box(div("line", el("h2", "", "只读量测结果"), tag(value.status)),
+      figure("二维对中假设  /  未写入", draw.face(states.original, states.aligned),
+        [["old", "原件"], ["part", "候选"]], "假设 ΔX / ΔY 为 " +
+          states.alignment_delta_mm.map(v => signed(v)).join(" / ") +
+          " mm，可能改变法向位置。上方沿边试算仅改变一个坐标。")) : null;
+    return box(div("line", el("h2", "", "量测依据与二维对中核对"), tag(value.status)),
+      row(download("B5-inspection.json", value, "导出只读诊断", "export-diagnosis"),
+        download("B5-measurements.json", value.sheet, "另存当前量测表", "export-sheet")),
       keyVal([["录入类型", value.origin === "synthetic" ? "合成数据" :
         value.origin === "mixed" ? "含合成记录 · 不可视为实测" :
           value.origin === "catalogue" ? "库回执底稿 · 非实测" : "自报实测 · 未核验"],
@@ -657,99 +662,16 @@ window.BoardFitReal = ctx => {
         p("用 boardfit-inspect --file 量测表 --project 已关闭的独立副本" +
           (binding.shell_sha256 ? " --shell 配套原壳" : "") + " 复核原始文件。")),
       editor.findingGroups(value),
-      window.BoardFitBounds(ctx, value.independent.original, value.independent.candidate, "intake-bounds", true),
+      window.BoardFitBounds(ctx, value.independent.original, value.independent.candidate, "intake-bounds", true, value.travel?.vertical),
       charts, current && margins("intake-gaps", current),
       details("intake-readings", "原始值、人工更正与规则换算",
-        quote({sources, fields, pads: value.pads})),
-      download("B5-inspection.json", value, "导出只读诊断"),
-      download("B5-measurements.json", value.sheet, "另存当前量测表"));
-  }
-  function replaceDraft(item) {
-    const file = typeof item === "string";
-    draft = file || !item ? null : structuredClone(item);
-    raw = draft ? JSON.stringify(draft, null, 2) : item || "";
-    touched = false;
-    imported = pending = null;
-    editor.reset();
-  }
-  function requestFill(item) {
-    if (touched) pending = {next: item};
-    else replaceDraft(item);
-    if (state.phase === "intake") redraw();
+        quote({sources, fields, pads: value.pads})));
   }
   function intake() {
-    const limit = 512 * 1024;
-    const change = (value, form = false) => {
-      raw = value;
-      imported = null;
-      if (!form) {
-        draft = null;
-        $("save-draft")?.remove();
-        $("form-fields").replaceChildren();
-      }
-      touched = true;
-      $("intake-result").replaceChildren();
-      $("inspect").disabled = !raw.trim();
-      $("dirty").hidden = false;
-    };
-    const fromForm = () => {
-      change(JSON.stringify(draft, null, 2), true);
-      $("sheet").value = raw;
-    };
-    const review = () => attempt("本机核对量测字段…", async () => {
-      if (new Blob([raw]).size > limit) throw new Error("量测表需要小于等于 512 KiB。");
-      imported = await api("inspect", {raw});
-      draft = structuredClone(imported.sheet);
-      redraw();
-      $("intake-result").scrollIntoView({block: "start"});
-    });
-    const file = el("input", {type: "file", id: "input-sheet", accept: ".json,application/json",
-      onchange: e => {
-        const chosen = e.target.files[0];
-        if (!chosen) return;
-        attempt("仅在本机读取量测表…", async () => {
-          if (chosen.size > limit) throw new Error("量测表超过 512 KiB，未读取。");
-          if (!chosen.name.toLowerCase().endsWith(".json")) throw new Error("只支持 UTF-8 JSON 量测表。");
-          const value = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(await chosen.arrayBuffer());
-          requestFill(value);
-        });
-      }});
     const sheets = Object.entries(data.sheets);
-    const pairOptions = [["", "从已核对的 PAD 读取"], ...sheets.map(([k]) => [k, k.replace("-", " → ")])];
-    const selected = draft?.receipts ? draft.receipts.original.code + "-" + draft.receipts.candidate.code : "";
-    if (selected && !Object.hasOwn(data.sheets,selected)) {
-      pairOptions.push([selected,selected.replace("-", " → ") + " · 当前输入"]);
-    }
-    const conflict = pending && note(div("source-list", bold("当前量测表有手工修改。是否替换？"),
-      p("替换会丢弃标签页内的修改。本机文件不受影响。"),
-      row(btn("keep-sheet", "保留当前输入", () => {pending = null; redraw();}),
-        btn("replace-sheet", "替换本页输入", () => {replaceDraft(pending.next); redraw();}, "danger"))), "amber");
-    const rawPanel = details("sheet-text", "核对或修改 JSON 原文",
-      label("sheet", "原文改动后需重新核对字段，已存在的原文件不会被覆盖。"),
-      el("textarea", {id: "sheet", rows: 10, spellcheck: "false", autocomplete: "off",
-        oninput: e => change(e.target.value)}, raw));
-    if (!draft && raw) rawPanel.open = true;
-    const buttons = row(btn("fill-blank", "填入空表", () => requestFill(data.template)),
-      btn("fill-example", "填入合成示例", () => requestFill(data.teaching)),
-      btn("clear-sheet", "清空", () => requestFill("")),
-      sheets.length > 0 && label("pair-sheet", "库回执"),
-      sheets.length > 0 && select("pair-sheet", pairOptions, selected,
-        key => {if (Object.hasOwn(data.sheets,key)) requestFill(data.sheets[key]);
-          else $("pair-sheet").value = selected;}));
-    return [tabs(), head("带着实测值回来复核",
-      "用目录读数、手录或本机 JSON 比对图纸、原板和原壳。缺项保留 null。", chip("量测只读", "real")),
-      !staticView && box(el("h2", "", "本机录入 · UTF-8 JSON，最多 512 KiB"),
-        buttons, conflict, row(label("input-sheet", "选择已有量测表"), file),
-        draft?.receipts && note("已载入 " + selected.replace("-", " → ") +
-          " 的局部几何读数。只有 PAD 坐标、旋转、层、镀层和形状等有依据的字段已填。独立孔槽、实际网络和安装基准仍待核。"),
-        draft?.origin === "synthetic" && note("合成数据，只用于检查流程。不要当作旧壳或真实器件的测量结果。", "amber"),
-        div({id: "form-fields"}, draft && editor.form(draft, fromForm)),
-        rawPanel, div({id: "dirty", class: "hint", hidden: !touched || imported},
-          "尚未核对本次修改。关闭或刷新页面会丢失未另存的输入。"),
-        row(btn("inspect", "只读核对", review, "primary", !raw.trim()),
-          draft && download("B5-unchecked.json",draft,"另存表单草稿","save-draft"),
-          small("不会创建工程或候选计划。核对后可导出量测表和诊断。"))),
-      div({id: "intake-result"}, imported && inspectResult(imported)),
+    return [tabs(), head("原壳限移试算",
+      "保留开孔与接口朝向，核对沿板边能否让出足够距离。", chip("量测只读", "real")),
+      ...(!staticView ? worksheet.view() : []),
       box(el("h2", "", "量测表 · BoardFit-B5/1"),
         p("空表用于手录。示例为合成件，可查看逐脚网络、插接面、孔口与公差的填法。请勿把示例尺寸当作实测。"),
         row(download("B5-blank.json", data.template, "下载空表"),

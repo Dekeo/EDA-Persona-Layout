@@ -5,9 +5,12 @@ part number on *both* sheets, not a shared library definition or a BOM hint.
 """
 
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from math import isclose
 
+from ..core.models import CircuitDesign
+from ..core.units import pcb_mil_to_mm
 from .eprj3 import EXT, _parts
 from .saved_pads import Footprints
 
@@ -225,6 +228,28 @@ class Exchange:
     height_mm: float
     unmarked: bool = False
     anchored_pattern: object | None = None
+    target_mil: tuple[float, float] | None = None
+    permitted_nets: frozenset[str] | None = None
+    write_guard: Callable[["Exchange", CircuitDesign, CircuitDesign], None] | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    def check_write(self, original, new):
+        if self.anchored_pattern is not None:
+            if self.write_guard is None:
+                raise ValueError("合成换型缺少本次确认的一次性写入授权。")
+            self.write_guard(self, original, new)
+        self.check_source(original)
+
+    def apply_position(self, block):
+        """Apply the preflight's exact file encoding without changing the mm pose."""
+        if self.target_mil is None:
+            return
+        _, body, _, _ = instance(block, self.ref)
+        for axis, mil in zip(("x", "y"), self.target_mil, strict=True):
+            if pcb_mil_to_mm(body[axis]) != pcb_mil_to_mm(mil):
+                raise ValueError(f"{self.ref} 写入位置与已确认的位移约束不一致。")
+            body[axis] = mil
 
     def check_source(self, design):
         from .anchored_port import PACKAGE

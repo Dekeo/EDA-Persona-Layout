@@ -7,8 +7,9 @@ document alone is never resolved as a file name or a URL.
 
 import json
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
-from math import isclose
+from math import isclose, isfinite
 from typing import Annotated, Literal
 
 from pydantic import Field, ValidationError
@@ -19,6 +20,9 @@ from ..mechanical.port import Mouth, Placement, solve_pose
 from .b5_copy_sheet import CopyBinding, compare_source, copy_inputs, explicit_readings
 from .b5_library_sheet import IntakeRecord, PairReceipts, UnclassifiedPattern, verify_links
 from .b5_margins import B5_CENTER_LIMIT_MM, independent_margins, report_conflicts
+from .b6_checklist import evidence_checklist
+from .b6_comparison import comparison, physical_datum
+from .b6_limits import shift_limit, travel_study
 from .port_drawing import CALLOUTS
 from .port_fit import fit_gaps
 from .port_records import (
@@ -36,6 +40,7 @@ from .verification import verify_saved_design
 Positive = Annotated[float, Field(gt=0, le=1000)]
 Distance = Annotated[float, Field(ge=0, le=1000)]
 MAX_BYTES = 512 * 1024
+_SAME_LIMIT = object()
 
 
 class BoardMeasurements(_Strict):
@@ -133,11 +138,25 @@ def blank_sheet():
     ).model_dump()
 
 
-def intro_sheet():
+def intro_sheet(key="shift"):
     from .b5_examples import fixture_profile
 
     design, _, fields = fixture_profile()
-    return _teaching_sheet(design, fields, "shift", "BF-SYNTH-6+4 合成尺寸表，未写入工程")
+    sample = "shift" if key in ("gap", "drawing", "stack") else key
+    sheet = _teaching_sheet(design, fields, sample, "BF-SYNTH-6+4 合成尺寸表，未写入工程")
+    if key == "gap":
+        sheet["candidate"]["pattern"]["insertion_mm"] = None
+    elif key == "stack":
+        # The two connectors require incompatible vertical datums even if the
+        # common post has not been measured. This is a worksheet-only variant.
+        sheet["housing"]["standoff_height_mm"] = None
+        sheet["candidate"]["fields"]["center_z"].update(
+            corrected=2.015, annotation="Z · 合成练习的假设更正，原图读数保留"
+        )
+    elif key == "drawing":
+        # Keep the pad geometry intact. The separate mismatch sample moves a pad.
+        sheet["candidate"]["drawing_model"] = sheet["original"]["model"]
+    return sheet
 
 
 def example_sheet(draft, key="shift"):
@@ -182,9 +201,8 @@ def _teaching_sheet(design, fields, key, evidence):
     ).model_dump()
 
 
-def decode_sheet(raw):
-    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_BYTES:
-        raise ValueError("量测表需要 512 KiB 以内的 UTF-8 JSON")
+def measurement_json(raw):
+    """Decode an assessment request or its embedded sheet before any numeric rounding."""
 
     def unique(pairs):
         obj = dict(pairs)
@@ -192,14 +210,31 @@ def decode_sheet(raw):
             raise ValueError("量测表中有重名字段，请核对原始记录")
         return obj
 
+    def number(token):
+        value = float(token)
+        if not isfinite(value) or Decimal(str(value)) != Decimal(token):
+            raise ValueError("量测表或上限中的数值精度超出支持范围，请核对原始十进制值")
+        return value
+
     try:
-        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
-        return InspectionSheet.model_validate(data)
+        return json.loads(
+            raw.decode("utf-8-sig"),
+            object_pairs_hook=unique,
+            parse_float=number,
+            parse_constant=number,
+        )
+    except (json.JSONDecodeError, UnicodeError, RecursionError, InvalidOperation) as exc:
+        raise ValueError("请导入单份 UTF-8 JSON 量测表") from exc
+
+
+def decode_sheet(raw):
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_BYTES:
+        raise ValueError("量测表需要 512 KiB 以内的 UTF-8 JSON")
+    try:
+        return InspectionSheet.model_validate(measurement_json(raw))
     except ValidationError as exc:
         fields = [".".join(map(str, e["loc"])) for e in exc.errors(include_input=False)]
         raise ValueError("字段类型、单位或范围不符，请核对 " + "、".join(fields[:12])) from None
-    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
-        raise ValueError("请导入单份 UTF-8 JSON 量测表") from exc
 
 
 def load_sheet(path):
@@ -531,7 +566,12 @@ def _geometry(sheet, profiles, add):
         return {}
     for key, state in (("original", original), ("candidate", direct if direct["ok"] else aligned)):
         for row in state["conflicts"]:
-            add(key + "." + row["field"], row["message"], blocked=True)
+            add(
+                key + "." + row["field"],
+                row["message"],
+                blocked=True,
+                pose="aligned" if state is aligned else "original",
+            )
     return {
         "original": original,
         "direct": direct,
@@ -541,11 +581,44 @@ def _geometry(sheet, profiles, add):
     }
 
 
-def inspect_sheet(raw, *, project=None, shell=None, survey=None):
+def inspect_sheet(
+    raw,
+    *,
+    project=None,
+    shell=None,
+    survey=None,
+    max_shift_mm=None,
+    probe_mm=None,
+    before_raw=None,
+    before_max_shift_mm=_SAME_LIMIT,
+    include_sheet=False,
+):
     """Pure assessment. Neither a matching table nor an imported project unlocks a writer."""
-    sheet = decode_sheet(raw)
     if shell is not None and project is None:
         raise ValueError("请在指定原壳的同时提供独立工程副本")
+    if before_max_shift_mm is not _SAME_LIMIT and before_raw is None:
+        raise ValueError("对比前的位移上限需要同时提供前一份量测表")
+    limit = shift_limit(max_shift_mm)
+    sheet = decode_sheet(raw)
+    if before_raw is not None:
+        # An omitted prior cap means compare at a common limit. An explicit
+        # None means the prior sheet was assessed without a user limit.
+        previous_limit = (
+            limit if before_max_shift_mm is _SAME_LIMIT else shift_limit(before_max_shift_mm)
+        )
+        previous = decode_sheet(before_raw)
+        prior = _assess(before_raw, previous, project, shell, survey, previous_limit)
+    report = _assess(raw, sheet, project, shell, survey, limit, probe_mm=probe_mm)
+    if before_raw is not None:
+        report["comparison"] = comparison(previous, prior, sheet, report)
+    data = sheet.model_dump()
+    report["checklist"] = evidence_checklist(report, data)
+    if include_sheet:
+        report["sheet"] = data
+    return report
+
+
+def _assess(raw, sheet, project, shell, survey, limit, *, probe_mm=None):
     simulated = any(
         r.source.kind in ("synthetic", "mock")
         or any(field.method in ("fixture", "mock") for field in r.fields.values())
@@ -553,9 +626,14 @@ def inspect_sheet(raw, *, project=None, shell=None, survey=None):
     )
     findings = []
 
-    def add(field, message, *, blocked=False):
+    def add(field, message, *, blocked=False, pose=None):
         findings.append(
-            {"field": field, "message": message, "kind": "blocked" if blocked else "review"}
+            {
+                "field": field,
+                "message": message,
+                "kind": "blocked" if blocked else "review",
+                **({"pose": pose} if pose else {}),
+            }
         )
 
     links = verify_links(sheet, survey, add)
@@ -651,6 +729,9 @@ def inspect_sheet(raw, *, project=None, shell=None, survey=None):
     if board is None:
         add("project", "未提供已关闭的独立原板副本，无法核对实际端点和保护铜线")
     add("identity", "外部量测只读。需另核器件、封装、供应商、厂商图纸和原壳实测，不能据此写板。")
+    travel = travel_study(sheet, profiles, independent, findings, limit, probe_mm=probe_mm)
+    if message := travel["vertical"]["conflict"]:
+        add("housing.limits.shared_height", message, blocked=True)
     blocked = any(f["kind"] == "blocked" for f in findings)
     return {
         "version": sheet.version,
@@ -666,7 +747,9 @@ def inspect_sheet(raw, *, project=None, shell=None, survey=None):
         "status": "blocked" if blocked else "review",
         "label": "明确冲突" if blocked else "证据不足",
         "findings": findings,
+        "datum": physical_datum(sheet),
         "states": states,
+        "travel": travel,
         "independent": independent,
         "pads": rows,
         "copy": board,

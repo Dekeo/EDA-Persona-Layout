@@ -173,7 +173,7 @@ def write_board_copy(
         raise ValueError("候选必须使用尚不存在的独立工程目录")
     changed = _check_inputs(original, new)
     if exchange:
-        exchange.check_source(original)
+        exchange.check_write(original, new)
         if any(
             c != original.get_component(c.designator)
             for c in new.components
@@ -183,6 +183,10 @@ def write_board_copy(
         related = {n.net_name for n in original.nets if any(r == exchange.ref for r, _ in n.nodes)}
         if changed - related:
             raise ValueError("换型不允许改动其他网络 " + "、".join(sorted(changed - related)))
+        if exchange.permitted_nets is not None and changed - exchange.permitted_nets:
+            raise ValueError(
+                "换型将改动受保护网络 " + "、".join(sorted(changed - exchange.permitted_nets))
+            )
     index = deepcopy(source.index)
     metadata = index.setdefault("metadata", {})
     native = metadata.get("nativeParts", {})
@@ -212,6 +216,7 @@ def write_board_copy(
     if changed:
         _edit_copper(pcb, route, changed)
     if exchange:
+        exchange.apply_position(pcb.block)
         # Only a designator attached to the moved instance follows its origin.
         # Do not regenerate free silkscreen, strings or unrelated attributes.
         _move_native_labels(pcb, source.main("PCB"))

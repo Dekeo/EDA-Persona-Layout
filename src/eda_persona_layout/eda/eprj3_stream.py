@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -35,6 +36,9 @@ def _unique_object(fields):
 
 
 _DECODER = json.JSONDecoder(parse_constant=_invalid_number, object_pairs_hook=_unique_object)
+_EXACT = json.JSONDecoder(
+    parse_float=Decimal, parse_constant=_invalid_number, object_pairs_hook=_unique_object
+)
 
 
 def parse_index(raw: bytes) -> Body:
@@ -65,7 +69,9 @@ class DocumentBlock:
                 yield str(rec.header.get("id", "")), rec.body
 
 
-def parse_stream_line(line: str, line_number: int = 1) -> StreamRecord | None:
+def parse_stream_line(
+    line: str, line_number: int = 1, *, exact_numbers: bool = False
+) -> StreamRecord | None:
     text = line.removeprefix("\ufeff").strip()
     if not text:
         return None
@@ -79,7 +85,8 @@ def parse_stream_line(line: str, line_number: int = 1) -> StreamRecord | None:
         payload = tail[2:].strip()
         if payload in ("", "|"):
             return StreamRecord(header, None, True)
-        body = _DECODER.decode(payload.removesuffix("|"))
+        decoder = _EXACT if exact_numbers else _DECODER
+        body = decoder.decode(payload.removesuffix("|"))
         if not isinstance(body, dict):
             raise Eprj3FormatError("expected a body object")
         return StreamRecord(header, body)

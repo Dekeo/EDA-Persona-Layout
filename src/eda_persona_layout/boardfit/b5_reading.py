@@ -2,7 +2,6 @@
 
 import math
 import re
-import unicodedata
 
 from ..core.revision_meta import digest
 from .b5_brief import (
@@ -13,7 +12,9 @@ from .b5_brief import (
     literal_identifiers,
     read_advice,
 )
-from .b5_constraints import _ORIGIN_ONLY, _READ_ONLY
+from .b5_constraints import _position_terms
+from .brief_layout import normalized_chunks
+from .port_brief import read_only_matches
 
 # A literal mention is evidence for the reviewer, not a proof of its semantics.
 _LABELS = {
@@ -35,8 +36,8 @@ def _normalized(text):
     """NFKC can change length. Return a map to original Python/JS code points."""
     normalized = []
     index = []
-    for i, ch in enumerate(text):
-        for char in unicodedata.normalize("NFKC", ch):
+    for i, chunk in enumerate(normalized_chunks(text)):
+        for char in chunk:
             normalized.append(char)
             index.append(i)
     return "".join(normalized), index
@@ -58,12 +59,14 @@ def _anchors(text, ref, names):
     terms = [item for hits in keep.values() for item in hits]
     named = [span for name in names for span in find(_word(name))]
     moves = find(r"移动|挪动?|平移|位移|偏移|只(?:允许|能|可)?(?:调整|动)|不许动|不动|锁定|别碰")
-    moves += [_literal(text, index, m) for m in _ORIGIN_ONLY.finditer(normalized)]
     # Match across spaces without highlighting a reformatted copy of the text.
     sparse = [i for i, char in enumerate(normalized) if not char.isspace()]
     compact = "".join(normalized[i] for i in sparse)
     compact_index = [index[i] for i in sparse]
-    preview = [_literal(text, compact_index, m) for m in _READ_ONLY.finditer(compact)]
+    moves += [_literal(text, compact_index, m) for m in _position_terms(compact, ref)]
+    preview = [
+        _literal(text, compact_index, m) for m in read_only_matches(compact, preliminary=True)
+    ]
     anchors = {
         "ref": find(_word(ref)),
         "replacement_reason": find(r"(?<![未不没非])(?<!没有)(?<!并非)停产|备选"),
@@ -81,6 +84,23 @@ def _signals(scope):
     protected = intent["protected_nets"]
     names = list(dict.fromkeys([*protected, *intent["only_route"]]))
     anchors, structures = _anchors(scope["text"], scope["ref"], names)
+    # Cite the whole bound predicate (including a numeric unit) instead of
+    # highlighting every occurrence of a verb, e.g. one about a fixed button.
+    # V1 receipts have no basis and retain their original literal anchors.
+    for key, rows in (
+        ("ref", [x for x in scope.get("basis", ()) if x["action"] == "target"]),
+        (
+            "movement",
+            [
+                x
+                for x in scope.get("basis", ())
+                if x["subject"] == scope["ref"] and x["effect"] in {"part_lock", "limit"}
+            ],
+        ),
+        ("preview_only", [x for x in scope.get("basis", ()) if x["effect"] == "analysis_only"]),
+    ):
+        if rows:
+            anchors[key] = [{k: row[k] for k in ("start", "end", "text")} for row in rows]
     if intent["only_route"]:
         anchors["protect_nets"] = [
             s
@@ -214,6 +234,7 @@ def frozen_reading(text, info, advice):
     scope = {
         "text": text,
         "ref": info["ref"],
+        **({"basis": original["basis"]} if "basis" in original else {}),
         "intent": original["intent"],
         "locked": original["user_locked"] or original["file_locked"],
         "preview_only": original["preview_only"],

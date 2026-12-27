@@ -6,6 +6,23 @@ from .port_records import AnchoredPattern
 TOLERANCES = {"wall", "standoff", "board", "edge", "along", "width", "height", "z_bottom"}
 
 
+def lateral_bounds(error, center_allowance, margins):
+    """Signed half spaces along the board edge, without rounding.
+
+    A positive translation increases left clearance and consumes right
+    clearance. The caller supplies margins after manufacturing allowances.
+    Accept either the synthetic projection's floats or worksheet Decimals.
+    """
+    lows = {"center": -center_allowance - error}
+    highs = {"center": center_allowance - error}
+    for prefix in ("", "plug_"):
+        left, right = prefix + "left", prefix + "right"
+        if left in margins and right in margins:
+            lows[left] = -margins[left]["remaining_mm"]
+            highs[right] = margins[right]["remaining_mm"]
+    return lows, highs
+
+
 def fit_gaps(conditions):
     pending = []
     if not conditions.get("plug"):

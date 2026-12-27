@@ -717,18 +717,69 @@ def boardfit_inspect(
     survey: Annotated[Path | None, typer.Option("--survey", help="复核本机筛查回执的目录")] = None,
     original: Annotated[str | None, typer.Option("--original", help="原件本机目录料号")] = None,
     candidate: Annotated[str | None, typer.Option("--candidate", help="候选本机目录料号")] = None,
+    max_shift_mm: Annotated[
+        str | None,
+        typer.Option("--max-shift-mm", help="沿板边位移上限，非负十进制毫米数。0 表示原位"),
+    ] = None,
+    probe_mm: Annotated[
+        str | None,
+        typer.Option("--probe-mm", help="只读核对有符号沿边位移，单位 mm，正值指板坐标增大"),
+    ] = None,
+    before_file: Annotated[
+        Path | None, typer.Option("--before-file", help="前一份本机量测表，用于逐项对照")
+    ] = None,
+    before_max_shift_mm: Annotated[
+        str | None, typer.Option("--before-max-shift-mm", help="前次位移上限，省略时与当前相同")
+    ] = None,
+    before_unlimited: Annotated[
+        bool, typer.Option("--before-unlimited", help="前次未设置位移上限")
+    ] = False,
+    example: Annotated[
+        str | None,
+        typer.Option(
+            "--example",
+            help="合成对照 shift / direct / negative / gap / drawing / tall / stack / shoulder / unknown / mismatch",
+        ),
+    ] = None,
+    checklist: Annotated[
+        bool, typer.Option("--checklist", help="只导出缺项、冲突和应核对的依据")
+    ] = False,
 ):
     """只读比对原件、候选、原板及壳体量测表。不创建写入计划或评审目录。"""
     from .boardfit.b5_copy_sheet import fill_from_copy
-    from .boardfit.b5_intake import InspectionSheet, blank_sheet, inspect_sheet, load_sheet
+    from .boardfit.b5_intake import (
+        InspectionSheet,
+        blank_sheet,
+        inspect_sheet,
+        intro_sheet,
+        load_sheet,
+    )
     from .boardfit.b5_library_sheet import seed_sheet
     from .boardfit.b5_survey_view import load_catalogue
 
     try:
+        if checklist and template:
+            raise ValueError("--checklist 只用于核对，不能与 --template 一起制表")
+        if example is not None and any(
+            x is not None
+            for x in (file, project, shell, survey, original, candidate, ref, before_file)
+        ):
+            raise ValueError("--example 使用独立合成表，不能混入外部文件、回执、料号或位号")
         if shell and not project:
             raise ValueError("--shell 需要同时指定 --project 独立工程副本")
+        options = {}
+        if before_max_shift_mm is not None or before_unlimited:
+            if not before_file or (before_unlimited and before_max_shift_mm is not None):
+                raise ValueError("--before-file 的前次上限只能指定一种")
+            options["before_max_shift_mm"] = before_max_shift_mm
         if template and not file:
-            if survey and original and candidate:
+            if max_shift_mm is not None or before_file:
+                raise ValueError("位移上限与前后对照只用于核对，不能与 --template 一起制表")
+            if probe_mm is not None:
+                raise ValueError("选点位移只用于核对，不能与 --template 一起制表")
+            if example is not None:
+                value = intro_sheet(example)
+            elif survey and original and candidate:
                 value = seed_sheet(load_catalogue(survey), original, candidate)
             elif not any((survey, original, candidate)):
                 value = blank_sheet()
@@ -738,16 +789,33 @@ def boardfit_inspect(
                 value = InspectionSheet.model_validate({**value, "ref": ref}).model_dump()
             if project:
                 value = fill_from_copy(value, project, shell)
-        elif file and not (template or original or candidate) and ref is None:
+        elif (
+            (file or example is not None)
+            and not (template or original or candidate)
+            and ref is None
+        ):
+            raw = (
+                json.dumps(
+                    intro_sheet(example), ensure_ascii=False, allow_nan=False, indent=2
+                ).encode()
+                if example is not None
+                else load_sheet(file)
+            )
             value = inspect_sheet(
-                load_sheet(file),
+                raw,
                 project=project,
                 shell=shell,
                 survey=load_catalogue(survey) if survey else None,
+                max_shift_mm=max_shift_mm,
+                probe_mm=probe_mm,
+                before_raw=load_sheet(before_file) if before_file else None,
+                **options,
             )
+            if checklist:
+                value = value["checklist"]
         else:
             raise ValueError(
-                "用 --file 核对量测表，或 --template 制表（可选 --ref 位号）。"
+                "用 --file 核对量测表、--example 试算合成样例，或 --template 制表（可选 --ref 位号）。"
                 "可附 --project 工程副本与 --shell 原壳、--survey 目录。"
                 "库回执制表另附 --original 和 --candidate。"
             )
@@ -757,15 +825,19 @@ def boardfit_inspect(
 
 
 @app.command("boardfit-recheck")
-def boardfit_recheck(review: Path, project: Path | None = None):
-    """只读复算 B3 或 B5 评审。可通过 --project 指定另存的工程目录或 .eprj3。"""
-    from .boardfit.port_audit import audit_replacement
-    from .boardfit.store import ReviewStorageError
+def boardfit_recheck(
+    review: Path,
+    project: Annotated[
+        Path | None, typer.Option(help="另存的工程目录或 .eprj3，仅改变工程复算对象")
+    ] = None,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="同时核验原评审目录内所有登记的评审文件")
+    ] = False,
+):
+    """只读复算 B3 或 B5 工程。--strict 另核验完整评审，任一失败均返回非零。"""
+    from .boardfit.port_audit import recheck
 
-    try:
-        result = audit_replacement(review, project)
-    except (ValueError, OSError, ReviewStorageError) as exc:
-        result = {"passed": False, "issues": [str(exc)]}
+    result = recheck(review, project, strict=strict)
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
     if not result["passed"]:
         raise typer.Exit(1)

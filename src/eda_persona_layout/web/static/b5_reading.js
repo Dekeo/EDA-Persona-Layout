@@ -1,4 +1,125 @@
 /* Verbatim local observations and literal anchors. No approval or write action. */
+window.BoardFitLiteral = (el, text, spans, id, kind) => {
+  // Python offsets are Unicode code points. Keep the original text, including
+  // newlines, full-width digits and spaces, and never parse it as markup.
+  const chars = Array.from(text);
+  let pos = 0;
+  const content = [];
+  for (const s of spans) {
+    if (s.start == null || s.start < pos || s.end > chars.length || s.end <= s.start) continue;
+    if (chars.slice(s.start, s.end).join("") !== s.text) continue;
+    content.push(chars.slice(pos, s.start).join(""), el("mark", kind, s.text));
+    pos = s.end;
+  }
+  return el("p", {id, class: "brief-source"}, ...content, chars.slice(pos).join(""));
+};
+
+// One rendering for candidate selection and the final, signed confirmation.
+// The server computes the effects. Links here only select the cited words.
+window.BoardFitScope = (ctx, ranking, capLabel, lastSubmitted) => {
+  "use strict";
+  const {el, div, p, small, bold, chip, toggle, details, keyVal, link, staticView, report} = ctx;
+  const s = ranking.scope;
+  const gaps = (s.coverage_gaps || []).map(gap => ({
+    ...gap, subject: ({shift: "位移", route: "走线", pour: "铜区", model: "型号"})[gap.action] || "操作范围",
+    effect: "pending",
+  }));
+  const basis = [...(s.basis || []), ...gaps].sort((a, b) => a.start - b.start || a.end - b.end);
+  const cap = s.max_shift_mm;
+  const caps = basis.filter(x => x.effect === "limit" && x.subject === s.ref);
+  const unclear = basis.filter(x => x.effect === "pending");
+  const motionGaps = unclear.filter(x => x.action === "shift");
+  const pending = s.clarifications?.length > 0 || s.coverage_gaps?.length > 0;
+  const held = s.preview_only || s.locked || pending;
+  const permission = s.preview_only ? "仅分析" : s.locked ? "禁止换型" :
+    pending ? "待澄清 · 暂停写入" : staticView ? "合成副本 · 存档" : "可改合成副本 · 需确认";
+  const known = cap === 0 ? "仅原位 · " + capLabel(0) :
+    cap != null ? "位移上限 " + capLabel(cap) : "";
+  const motion = motionGaps.length ? (known && known + " · ") + "位移待澄清" :
+    known || "位移未另限制";
+  const protectedDirect = s.direct_nets.filter(n => s.protected_nets.includes(n));
+  const names = values => values?.join("、") || "无";
+  const summary = row => ({
+    limit: row.value === 0 ? "保持原位" : "最多移动 " + capLabel(row.value),
+    part_lock: "禁止更换", copy_request: "要求在副本操作", mention: "原文提及",
+    analysis_only: row.when === "after_confirmation" ? "尚待确认，本次仅分析" : "本次仅分析",
+    preserve: row.action === "orientation" ? "朝向与板面固定" : "保持不变",
+    route_only: "仅在指定网络内评估", pending: "需要澄清",
+    hypothetical: "试算条件", not_required: "本句未另限位置",
+    reference: "原壳对照值 " + row.value + " mm",
+    exclude_model: "已排除该型号", select_model: "指定型号",
+  })[row.effect] || "待核对";
+  const explanation = div({id: "scope-explanation", class: "literal-hint", role: "status", hidden: true});
+  const source = div("literal-text");
+  const render = rows => source.replaceChildren(
+    window.BoardFitLiteral(el, s.text, rows, "scope-words", "rule"));
+  render([]);
+  const buttons = [];
+  function cite(key, title, rows, why, cls = "") {
+    const button = toggle("basis-" + key, title, false, e => {
+      if (!e.currentTarget.isConnected) return;
+      const active = button.getAttribute("aria-pressed") !== "true";
+      for (const item of buttons) item.setAttribute("aria-pressed", String(active && item === button));
+      render(active ? rows : []);
+      explanation.hidden = !active;
+      explanation.textContent = active ? why : "";
+      if (active) (source.querySelector("mark") || source).scrollIntoView({block: "nearest"});
+    }, "literal-action " + cls);
+    button.setAttribute("aria-controls", "scope-words scope-explanation");
+    buttons.push(button);
+    return button;
+  }
+  const veto = basis.filter(x => x.effect === "analysis_only");
+  const locks = basis.filter(x => x.effect === "part_lock");
+  const copy = basis.filter(x => x.effect === "copy_request");
+  const selection = basis.filter(x => x.action === "target");
+  const readings = basis.filter(x => x.action === "measure");
+  const allow = s.preview_only ? veto : s.locked ? locks : pending ? [...unclear, ...readings] : copy;
+  const reason = s.preview_only ? "允许比较与试算。原话禁止本次改板或要求等后续确认。" :
+    s.locked ? s.ref + " 已锁定。请核对禁止更换的要求和原板锁定。" :
+    pending ? names(s.clarifications) : staticView ? "存档只读，所列范围对应当时的合成演示。" :
+    "只评估合成副本。候选通过硬约束后，还须确认允许范围与具体计划。原工程始终只读。";
+  const winning = motionGaps.length ? motionGaps :
+    cap == null ? basis.filter(x => x.effect === "not_required")
+    : caps.filter(x => x.value === cap);
+  const distance = motionGaps.length ? names(s.clarifications) :
+    cap != null ? (caps.length > 1 ? "多项限制取最严。" : "") +
+      "以冻结的原板位置为基准，" + s.ref + " 二维位移不得超过 " + capLabel(cap) + "。" :
+      "原话未另设数值上限。仍须满足原壳、板边、接触和布线要求。";
+  return [
+    div("literal-line",
+      el("span", {id: "scope-caption", class: "muted"}, lastSubmitted ? "上次提交" : "本次原话"),
+      source, chip("合成原件 " + ranking.source.model, "fixture")),
+    div({class: "literal-facts", role: "group", "aria-label": "点选生效范围，定位原话"},
+      lastSubmitted ? el("button", {id: "basis-permission", class: "literal-action held", disabled: true},
+        "已失效 · 请重算") : cite("permission", permission, allow, reason, held ? "held" : "eligible"),
+      cite("motion", motion, winning, distance, motionGaps.length ? "held" : ""),
+      readings.length ? cite("dimensions", "原壳读数 " + readings.length + " 项", readings,
+        readings.map(x=>x.subject + " " + x.value + " mm").join("、") +
+        "。按冻结原壳核对，这些尺寸不增加可用位移。" +
+        (s.clarifications || []).filter(x=>x.includes("冻结原壳")).join(" ")) : null,
+      cite("target", s.ref + (s.locked ? " 已锁定" : " 换型 · 另 " + s.fixed_components.length + " 件固定"),
+        s.locked ? locks : selection,
+        (selection.length ? "" : "原话未指明位号，按当前选择展示分析。") +
+        "固定" + names(s.fixed_structure) + "及其他 " + s.fixed_components.length + " 件。原板和原壳不写入。"),
+      cite("protected", protectedDirect.length ? "保护直连 " + names(protectedDirect) :
+        "锁定 " + s.protected_nets.length + " 条网络",
+        basis.filter(x => x.action === "route"),
+        "锁定网络 " + names(s.protected_nets) + "。可评估的直连网络 " + names(s.allowed_nets) + "。另受本次操作权限约束。"),
+      small("点选查看依据"),
+      link("reading", report?.readings ? "模型漏判时怎么办？ ↗" : "原文与规则 ↗", "quiet")),
+    explanation,
+    details("scope-basis", "原文依据与固定范围" + (basis.length ? " · " + basis.length + " 处" : ""),
+      basis.length ? div("literal-index", basis.map((row, i) => {
+        const meaning = row.subject + " · " + summary(row);
+        return cite("term-" + i, [el("span", "", "「" + row.text + "」"), bold(meaning)], [row],
+          (row.reason || meaning + "。") + "原文第 " + (row.start + 1) + " 至 " + row.end + " 字。", "literal-term");
+      })) : p("没有可定位的原句片段。请直接核对本页原话与保护范围。", "hint"),
+      keyVal([["固定结构", names(s.fixed_structure)], ["固定器件", names(s.fixed_components)],
+        ["锁定网络", names(s.protected_nets)], ["可评估的直连网络", names(s.allowed_nets)]])),
+  ];
+};
+
 window.BoardFitReading = (ctx, getRanking) => {
   "use strict";
   const {report, el, div, p, small, bold, chip, quote, hash, bullets,
@@ -15,20 +136,7 @@ window.BoardFitReading = (ctx, getRanking) => {
     return value || "空值";
   };
   const pad = number => String(number).padStart(2, "0");
-  function mark(text, spans, id, kind) {
-    // Python offsets are Unicode code points. Never index this text by UTF-16
-    // code units and never parse an untrusted model quote as markup.
-    const chars = Array.from(text);
-    let pos = 0;
-    const content = [];
-    for (const s of spans) {
-      if (s.start == null || s.start < pos || s.end > chars.length || s.end <= s.start) continue;
-      if (chars.slice(s.start, s.end).join("") !== s.text) continue;
-      content.push(chars.slice(pos, s.start).join(""), el("mark", kind, s.text));
-      pos = s.end;
-    }
-    return el("p", {id, class: "brief-source"}, ...content, chars.slice(pos).join(""));
-  }
+  const mark = (...args) => window.BoardFitLiteral(el, ...args);
 
   function inspector(text, a, expected) {
     const keys = a.fields;

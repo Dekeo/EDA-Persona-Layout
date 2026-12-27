@@ -376,11 +376,13 @@ async function catalogue() {
   }
   await click("#fill-blank");
   assert.equal((await perform("#inspect","inspect")).writable,false);
+  await checkMissingFields();
   await click("#fill-example");
   const example = JSON.parse(await page.inputValue("#sheet"));
   const observed = await perform("#inspect","inspect");
   assert.deepEqual([observed.states.direct.ok, observed.states.aligned.ok],[false,true]);
   assert(!observed.writable);
+  await measuredTravel(observed);
   example.candidate.pattern.pads.find(p => p.number === "10").net = null;
   example.origin = "measured";
   example.candidate.source.name = "<b>外部尺寸录入</b>";
@@ -399,6 +401,85 @@ async function catalogue() {
   checks.push("UTF-8 intake, null shield, mixed evidence, displayed text and no plan");
   await manualSheet();
   if(fixture.full) await editSheet();
+}
+
+async function checkMissingFields() {
+  const source=await page.inputValue("#sheet");
+  await page.selectOption("#evidence-side","candidate");
+  await page.fill("#evidence-filter","pattern.insertion_mm");
+  const matches=page.locator(".gap-index .limit-issues > li:not([hidden])");
+  assert.equal(await matches.count(),1);
+  assert.equal(await matches.locator("code").textContent(),"candidate.pattern.insertion_mm");
+  await matches.locator(".find-field").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"candidate-insertion_mm");
+  assert.equal(await page.inputValue("#sheet"),source);
+  await page.selectOption("#more-teaching","mismatch");
+  const report=await perform("#inspect","inspect");
+  const changes=report.checklist.items.find(x=>x.field==="candidate.pattern.pads").pad_changes;
+  assert.deepEqual(changes.map(x=>[x.pin,x.key,x.delta]),[["8","x","0.15"]]);
+  await click(".gap-description .find-field");
+  assert.equal(await page.inputValue("#candidate-physical"),"7");
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"candidate-physical");
+  const request=page.waitForEvent("download");
+  await click("#export-checklist");
+  const file=await request;
+  assert.equal(file.suggestedFilename(),"BoardFit-evidence.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(await file.path(),"utf8")),report.checklist);
+  assert(!report.checklist.writable && !report.writable && !report.travel.geometry);
+  await page.selectOption("#more-teaching","drawing");
+  const conflict=await perform("#inspect","inspect");
+  assert(conflict.travel.blockers.some(x=>x.field==="candidate.drawing_model"));
+  assert(!conflict.travel.geometry && !conflict.writable);
+  checks.push("filtered worksheet, keyboard focus, physical pad differences and checklist export");
+}
+
+async function measuredTravel(observed) {
+  assert.equal(observed.travel.limit_mm,null);
+  assert.deepEqual(observed.travel.intersection,[-.4,-.3]);
+  for (const [key,limit,interval] of [
+    ["0",0,null], ["0299",.299,null], ["0300",.3,[-.3,-.3]], ["0320",.32,[-.32,-.3]],
+  ]) {
+    const report = await perform("#cap-"+key,"inspect");
+    await visible('#travel-study[data-status="'+(interval?"within":"shortfall")+'"]');
+    const t=report.travel;
+    assert.equal(report.input_sha256,observed.input_sha256);
+    assert.deepEqual([t.limit_mm,t.intersection,t.min_mm],[limit,interval,.3]);
+    assert(!report.writable && !t.writable && !report.approval_digest && !report.plan);
+    if (key==="0299") assert.equal(t.shortfall_mm,.001);
+    if (key==="0300") assert(t.best.boundary && t.best.remaining_mm===0);
+    if (key==="0320") assert.deepEqual([t.best.shift_mm,t.best.residual_mm,t.best.remaining_mm],[-.32,.03,.02]);
+  }
+  await page.fill("#probe-mm","-.321");
+  const over=(await perform("#check-probe","inspect")).travel.probe;
+  await visible('#probe-result[data-status="limit"]');
+  assert.deepEqual([over.writable,over.over_limit_mm,over.correction_mm],[false,.001,.001]);
+  const exact=await perform("#probe-plus","inspect");
+  await visible('#probe-result[data-status="inside"]');
+  assert.deepEqual(exact.travel.probe.clearance,exact.travel.best.clearance);
+  assert(!exact.travel.probe.writable && !exact.writable);
+  await page.locator("#travel-study").scrollIntoViewIfNeeded();
+  await shot("04-measured-travel");
+  const clear=await perform("#cap-clear","inspect");
+  assert.deepEqual(clear.travel,observed.travel);
+  await visible("#travel-comparison");
+  const gap=await perform("#practice-gap","inspect");
+  assert.equal(gap.travel.status,"missing");
+  assert.equal(gap.checklist.items[0].field,"candidate.pattern.insertion_mm");
+  await visible("#export-checklist");
+  assert.equal(await page.locator("#probe-mm").count(),0);
+  const filled=await perform("#apply-depth","inspect");
+  assert.equal(await page.locator("#export-checklist").count(),0);
+  assert.deepEqual(filled.comparison.cleared_missing,["candidate.pattern.insertion_mm"]);
+  assert.deepEqual(filled.comparison.changes.map(x=>x.field),["candidate.pattern.insertion_mm"]);
+  assert.equal(filled.travel.best.shift_mm,-.32);
+  assert(!filled.writable && !filled.travel.writable);
+  const back=await perform("#step-back","inspect");
+  assert.deepEqual(back.travel,gap.travel);
+  assert.equal(await page.locator("#preview,#save-copy,#accept").count(),0);
+  await click("#fill-example");
+  assert.equal((await perform("#inspect","inspect")).input_sha256,observed.input_sha256);
+  checks.push("external travel, signed probe, supplement and undo stay read-only");
 }
 
 async function shortlist() {

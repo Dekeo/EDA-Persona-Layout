@@ -1,5 +1,5 @@
 /* Ten-pad teaching fixture only. An inspection or real part has no session. */
-window.BoardFitTrial = ctx => {
+window.BoardFitTrial = async ctx => {
   "use strict";
   const {
     data, report, staticView, draw, $, el, div, p, small, bold, chip, tag, quote, hash,
@@ -9,6 +9,8 @@ window.BoardFitTrial = ctx => {
   } = ctx;
   const names = list => list?.length ? list.join("、") : "无";
   const delta = d => d ? d.map(v => signed(v)).join(" / ") + " mm" : "未计算";
+  const capLabel = v => v === null ? "未另加限制" :
+    Number.isFinite(v) ? num(v, Number(v.toFixed(3)) === v ? 3 : 6) + " mm" : "缺少记录";
   let ranking = report?.ranking, session, preview, declined, invalid = false;
   let selected = ranking?.recommended, mark = "", view = "face", position = "final";
   let text = data.text, protect = [], useModel = false, changed = false;
@@ -29,34 +31,109 @@ window.BoardFitTrial = ctx => {
     position = "final";
   };
   const card = () => ranking?.candidates.find(x => x.key === selected);
+  const canPreview = () => session && !changed && !invalid && ranking?.scope.preview_only === false
+    && ranking.scope.clarifications?.length === 0 && card()?.status === "eligible";
+  // Keep only an opaque comparison handle in this tab. Never store the text,
+  // plan ID, approval digest or either checkbox. A reload revokes any preview.
+  const handle = "boardfit-b5-comparison";
+  let reloadNotice = "", revoking = null;
+  function remember() {
+    if (staticView) return;
+    try {
+      if (session) sessionStorage.setItem(handle, JSON.stringify({...session, changed}));
+      else sessionStorage.removeItem(handle);
+    } catch {
+      reloadNotice = "浏览器未启用标签页存储。刷新后请重新输入需求并比选。";
+    }
+  }
+  if (!staticView) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(handle));
+      if (saved) {
+        const result = await api("refresh", {session: saved.session, revision: saved.revision});
+        session = {session: result.session, revision: result.revision};
+        ranking = result.ranking;
+        text = ranking.scope.text;
+        protect = ranking.protected;
+        selected = ranking.recommended || ranking.candidates[0].key;
+        changed = saved.changed === true || result.requires_rank === true;
+        if (changed && !result.requires_rank) {
+          // A reload can interrupt dispatch of the first edit. Keep the old
+          // page unusable even if session storage is subsequently cleared.
+          const locked = await api("edit", session);
+          session.revision = locked.revision;
+        }
+        reloadNotice = changed ? "刷新后仅保留上次提交的要求。请重新输入未提交的变更并比选。" :
+          "已恢复上次比选。刷新前的预览和确认已失效。";
+        remember();
+      }
+    } catch {
+      ranking = session = null;
+      reloadNotice = "无法恢复上次比选。请新建合成原板并重新输入要求。";
+      remember();
+    }
+  }
   if (ranking) selectKey(selected);
   function start() {
     attempt("新建十焊盘合成原板，核对七个候选…", async () => {
       const result = await api("open");
+      revoking = null;
       session = {session: result.session, revision: result.revision};
       ranking = result.ranking;
       text = ranking.scope.text;
       useModel = false;
       declined = null;
+      reloadNotice = "";
       changed = invalid = false;
       protect = [];
+      remember();
       selectKey(ranking.recommended || ranking.candidates[0].key);
       redraw(true);
     });
   }
 
   function chooseKey(key) {
+    if (changed || invalid || preview) return;
     selectKey(key);
     redraw();
   }
-  function processScope() {
+  function revokeOnEdit() {
+    if (changed) return;
+    changed = true;
+    remember();
+    // Send only the opaque handle, once per edit session. Typing never
+    // transmits unpublished text or waits for a geometry calculation.
+    const previous = session;
+    revoking = api("edit", previous).then(locked => {
+      if (session !== previous) return;
+      previous.revision = locked.revision;
+      remember();
+    }).catch(error => {
+      if (session !== previous) return;
+      invalid = true;
+      if ($("scope-edit")) redraw();
+      message("未收到撤销回执。请核对已有记录并重建合成原板。" + error.message, true);
+      return error;
+    });
+  }
+  async function afterEdit() {
+    const error = await revoking;
+    if (error) throw error;
+  }
+  const live = event => event.currentTarget.isConnected && $(event.currentTarget.id) === event.currentTarget;
+  function processScope(event) {
+    if (!live(event) || preview) return;
     attempt("重新核对原板、原壳、文字范围和走线约束…", async () => {
       invalid = true;
       try {
+        await afterEdit();
         const result = await api("rank", {...session, text, protected: protect, use_model: useModel});
         session.revision = result.revision;
         ranking = result.ranking;
+        revoking = null;
         invalid = changed = false;
+        reloadNotice = "";
+        remember();
         selectKey(ranking.recommended || ranking.candidates[0].key);
       } finally {
         redraw();
@@ -64,15 +141,20 @@ window.BoardFitTrial = ctx => {
     });
   }
 
-  function decline() {
+  function decline(event) {
+    if (!live(event)) return;
     attempt("撤销本次比选…", async () => {
+      await afterEdit();
       declined = await api("decline", session);
+      revoking = null;
       ranking = session = preview = null;
+      reloadNotice = "";
+      remember();
       redraw(true);
     });
   }
-  function prepare() {
-    if (changed || invalid || !session || card()?.status !== "eligible" || !$("scope-ok")?.checked) return;
+  function prepare(event) {
+    if (!live(event) || preview || !canPreview() || !$("scope-ok")?.checked) return;
     attempt("复核计划、冻结材料摘要…", async () => {
       preview = await api("preview", {
         ...session, review_digest: ranking.review_digest, key: selected, approve_scope: true,
@@ -81,7 +163,8 @@ window.BoardFitTrial = ctx => {
       window.scrollTo(0, 0);
     });
   }
-  function discard() {
+  function discard(event) {
+    if (!live(event) || !preview) return;
     attempt("取消预览…", async () => {
       const prior = preview;
       preview = null;
@@ -92,8 +175,9 @@ window.BoardFitTrial = ctx => {
       }
     });
   }
-  function save() {
-    if (!preview || !session || !$("save-ok")?.checked) return;
+  function save(event) {
+    if (!live(event) || !preview || !canPreview() || preview.key !== selected ||
+        preview.review_digest !== ranking.review_digest || !$("save-ok")?.checked) return;
     attempt("写入独立合成副本，再从磁盘读取原理图、PCB 和附件…", async () => {
       const payload = {...session, id: preview.id, approval_digest: preview.approval_digest};
       preview = null;
@@ -101,6 +185,8 @@ window.BoardFitTrial = ctx => {
         const result = await api("save", payload);
         loadView(result);
         session = ranking = archive = declined = null;
+        reloadNotice = "";
+        remember();
         jump("readback");
       } catch (error) {
         invalid = true;
@@ -113,6 +199,7 @@ window.BoardFitTrial = ctx => {
   function opening() {
     return [
       head("换哪一款，改动最小？", "真实器件筛查停在只读。这里使用独立的十焊盘合成夹具演示试改。", chip("合成演示", "fixture")),
+      reloadNotice && note(reloadNotice, "amber"),
       declined && note(declined.source_unchanged && !declined.copy_created
         ? "已拒绝全部候选。原板摘要未变，未生成候选副本。" : "已撤销。请核对原板的摘要。"),
       current && note(["已有保存记录。", link("readback", "回到磁盘回读", "quiet"),
@@ -141,7 +228,7 @@ window.BoardFitTrial = ctx => {
         ["只读指令", ranking.scope.preview_only ? "是" : "否"],
         ["指定型号", names(ranking.scope.requested_models)],
         ["排除型号", names(ranking.scope.excluded_models)],
-        ["位移上限", ranking.scope.max_shift_mm == null ? "未另加限制" : num(ranking.scope.max_shift_mm) + " mm"],
+        ["位移上限", capLabel(ranking.scope.max_shift_mm)],
         ["模型", a.model || "未运行本机模型"],
         ["模型差异", names(a.differences)],
         ["人工更正", Object.keys(a.human_corrections || {}).length ? quote(a.human_corrections) : "无"],
@@ -154,7 +241,12 @@ window.BoardFitTrial = ctx => {
   function scopeControls() {
     const s = ranking.scope;
     function touched() {
-      changed = true;
+      revokeOnEdit();
+      $("scope-caption").textContent = "上次提交";
+      $("scope-summary").classList.add("superseded");
+      $("basis-permission").textContent = "已失效 · 请重算";
+      $("basis-permission").disabled = true;
+      $("scope-explanation").hidden = true;
       if ($("scope-ok")) $("scope-ok").checked = false;
       if ($("preview")) $("preview").disabled = true;
       $("changed-scope").hidden = false;
@@ -191,22 +283,23 @@ window.BoardFitTrial = ctx => {
           text = data.text;
           protect = [];
           useModel = false;
-          changed = true;
+          touched();
           redraw();
         })));
     if (editor && (changed || invalid)) editor.open = true;
-    return div("scope-panel", div("line", bold(s.text), chip("合成原件 " + ranking.source.model, "fixture")),
+    return div("scope-panel",
+      div({id: "scope-summary", class: changed || invalid ? "superseded" : ""},
+        window.BoardFitScope(ctx, ranking, capLabel, changed || invalid)),
+      (report?.protection || s.requested_models.length > 0 || s.excluded_models.length > 0) &&
       div("scope-meta",
-        el("span", "", "固定 ", bold(names(s.fixed_structure)), " · " + s.fixed_components.length + " 个器件"),
-        el("span", "", "允许检查的铜线 ", bold(names(s.allowed_nets))),
-        link("reading", report?.readings ? "模型漏判时怎么办？ ↗" : "原文与规则 ↗", "quiet"),
         report?.protection && link("locks", "锁住 VBUS 会怎样？ ↗", "quiet"),
-        s.preview_only && chip("文字限定只读", "review"),
-        s.max_shift_mm != null && chip(s.max_shift_mm === 0 ? "仅原位" : "限移 " + num(s.max_shift_mm) + " mm", "fixture"),
         s.requested_models.length > 0 && chip("指定 " + names(s.requested_models)),
         s.excluded_models.length > 0 && chip("排除 " + names(s.excluded_models))),
+      s.preview_only && note("本次只读，可查看候选、冲突和位移试算。不会生成写入计划或改版副本。"),
+      s.clarifications?.length > 0 && note("待澄清 · " + names(s.clarifications), "amber"),
+      reloadNotice && note(reloadNotice),
       editor,
-      !staticView && div({id: "changed-scope", hidden: !changed && !invalid, class: "note amber"},
+      !staticView && div({id: "changed-scope", hidden: !changed && !invalid, role: "status", class: "note amber"},
         invalid ? "上次比选已作废，请更正输入后重算。若服务已重启，请建立新的合成原板。" :
           "范围已编辑，下方显示上次比选，重算之前不能生成计划。"),
       invalid && row(btn("new-session", "重建合成原板", start), link("readback", "核对已有记录")));
@@ -217,7 +310,7 @@ window.BoardFitTrial = ctx => {
     const filters = candidates.map((r, i) => {
       const hint = r.status === "eligible" ?
         (r.outcome === "direct" ? "原位" : "Y " + signed(r.delta_mm[1])) :
-        r.status === "review" ? "需补证" : "冲突";
+        r.status === "review" ? (ranking.scope.preview_only && r.metrics ? "只读" : "需核对") : "冲突";
       return toggle("card-" + r.key,
         [small(String(i + 1).padStart(2, "0")), bold(r.model), el("span", "", hint)],
         r.key === selected, () => chooseKey(r.key), "candidate " + r.status);
@@ -234,13 +327,14 @@ window.BoardFitTrial = ctx => {
         names(m.changed_nets)));
   }
 
+  const verdictTag = c => c.status === "review" ? chip(c.label, c.status) : tag(c.status);
   function compareRows() {
     const render = ranking.candidates.map(c => {
       const m = c.metrics;
       return [btn("row-" + c.key, c.model, () => {
         chooseKey(c.key);
         $("scoreboard").scrollIntoView({block: "start"});
-      }, "quiet"), tag(c.status),
+      }, "quiet"), verdictTag(c),
         m ? m.other_nets.length : "—", m ? m.moved.length : "—", m ? num(m.displacement_mm) : "—",
         m ? num(m.track_length_mm) : "—", m ? m.via_count : "—",
         m ? m.preserved_nets.length + "/" + m.net_count : "—",
@@ -330,24 +424,25 @@ window.BoardFitTrial = ctx => {
 
   function checkbox(id, statement, button) {
     return el("label", "check", el("input", {id, type: "checkbox", onchange: e => {
-      $(button).disabled = !e.target.checked;
+      if (live(e) && $(button)) $(button).disabled = !canPreview() || !e.target.checked;
     }}), statement);
   }
 
   function verdict(c) {
     const yes = c.status === "eligible";
+    const measured = c.status === "review" && c.metrics && c.states[c.selected]?.ok;
     const index = ranking.candidates.indexOf(c);
     const next = ranking.candidates[(index + 1) % ranking.candidates.length];
     const title = yes ? (c.outcome === "direct" ? "可原位替换" : "须沿板边补偿") :
-      c.status === "blocked" ? "当前方案被拦截" : ranking.scope.preview_only && c.metrics ?
-        "按要求只作比较" : "需要进一步核对";
+      c.status === "blocked" ? "当前方案被拦截" : measured ?
+        (c.selected === "direct" ? "原位满足开孔条件" : "补偿后满足开孔条件") : "需要进一步核对";
     const baseline = c.selected && c.states[c.selected];
     const why = div("reasons", c.issues.map((issue, i) =>
       btn("issue-" + i, [bold(issue.message), small(
         (issue.source || "范围规则") + (issue.page ? " · 第 " + issue.page + " 页" : "") + " ↗")],
       () => highlight(issue.focus), "reason" + (mark === issue.focus.mark ? " focused" : ""))));
     let submit = null;
-    if (yes) {
+    if (yes && (staticView || canPreview())) {
       submit = staticView
         ? btn("open-record", "看这款的保存回读  →", () => {
           record = c.key;
@@ -358,11 +453,11 @@ window.BoardFitTrial = ctx => {
           checkbox("scope-ok", "只在合成副本更换 J1，允许必要的直连走线变更。", "preview"),
           btn("preview", "确认范围，生成预览", prepare, "primary full", true));
     }
-    return el("section", "verdict", div("line", tag(c.status), small(c.model)),
+    return el("section", "verdict", div("line", verdictTag(c), small(c.model)),
       el("h2", "", title),
-      yes && keyVal([
-        ["位移 ΔX / ΔY", delta(c.delta_mm)],
-        ["变化网", names(c.metrics.changed_nets)],
+      (yes || measured) && keyVal([
+        [yes ? "位移 ΔX / ΔY" : "试算 ΔX / ΔY", delta(c.delta_mm)],
+        [yes ? "变化网" : "预计变化网", names(c.metrics.changed_nets)],
         ["最紧项", c.worst?.label],
         ["接口最坏剩余", el("strong", "positive", signed(c.worst?.remaining_mm) + " mm")],
       ]),
@@ -397,22 +492,26 @@ window.BoardFitTrial = ctx => {
     const c = card();
     return [
       head("再核对一次，另存独立副本", "已生成预览。原件、原壳和候选资料摘要将在保存前重新核对。", chip("未写入候选", "review")),
+      div("scope-panel", window.BoardFitScope(ctx, ranking, capLabel)),
       routeMetrics(c.metrics),
       split(figure("待保存位置  /  " + c.model, draw.face(c.states.original, c.states[c.selected]),
         [["cut", "固定开孔"], ["old", "原件"], ["part", "候选"]], c.source.name),
       el("section", "verdict", el("h2", "", ranking.source.model + " → " + preview.model),
         keyVal([["J1 位移 ΔX / ΔY", delta(preview.delta_mm)], ["必要变化网", names(preview.routing.changed_nets)],
           ["接口最坏剩余", signed(c.worst?.remaining_mm) + " mm"],
-          ["位移上限", ranking.scope.max_shift_mm == null ? "未另加限制" : num(ranking.scope.max_shift_mm) + " mm"],
+          ["位移上限", capLabel(ranking.scope.max_shift_mm)],
           ["全程保护", names(preview.protected)], ["固定器件", ranking.scope.fixed_components.length + " 件"]]),
         travel.warning(c.contact_review),
         p("只在本机创建全新的待评审版本。保存不会接受候选，也不会覆盖原件。", "hint"),
         checkbox("save-ok", "已核对目标、位移和保护范围，同意保存合成测试副本。", "save-copy"),
         btn("save-copy", "保存副本并回读", save, "primary full", true),
         row(btn("discard-preview", "取消预览", discard), btn("decline", "拒绝全部", decline, "quiet")))),
-      details("confirmation-digests", "预览绑定的资料摘要",
-        keyVal([["原板", hash(preview.base_hash)], ["原壳", hash(ranking.scope.shell_hash)],
-          ["候选记录", hash(preview.records_digest)], ["确认摘要", hash(preview.approval_digest)]])),
+      details("confirmation-digests", "预览绑定的资料摘要 · 授权 v" + preview.authorization_version,
+        keyVal([["原文依据", hash(preview.basis_digest)],
+          ["可评估的直连网络", names(preview.operation.writable_nets)],
+          ["原板", hash(preview.base_hash)], ["原壳", hash(ranking.scope.shell_hash)],
+          ["候选记录", hash(preview.records_digest)], ["比选记录", hash(preview.review_digest)],
+          ["确认摘要", hash(preview.approval_digest)]])),
     ];
   }
   function choose() {
@@ -427,7 +526,7 @@ window.BoardFitTrial = ctx => {
     });
     return [
       head("换哪一款，改动最小？",
-        counts.eligible + " 款可在副本试改，" + counts.review + " 款待补证，" + counts.blocked + " 款冲突。" +
+        counts.eligible + " 款可在副本试改，" + counts.review + " 款待核对，" + counts.blocked + " 款冲突。" +
           (staticView ? "下方为已保存的合成比选记录。" : "先按硬约束筛选，再按改动排序。"),
         staticView ? link("proof", "启动动态工作台") : btn("decline", "拒绝全部候选", decline, "danger")),
       scopeControls(),
@@ -564,6 +663,7 @@ window.BoardFitTrial = ctx => {
       p("切换原板与副本进行对照。下列读数来自保存后的磁盘文件。", "hint"),
       keyVal([
         ["型号", current.prior_model + " → " + current.model],
+        ["J1 实测位移 / 确认上限", capLabel(a.travel_mm) + " / " + capLabel(a.max_shift_mm)],
         ["固定件", div("", a.fixed_components + " 件未移动",
           a.installation && div("", link("fixed", "查看孔窗、剖面与固定件净空 ↗", "quiet")))],
         ["原理图端点", sch.connected_pins + " / " + sch.traced_pins],

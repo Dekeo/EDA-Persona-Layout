@@ -10,6 +10,7 @@ from ..core.revision_meta import sha256
 from ..llm.local_gguf import LocalGGUF
 from ..llm.provider import LLMMessage
 from .planner import DENY
+from .port_brief import _DEFERRED
 
 FIXTURES = {
     "shell": "外壳",
@@ -18,7 +19,7 @@ FIXTURES = {
     "windows": "灯窗",
 }
 _ALIASES = {
-    "shell": r"原壳|旧壳|外壳|壳体|壳子|壳体开孔",
+    "shell": r"原壳|旧壳|外壳|壳体|壳子|壳体开孔|面板",
     "holes": r"安装孔|螺丝孔|固定孔|螺柱|支柱",
     "buttons": r"按键|开关|按钮",
     "windows": r"灯窗|发光窗|灯位|指示灯|LED(?![a-zA-Z0-9_])",
@@ -83,6 +84,9 @@ def mentioned(text):
 def normalize_wording(text, ref):
     """Use the existing parser's exact group names without changing the displayed brief."""
     for expression, label in (
+        # In B5 the panel is part of the frozen enclosure. The shared
+        # planner uses this word for a movable group on a new board.
+        (r"面板", "外壳"),
         (r"按钮|开关", "按键"),
         (r"灯窗|灯位|发光窗", "指示灯"),
         (r"螺丝孔|固定孔", "安装孔"),
@@ -92,22 +96,23 @@ def normalize_wording(text, ref):
     # A comma after the selected replacement starts a new command. It
     # must not absorb that connector into a list like “S1 不动”.
     return re.sub(
-        rf"((?:更换|换掉|替换|换)\s*{re.escape(ref)})\s*[,，]",
+        rf"((?:更换|换掉|替换|换)\s*{re.escape(ref)})\s*[,，、]",
         r"\1；",
         text,
         flags=re.IGNORECASE,
     )
 
 
-def check_limits(text, ref, refs):
+def check_limits(text, ref, refs, *, allow_analysis=False):
     """Refuse explicit changes that the bounded fixture exchange cannot honor."""
     if not isinstance(text, str) or not 0 < len(text.strip()) <= 4000 or len(text) > 4000:
         raise ValueError("请输入不超过 4000 字的设计要求")
-    if not re.search(
-        rf"(?<![A-Za-z0-9]){re.escape(ref)}(?![A-Za-z0-9])|接口|连接器|接插件|USB[- ]?C",
+    identified = re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(ref)}(?![A-Za-z0-9])|接口|连接器|接插件|插座|端口|USB[- ]?C",
         text,
         flags=re.IGNORECASE,
-    ):
+    )
+    if not identified and not allow_analysis:
         raise ValueError(f"请写明需要核对的接口位号 {ref}，避免把其他改版要求套到此接口")
     # Resolve exact references only, preserving net names such as CC1 and 3V3.
     immovable = sorted((re.escape(r) for r in refs if r != ref), key=len, reverse=True)
@@ -119,7 +124,6 @@ def check_limits(text, ref, refs):
             "开孔",
             "侧孔",
             "板厚",
-            "面板",
             "板边",
             "板子",
             "原孔",
@@ -136,11 +140,20 @@ def check_limits(text, ref, refs):
         labels += r"|(?<![A-Za-z0-9])(?:" + "|".join(immovable) + r")(?![A-Za-z0-9])"
     noun = rf"(?:{labels})"
     verb = (
-        r"(?:移动|挪动|平移|改动|改[变小大]|修改|调整|扩[大孔]|增大|拓宽|偏移|上移|下移|左移|右移|重开|新增"
+        r"(?:移动|挪动|平移|改动|改[变小大]|修改|更改|变更|调整|扩[大孔]|增大|拓宽|偏移|上移|下移|左移|右移|重开|新增"
         r"|删除|去掉|取消|更换|换掉|重画|另开|拆掉|加大|开大|锉宽|放大|磨大|加宽|重排|挪|移|改|动|变)"
     )
-    deny = rf"(?:{DENY}|不|无需|不必|无须|避免|保持|保留|锁定|固定)"
+    deny = rf"(?:{DENY}|不|无需|不必|无须|不需要|不用|避免|保持|保留|锁定|固定|不想|暂缓|暂停|停止)"
     target = re.escape(ref)
+    attribute = r"的?(?:中心)?(?:位置|[坐座]标|尺寸|大小|高度|形状|宽度|直径)"
+    # A list separator can also introduce a complete new protection clause.
+    # Keep true lists ("移动 J1、按键") intact for the scope check below.
+    text = re.sub(
+        rf"、(?=\s*{noun}\s*(?:{attribute})?\s*(?:{deny}|维持|照旧))",
+        "；",
+        text,
+        flags=re.IGNORECASE,
+    )
     # Split at clause boundaries, then allow a list of subjects after a verb.
     changes = (
         r"(?:重做|重新设计|重排|重布|重新布线|重新布局)(?:整板|全板|全部)"
@@ -152,20 +165,39 @@ def check_limits(text, ref, refs):
     )
     for sentence in re.split(r"[。，,；;\n！!]", text):
         s = re.sub(r"\s+", "", sentence)
+        if allow_analysis:
+            # "等我确认后再动板子" postpones the action. Keep checking the
+            # rest of the sentence, including any independent geometry edits.
+            s = _DEFERRED.sub("；", s)
         if not s:
             continue
         for change in re.finditer(changes, s, re.IGNORECASE):
             prefix = s[: change.start()]
             if re.search(rf"{deny}(?:再|做|去|将|把)?$", prefix):
                 continue
+            # “开孔” can be a noun (the existing cutout) or an instruction
+            # to drill. A protection verb qualifies only its own object list.
             if change[0] in ("开孔", "开槽") and (
                 prefix.endswith(("壳", "壳体", "的", "有", "面板", target))
+                or re.search(
+                    r"(?:适配|匹配|配合|兼容|对准|复用|沿用|保留|受限于|受制于|考虑到|参照|依据|按照?)"
+                    r"(?:现成|原装|原来|原先|原|旧)?$",
+                    prefix,
+                )
                 or (
                     change[0] == "开孔"
-                    and re.search(r"保留|保持|固定|不改|沿用|不动|禁止调整", prefix)
+                    and re.search(
+                        rf"(?:{deny}|维持|沿用)(?:再|去)?(?:{verb})?(?:原来的?|原有的?|旧的?)?"
+                        rf"(?:(?:{noun}|布线|走线|新的?副本|副本|(?:项目|工程|PCB|原理图)(?:文件)?)"
+                        r"(?:和|及|与|、|以及))*$",
+                        prefix,
+                    )
                 )
                 or not prefix
-                or re.match(r"(?:位置|不|保持|保留|禁止|锁定|固定|[、和与及])", s[change.end() :])
+                or re.match(
+                    rf"{attribute}|的?(?:偏差|误差|偏心量|公差)|[、和与及]|(?:都|均|也|必须|仍然?)?(?:{deny}|维持|沿用|照旧)",
+                    s[change.end() :],
+                )
             ):
                 continue
             if change[0].startswith(("向", "往")) and re.search(
@@ -174,12 +206,25 @@ def check_limits(text, ref, refs):
                 continue
             raise ValueError(f"要求“{change[0]}”涉及受保护结构或超出 {ref} 的沿边换型范围。")
         for found in re.finditer(
-            rf"{verb}(?:原有|全部|所有|整个|原来的|一下)?(?:{target}(?:和|与|及|、|的))?({noun})"
-            rf"|({noun})(?:的?位置|的?尺寸|的?高度)?(?:必须|需要|需|允许|可以|可|也要|要|须|能)?(?:一块|同时|一起|一并|稍微)?{verb}",
+            rf"{verb}(?:原有|全部|所有|整个|原来的|一下)?(?:{target}(?:和|与|及|、|的|(?=开孔|侧孔)))?({noun})"
+            rf"|({noun})(?:{attribute})?(?:必须|需要|需|允许|可以|可|也要|要|须|能)?(?:一块|同时|一起|一并|稍微)?{verb}",
             s,
             re.IGNORECASE,
         ):
             prefix = s[: found.start()]
+            if prefix.endswith(("沿", "沿着", "顺着")) and re.fullmatch(
+                r"板边(?:移动|平移|挪动?|偏移|调整)", found[0]
+            ):
+                # The edge can denote a direction, not necessarily the
+                # object of an edit. A second object still needs checking.
+                tail = s[found.end() :]
+                if re.match(
+                    rf"(?:一下|原有|原来的|现有|其他|所有|全部|整个)?{noun}", tail, re.IGNORECASE
+                ):
+                    raise ValueError(
+                        f"沿板边的动作涉及受保护结构或其他器件，仅允许 {ref} 沿边平移。"
+                    )
+                continue
             if re.search(rf"{deny}(?:将|把)?$", prefix):
                 continue
             if re.search(r"(?:不变|不动|不用改|保持原样|无需改动)$", s[found.start() :]):
@@ -191,6 +236,7 @@ def check_limits(text, ref, refs):
             raise ValueError(
                 f"要求“{found[0]}”涉及受保护结构或其他器件，仅允许 {ref} 和必要直连走线。"
             )
+    return bool(identified)
 
 
 def literal_identifiers(text):

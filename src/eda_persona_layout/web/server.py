@@ -87,6 +87,9 @@ STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
 B5_ASSETS = {
     "/b5.css": ("b5.css", "text/css"),
+    "/b5_limits.css": ("b5_limits.css", "text/css"),
+    "/b5_limits.js": ("b5_limits.js", "text/javascript"),
+    "/b5_intake.js": ("b5_intake.js", "text/javascript"),
     "/b5.js": ("b5.js", "text/javascript"),
     "/b5_draw.js": ("b5_draw.js", "text/javascript"),
     "/b5_lands.js": ("b5_lands.js", "text/javascript"),
@@ -610,10 +613,18 @@ def create_server(
                         return self.reject_unread(413, "请求过大")
                     if size and self.headers.get_content_type() != "application/json":
                         return self.reject_unread(415, "需要 JSON 请求")
-                    body = json.loads(
-                        self.rfile.read(size) or b"{}",
-                        parse_float=Decimal if url.path.endswith("/delivery-check/run") else float,
-                    )
+                    payload = self.rfile.read(size) or b"{}"
+                    if url.path == "/api/boardfit/b5-inspect":
+                        from ..boardfit.b5_intake import measurement_json
+
+                        body = measurement_json(payload)
+                    else:
+                        body = json.loads(
+                            payload,
+                            parse_float=Decimal
+                            if url.path.endswith("/delivery-check/run")
+                            else float,
+                        )
                     if not isinstance(body, dict):
                         raise ValueError
                 if url.path.startswith("/api/runs/") and not RETIRED_INPUTS.isdisjoint(body):

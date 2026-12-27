@@ -141,6 +141,7 @@
       response = await fetch("/api/boardfit/b5-" + action, {
         method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(params),
         mode: "same-origin", cache: "no-store", redirect: "error", credentials: "omit",
+        keepalive: action === "edit",
       });
       value = await response.json();
     } catch {
@@ -359,7 +360,7 @@
       head, note, table, select, range, figure, download, period, margins, message, attempt, redraw,
       api, jump, decision, num, signed, safeLink,
     };
-    Object.assign(pages, {fit, proof: evidence}, window.BoardFitReal(context), window.BoardFitTrial(context));
+    Object.assign(pages, {fit, proof: evidence}, window.BoardFitReal(context), await window.BoardFitTrial(context));
     if (report?.comparison) pages.compare = window.BoardFitBench(context);
     if (report?.protection) pages.locks = window.BoardFitProtection(context);
     shell();

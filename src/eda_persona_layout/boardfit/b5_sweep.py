@@ -18,8 +18,9 @@ from ..placement.local_revision import apply_target_poses
 from .b5_axis_bound import axis_lower_bound, verify_bound
 from .b5_impact import contact_review, copper_witnesses, pending_evidence
 from .b5_installation import draft_gaps, installation
-from .b5_review import fixture_pair
+from .b5_review import fixture_pair, validate_ranking
 from .panel import rules_for
+from .port_fit import lateral_bounds
 from .port_records import inspect_record, port_conditions
 from .replacement import _lock_poses, _project, _slot, route_exchange
 from .store import StalePlan
@@ -42,13 +43,7 @@ def lateral_window(value):
     margins = value["margins"]
     center = value["center_limit_mm"] - margins["center"]["uncertainty_mm"]
     error = value["along_error_mm"]
-    lows = {"center": -center - error}
-    highs = {"center": center - error}
-    for prefix in ("", "plug_"):
-        left, right = prefix + "left", prefix + "right"
-        if left in margins and right in margins:
-            lows[left] = -margins[left]["remaining_mm"]
-            highs[right] = margins[right]["remaining_mm"]
+    lows, highs = lateral_bounds(error, center, margins)
     low = _mm(max(lows.values()))
     high = _mm(min(highs.values()))
     fixed = [
@@ -91,26 +86,19 @@ class Sweep:
     def prepare(cls, draft, ranking, key):
         if key not in KEYS or ranking.get("synthetic") is not True:
             raise ValueError("只支持已核验的三种十焊盘合成件试算")
-        frozen = {k: v for k, v in ranking.items() if k not in ("review_digest", "advice")}
-        if (
-            digest(frozen) != ranking.get("review_digest")
-            or draft.generation != ranking["generation"]
-        ):
-            raise StalePlan("位移试算需要同一版比选记录")
+        validate_ranking(draft, ranking)
         scope = ranking["scope"]
         if pending := draft_gaps(draft):
             raise ValueError("位移试算缺完整原壳 · " + " / ".join(pending))
         item = next(row for row in ranking["candidates"] if row["key"] == key)
+        model = item["model"].casefold()
         if (
             draft.design.project_name != "BoardFit-Synthetic-10"
             or scope["ref"] != "J1"
             or scope["locked"]
-            or (scope["requested_models"] and item["model"] not in scope["requested_models"])
-            or item["model"] in scope["excluded_models"]
+            or any(code.casefold() != model for code in scope["requested_models"])
+            or any(code.casefold() == model for code in scope["excluded_models"])
             or not item["states"]
-            or any(
-                scope[k] != getattr(draft, k) for k in ("source_hash", "shell_hash", "base_hash")
-            )
         ):
             raise StalePlan("请使用同一合成原板和允许位移的比选结果")
         data = fixture_pair(key)
@@ -171,7 +159,7 @@ class Sweep:
             "shell_hash": draft.shell_hash,
             "records_digest": item["records_digest"],
             "locked_nets": scope["protected_nets"],
-            "max_shift_mm": scope.get("max_shift_mm"),
+            "max_shift_mm": scope["max_shift_mm"],
             "net_count": len(design.nets),
             "fixed_components": len(design.components) - 1,
             "threshold_mm": bound,
@@ -226,7 +214,7 @@ class Sweep:
             "routed": False,
             "writable": False,
         }
-        cap = self.info.get("max_shift_mm")
+        cap = self.info["max_shift_mm"]
         if cap is not None and abs(delta) > cap:
             row["reasons"].append(f"超出文字限定的 {cap:g} mm 位移上限")
         if row["reasons"] or row["remaining_mm"] < 0:

@@ -216,8 +216,14 @@ def _verify_sidecars(spec, files):
         path = folder / name
         if not os.path.samestat(before, folder.lstat()):
             raise StalePlan("评审目录在读取过程中发生变化。")
-        info = path.lstat()
-        if _link_info(info) or not stat.S_ISREG(info.st_mode) or file_hash(path) != expected:
+        try:
+            info = path.lstat()
+            changed = (
+                _link_info(info) or not stat.S_ISREG(info.st_mode) or file_hash(path) != expected
+            )
+        except OSError as exc:
+            raise StalePlan(f"评审文件缺失或不可读 {name}。") from exc
+        if changed:
             raise StalePlan(f"评审文件已更改 {name}。")
     if local_path(folder) != folder or not os.path.samestat(before, folder.lstat()):
         raise StalePlan("评审目录在读取过程中发生变化。")
@@ -814,9 +820,13 @@ class ReviewStore:
             or run["generation"] != generation
         ):
             raise StalePlan("仅能为当前已接受的方案生成编辑副本。")
-        _, manifests = verify_review(run)
+        verified = verify_review(run)
+        if run["plan"].get("replacement", {}).get("anchored"):
+            from .b5_authorization import require_saved_exchange
+
+            require_saved_exchange(run, choice, verified)
         guard(run["inputs"])
-        return run, manifests[choice]
+        return run, verified[1][choice]
 
     def editable_copy(self, rid, generation, choice):
         """Create a writable handoff without ever opening a review file for writing."""
@@ -915,6 +925,10 @@ class ReviewStore:
                 if action == "accept":
                     if choice not in run["candidates"]:
                         raise ValueError("请选择已经回读的可行方案")
+                    if run["plan"].get("replacement", {}).get("anchored"):
+                        from .b5_authorization import require_saved_exchange
+
+                        require_saved_exchange(run, choice, verify_review(run))
                     selected = run["candidates"][choice]
                     if not current and not run["inputs"]["source"]:
                         db.execute(
