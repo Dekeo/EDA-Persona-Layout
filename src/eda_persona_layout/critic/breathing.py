@@ -6,13 +6,17 @@ Unsupported parts need an engineering review, never an inferred pin mapping.
 """
 
 import re
+import unicodedata
 from collections import Counter, defaultdict
+from functools import lru_cache
 
+from ..core.passives import nominal_si
 from .electrical_audit import ElectricalFinding
 
 _PATHS = ("charge", "supply", "timer", "drive")
 _OPEN = re.compile(r"(?:NC|NO[_ -]?CONNECT|SHELL|SHIELD|MECH(?:ANICAL)?)[_ -]?\d*", re.IGNORECASE)
 _NEGATED = re.compile(r"\b(?:not|fake|unprotected|without)\b|不带保护|无保护|未保护", re.IGNORECASE)
+_PASSIVES = {"resistor": "resistor|电阻", "capacitor": "MLCC|capacitor|电容"}
 _ALIASES = {
     "VDD": "VCC",
     "GND": "GND",
@@ -43,7 +47,7 @@ def _pin_labels(names):
 
 def requests_breathing(text):
     """Resolve the functional obligation from the actual brief, never the project name."""
-    normalized = re.sub(r"[\s_‑–-]", "", text.casefold())
+    normalized = re.sub(r"[\s_‐‑–-]", "", unicodedata.normalize("NFKC", text).casefold())
     return all(
         re.search(term, normalized)
         for term in (
@@ -56,8 +60,17 @@ def requests_breathing(text):
     )
 
 
-def _value(part):
-    return part.value.strip().replace("Ω", "").replace("μ", "u").replace("µ", "u").lower()
+@lru_cache(maxsize=32)
+def _allowed(kind, options):
+    return {nominal_si(kind, text) for text in options}
+
+
+def _matches_value(part, kind, options):
+    try:
+        actual = nominal_si(kind, part.value)
+    except ValueError:
+        return False
+    return actual in _allowed(kind, frozenset(options))
 
 
 class _Graph:
@@ -124,18 +137,18 @@ class _Graph:
             self.exclusive[net].append(row)
         return net
 
-    def bridge(self, path, description, pattern, a, b, options, *, polarized=False, supply=None):
+    def bridge(self, path, description, kind, a, b, options, *, polarized=False, supply=None):
         """Require a concrete part spanning the two distinct nodes, with an approved value."""
         candidates, matches = [], []
         for part in self.parts:
             if (
                 part.role not in {"passive", "decoupling", "other"}
-                or not _part_matches(part, pattern)
+                or not _part_matches(part, _PASSIVES[kind])
                 or len(part.pins) != 2
             ):
                 continue
             ends = self.net(part, "1"), self.net(part, "2")
-            value_ok = _value(part) in options
+            value_ok = _matches_value(part, kind, options)
             if value_ok or (a and b and set(ends) == {a, b}):
                 candidates.append(part)
             if not a or not b or a == b or set(ends) != {a, b} or not value_ok:
@@ -148,37 +161,44 @@ class _Graph:
         if len(matches) == 1:
             part = matches[0]
             self.values[part.designator] = part.value
-        self.check(
+        row = self.check(
             path,
             description,
             [(c, p) for c in matches or candidates for p in ("1", "2")],
             len(matches) == 1,
         )
+        if not row["passed"]:
+            row["values"] = {part.designator: part.value for part in candidates}
 
     def charge_indicator(self, vbus, sink, leds, resistors):
         # Either order of the resistor and LED can be verified by tracing
         # the internal node. The LED's anode must face the supply in both.
-        found = []
+        found, candidates = [], []
         for led in leds:
             plus, minus = self.net(led, "2"), self.net(led, "1")
             for part in resistors:
                 ends = self.net(part, "1"), self.net(part, "2")
                 if not (vbus and sink and all(ends) and plus and minus):
                     continue
-                if _value(part) not in {"1k", "2.2k", "1000", "2200"}:
-                    continue
                 if minus == sink and {vbus, plus} == set(ends):
-                    found.append((led, part, plus))
+                    middle = plus
                 elif plus == vbus and {minus, sink} == set(ends):
-                    found.append((led, part, minus))
+                    middle = minus
+                else:
+                    continue
+                candidates.append(part)
+                if _matches_value(part, "resistor", {"1k", "2.2k"}):
+                    found.append((led, part, middle))
         pair = found[0][:2] if len(found) == 1 else []
         ok = bool(pair and pair[0].polarity == "pin1_cathode")
         row = self.check(
             "charge",
             "充电指示与限流",
-            [(c, p) for c in pair or leds for p in ("1", "2")],
+            [(c, p) for c in pair or leds + candidates for p in ("1", "2")],
             ok,
         )
+        if not row["passed"]:
+            row["values"] = {part.designator: part.value for part in candidates}
         if pair:
             led, resistor, middle = found[0]
             self.exclusive[middle].append(row)
@@ -247,8 +267,7 @@ class _Graph:
         switch = self.part(r"\bSPST\b", {"button", "other"}, package=True)
         timer = self.part(r"(?<![a-z0-9])TLC555(?![a-z0-9])", {"ic", "analog"})
         driver = self.part(r"(?<![a-z0-9])BCV47(?![a-z0-9])", {"other", "ic", "analog"})
-        resistor = "resistor|电阻"
-        cap = "MLCC|capacitor|电容"
+        resistor, cap = "resistor", "capacitor"
         ground = self.join(
             "charge",
             "公共回路",
@@ -287,7 +306,9 @@ class _Graph:
         self.bridge("charge", "电池旁路", cap, cell, ground, {"10uf"}, supply=3.7)
         sink = self.join("charge", "充电状态脚", (chip, "7"))
         leds = [c for c in self.parts if c.role == "led"]
-        resistors = [c for c in self.parts if len(c.pins) == 2 and _part_matches(c, resistor)]
+        resistors = [
+            c for c in self.parts if len(c.pins) == 2 and _part_matches(c, _PASSIVES[resistor])
+        ]
         status = self.charge_indicator(vbus, sink, leds, resistors)
         power = self.join(
             "supply",
@@ -373,10 +394,17 @@ def review_breathing(design):
     """Recompute the four required functions without relying on a builder's labels."""
     graph = _Graph(design)
     if integrity := design.validate_integrity():
-        graph.errors.extend(
-            {"path": "integrity", "passed": False, "function": error, "terminals": {}}
-            for error in integrity
-        )
+        for error in integrity:
+            ref, marker, _ = error.partition(".value:")
+            part = design.get_component(ref) if marker else None
+            graph.errors.append(
+                {
+                    "path": "integrity",
+                    "passed": False,
+                    "function": error,
+                    "terminals": {f"{ref}.{p.number}": p.net for p in part.pins} if part else {},
+                }
+            )
     else:
         graph.nets = {node: net.net_name for net in design.nets for node in net.nodes}
         graph.evaluate()

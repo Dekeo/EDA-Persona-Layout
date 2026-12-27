@@ -82,6 +82,23 @@ def local_path(path, *, must_exist=True):
         if ctypes.windll.kernel32.GetDriveTypeW(value.absolute().anchor) not in (2, 3, 6):
             raise ValueError("请选择可用的本地磁盘，不能使用映射网络盘")
     value = Path(os.path.abspath(value))
+    resolved = _resolve_local(value, must_exist)
+    if not must_exist and os.path.normcase(str(resolved)) == os.path.normcase(
+        "\\\\?\\" + str(value)
+    ):
+        # A sibling publisher can create the shared parent inside Windows
+        # realpath(). The missing-path error then changes from 3 to 2, leaving
+        # the extended prefix on an otherwise identical nonexistent path.
+        # Recheck every ancestor; do not merely strip a device prefix.
+        resolved = _resolve_local(value, must_exist)
+        if resolved != value:
+            raise ValueError("输出位置未稳定，请核实本机目标目录。")
+    if str(resolved).startswith(("//", "\\\\")):
+        raise ValueError("本地路径解析异常，请核实目标目录。")
+    return resolved
+
+
+def _resolve_local(value, must_exist):
     for ancestor in [*reversed(value.parents), value]:
         try:
             if _linked(ancestor):
@@ -99,7 +116,16 @@ def output_path(path):
     if root.exists() and not root.is_dir():
         raise ValueError("输出路径需要本机目录")
     for parent in (root, *root.parents):
-        if parent.name and (parent / (parent.name + ".eprj3")).is_file():
+        # Renaming a project directory does not necessarily rename its index.
+        # Only look for an alternate index beside a native PCB and SCH tree.
+        if parent.name and (
+            (parent / (parent.name + ".eprj3")).is_file()
+            or (
+                (parent / "sch").is_dir()
+                and (parent / "pcb").is_dir()
+                and any(parent.glob("*.eprj3"))
+            )
+        ):
             raise ValueError("输出目录不能位于现有 EDA 工程内，请使用本机独立目录")
     return root
 
@@ -133,16 +159,46 @@ def project_hash(path):
 
 def require_write_instruction(plan):
     """The general revision workflow has no B5 receipt. Read its actual text."""
-    from .port_brief import preview_only
+    from .port_brief import write_permission
 
     info = plan.get("replacement")
     if isinstance(info, dict) and info.get("anchored"):
         return  # Enforced separately against the captured scope and disk receipt.
     text = plan.get("instruction")
-    if plan.get("preview_only") or (
-        isinstance(text, str) and preview_only(text, confirm_copy="replacement" in plan)
-    ):
-        raise StalePlan("原话限制为仅分析或仍需批准。请先更新需求并重新比选。")
+    if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+        raise StalePlan("缺少可核对的完整原话，请重新输入并预览。")
+    permission = write_permission(
+        text,
+        confirm_copy="replacement" in plan,
+        operation="replace" if "replacement" in plan else plan.get("mode"),
+    )
+    if not permission["allowed"]:
+        raise StalePlan("原话限制为仅分析。" + permission["reason"])
+    if plan.get("preview_only"):
+        raise StalePlan("仅分析计划不能写入，请更新需求并重新预览。")
+    if "replacement" in plan:
+        from .replacement import require_b3_permission
+
+        require_b3_permission(plan)
+    if "write_permission" in plan:
+        saved = plan["write_permission"]
+        # Older plans predate the display-only annotations. Compare every
+        # recorded field, including the full operational events, unchanged.
+        if isinstance(saved, dict) and "context" not in saved:
+            permission = {k: v for k, v in permission.items() if k != "context"}
+        if digest(saved) != digest(permission):
+            raise StalePlan("原话与保存的许可依据不一致，请按最新要求重新预览。")
+
+
+def require_recorded_evidence(run):
+    """The file index may agree with disk yet differ from the confirmed review."""
+    if "prior_evidence_digest" in run:
+        raise StalePlan("评审材料与保存时的操作记录不一致，仅供查阅。请重新比选并确认。")
+
+
+def _require_current_request(run):
+    require_write_instruction(run["plan"])
+    require_recorded_evidence(run)
 
 
 def verify_readback(design, manifest):
@@ -151,6 +207,22 @@ def verify_readback(design, manifest):
     consumed = design._eprj3_source.read_hashes
     if not consumed or any(expected.get(key) != value for key, value in consumed.items()):
         raise StalePlan("读取到的工程内容与冻结记录不符。")
+
+
+def verify_saved_sources(design):
+    """Check only files consumed by the native parser. A note isn't a new drawing."""
+    source = design._eprj3_source
+    if source is None or not source.root or not source.read_hashes:
+        raise ValueError("未取得保存文件的路径和摘要，请从工程副本重读。")
+    for relative, expected in source.read_hashes.items():
+        detail = f"读入后的工程文件 {relative.as_posix()} 已变化或不可访问，请重新读取后核对。"
+        try:
+            file = local_path(source.root / relative)
+            current = file_hash(file) if file.is_file() else None
+        except (OSError, ValueError) as exc:
+            raise ValueError(detail) from exc
+        if current != expected:
+            raise ValueError(detail)
 
 
 def verify_project(path, expected):
@@ -257,29 +329,84 @@ def verify_artifact(artifact):
     return manifest
 
 
+def _record_files(run, folder):
+    """Require the original index, including material that lives outside comparison.json."""
+    files = run.get("evidence")
+    required = {"plan.json", "constraints.json", "comparison.json"}
+    info = run["plan"].get("replacement")
+    if info is not None:
+        required.update(("old-connector.json", "new-connector.json"))
+        required.update(info.get("attachments", {}))
+    if not isinstance(files, dict) or not required <= files.keys():
+        missing = required - files.keys() if isinstance(files, dict) else required
+        raise StalePlan("缺少评审摘要 " + "、".join(sorted(missing)) + "。请重新比选。")
+    documents = {}
+    for name, expected in files.items():
+        if not _local_filename(name):
+            raise StalePlan("评审文件名必须是同一目录下的本机文件。")
+        if name in ("plan.json", "constraints.json", "comparison.json"):
+            try:
+                documents[name] = json.loads(evidence_bytes(folder / name, expected))
+            except StalePlan as exc:
+                raise StalePlan(f"计划或约束文件已变更 {name}。{exc.reason}") from exc
+        elif file_hash(local_path(folder / name)) != expected:
+            raise StalePlan(f"计划或约束文件已变更 {name}。")
+    if info is not None:
+        for name, recorded in info.get("attachments", {}).items():
+            if files[name] != recorded:
+                raise StalePlan(f"换型附件与冻结记录不一致 {name}。")
+        for side in ("old", "new"):
+            name = f"{side}-connector.json"
+            record = json.loads(evidence_bytes(folder / name, files[name]))
+            # Early releases kept the measurement rows beside the raw record.
+            if digest(record.get("record", record)) != digest(info[side]["record"]):
+                raise StalePlan(f"换型资料与计划不一致 {name}。")
+    return documents
+
+
+def _verify_record_content(run, documents):
+    original = documents["comparison.json"]
+    fields = original.keys() - {"current_hash", "current_project", "generation", "status"}
+    required = {"id", "key", "plan", "baseline", "candidates", "inputs", "recommended"}
+    if not required <= fields <= run.keys() or digest({k: run[k] for k in fields}) != digest(
+        {k: original[k] for k in fields}
+    ):
+        raise StalePlan("版本库中的评审内容与冻结的候选汇总不一致。")
+    plan = run["plan"]
+    if plan["id"] != run["id"] or digest(plan) != digest(documents["plan.json"]):
+        raise StalePlan("评审编号或原始计划与版本库不一致。")
+    constraints = documents["constraints.json"]
+    keys = (
+        "zones",
+        "protected_nets",
+        "preferred_nets",
+        "gauge_locks",
+        "component_measurements",
+        "mounting_keepouts_mm",
+        "dimensions",
+    )
+    boundary = plan["frozen_zone_count"]
+    zones = plan["zones"]
+    if (
+        not isinstance(constraints["poses"], dict)
+        or not 0 <= boundary <= len(zones)
+        or digest(constraints["inherited"]) != digest(zones[:boundary])
+        or digest(constraints["requested"]) != digest(zones[boundary:])
+        or any(digest(constraints[k]) != digest(plan[k]) for k in keys if k in plan)
+    ):
+        raise StalePlan("冻结约束与计划不一致。")
+
+
 def verify_record(run):
     """Compare the frozen plan and constraints with their transactional digests."""
     manifest = verify_artifact(run["baseline"])
     folder = Path(run["baseline"]["project"]).parent.parent
     try:
-        for name, expected in run.get("evidence", {}).items():
-            if name != "comparison.json" and file_hash(local_path(folder / name)) != expected:
-                raise StalePlan(f"计划或约束文件已变更 {name}。")
-        # A valid report on disk is not enough if the review row points at
-        # another candidate or its recorded constraints have been edited.
-        if "comparison.json" in run.get("evidence", {}):
-            original = json.loads(
-                evidence_bytes(folder / "comparison.json", run["evidence"]["comparison.json"])
-            )
-            fields = original.keys() - {"current_hash", "current_project", "generation", "status"}
-            if not fields <= run.keys() or digest({k: run[k] for k in fields}) != digest(
-                {k: original[k] for k in fields}
-            ):
-                raise StalePlan("版本库中的评审内容与冻结的候选汇总不一致。")
+        _verify_record_content(run, _record_files(run, folder))
     except StalePlan:
         raise
-    except (OSError, ValueError) as exc:
-        raise StalePlan("计划或约束证据缺失。") from exc
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise StalePlan("计划或约束证据缺失或不可读。请重新比选。") from exc
     return manifest
 
 
@@ -296,9 +423,10 @@ def verify_review(run):
 
 
 class ReviewStore:
-    def __init__(self, root):
+    def __init__(self, root, *, publication_check=None):
         self.path = local_path(root / "versions.sqlite3", must_exist=False)
         self.checkpoint = self.path.with_suffix(".checkpoint.json")
+        self._publication_check = publication_check
 
     @staticmethod
     def _journal_digest(db, seq):
@@ -546,6 +674,9 @@ class ReviewStore:
             "current": run["current_hash"],
             "head_digest": digest(row),
             "previous_digest": digest(run.get("previous")),
+            # The checkpoint already binds the event journal. A rollback or
+            # rejection must never re-approve a reindexed set of files.
+            "evidence_digest": run.get("prior_evidence_digest", digest(run.get("evidence"))),
         }
         db.execute(
             "INSERT INTO review_events(workspace,entry) VALUES (?,?)",
@@ -726,6 +857,17 @@ class ReviewStore:
             verify_review(run)
         except StalePlan as exc:
             run.update(stale=True, warning=str(exc), evidence_error=str(exc))
+        else:
+            # An intact historical review need not be writable under today's
+            # rules. Keep the drawings and differences visible for inspection.
+            try:
+                _require_current_request(run)
+                if "replacement" in run["plan"]:
+                    from .b5_authorization import require_receipt
+
+                    require_receipt(run)
+            except StalePlan as exc:
+                run.update(stale=True, historical_only=True, warning=str(exc))
         return run
 
     def _read(self, db, rid):
@@ -764,6 +906,12 @@ class ReviewStore:
                     )
                 ):
                     raise ReviewStorageError("评审状态或回滚目标与操作记录不符")
+                # Old entries had no separate file-index witness. Their
+                # original evidence and permission are still checked below.
+                if "evidence_digest" in event and event["evidence_digest"] != digest(
+                    run.get("evidence")
+                ):
+                    run["prior_evidence_digest"] = event["evidence_digest"]
                 break
         return run
 
@@ -809,6 +957,7 @@ class ReviewStore:
 
     def publish(self, run):
         # The transaction becomes visible only after every file has been reread.
+        require_write_instruction(run["plan"])
         with self._write() as db:
             guard(run["inputs"])
             run["previous"] = self._expect(db, run["key"], run["generation"])
@@ -818,7 +967,10 @@ class ReviewStore:
             # A report or frozen aperture list can change independently of
             # its paired project, even in the final stages of publication.
             verify_review(run)
+            require_write_instruction(run["plan"])
             guard(run["inputs"])
+            if self._publication_check:
+                self._publication_check(run)
         return run
 
     def _accepted(self, db, rid, generation, choice):
@@ -834,9 +986,9 @@ class ReviewStore:
             or run["generation"] != generation
         ):
             raise StalePlan("仅能为当前已接受的方案生成编辑副本。")
-        require_write_instruction(run["plan"])
+        _require_current_request(run)
         verified = verify_review(run)
-        if run["plan"].get("replacement", {}).get("anchored"):
+        if "replacement" in run["plan"]:
             from .b5_authorization import require_saved_exchange
 
             require_saved_exchange(run, choice, verified)
@@ -940,8 +1092,8 @@ class ReviewStore:
                 if action == "accept":
                     if choice not in run["candidates"]:
                         raise ValueError("请选择已经回读的可行方案")
-                    require_write_instruction(run["plan"])
-                    if run["plan"].get("replacement", {}).get("anchored"):
+                    _require_current_request(run)
+                    if "replacement" in run["plan"]:
                         from .b5_authorization import require_saved_exchange
 
                         require_saved_exchange(run, choice, verify_review(run))
@@ -990,7 +1142,11 @@ class ReviewStore:
             self._record(db, run, action)
             if action != "reject":
                 self._head(db, run["key"])
-                verify_review(run)
+                verified = verify_review(run)
+                if action == "accept":
+                    _require_current_request(run)
+                    if "replacement" in run["plan"]:
+                        require_saved_exchange(run, choice, verified)
                 if restore:
                     verify_record(restore)
                     if target:

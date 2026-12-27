@@ -939,7 +939,7 @@ def boardfit_check_generation(
         bool, typer.Option("--brief", help="显示便于现场阅读的中文摘要，默认输出 JSON")
     ] = False,
 ):
-    """只读核对模块或逐脚生成的输出，可比较两次结果。无须加载权重，不运行推理。"""
+    """只读核对 555 需求、图纸、BOM 和焊盘，可比较两次结果。无须加载权重。"""
     from .boardfit.generation_check import check_generation
 
     if compare_with is not None:
@@ -990,19 +990,35 @@ def ui(
     host: str = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
     no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
-    case: Annotated[str, typer.Option("--case", help="工作台启动案例 A、B、B2、B3、B5 或 C")] = "",
+    case: Annotated[
+        str, typer.Option("--case", help="工作台启动案例 A、B、B2、B3、B5、C 或 555 需求核对")
+    ] = "",
     output_root: Path = Path("outputs/ui"),
     local_model: Annotated[str, typer.Option(help="mock、qwen3-vl:4b 或本机 GGUF 路径")] = "mock",
     b5_survey: Annotated[
         Path | None, typer.Option("--b5-survey", help="可选的本机 B5 筛查目录")
+    ] = None,
+    review_generation: Annotated[
+        Path | None,
+        typer.Option("--review-generation", help="仅在 --case 555 中只读核对指定的本机生成目录"),
+    ] = None,
+    review_wish: Annotated[
+        str | None,
+        typer.Option("--wish-text", help="只读核对缺少原话的旧档时，提供生成时的完整原话"),
     ] = None,
 ):
     """Start BoardFit AI on the local loopback interface."""
     from .llm.local_gguf import offline_model
     from .web.server import create_server
 
-    if case and case.upper() not in {"A", "B", "B2", "B3", "B5", "C"}:
-        raise typer.BadParameter("工作台启动案例仅支持 A、B、B2、B3、B5 或 C")
+    if case and case.upper() not in {"A", "B", "B2", "B3", "B5", "C", "555"}:
+        raise typer.BadParameter("工作台启动案例仅支持 A、B、B2、B3、B5、C 或 555")
+    if review_wish is not None and review_generation is None:
+        raise typer.BadParameter("--wish-text 仅用于 --review-generation 指定的只读目录。")
+    if review_generation is not None and (
+        case != "555" or local_model != "mock" or b5_survey is not None
+    ):
+        raise typer.BadParameter("只读核对请使用 --case 555，不要指定其他模型或换型目录。")
     try:
         with (
             offline_model(local_model) as model,
@@ -1012,8 +1028,11 @@ def ui(
                 output_root=output_root,
                 boardfit_model=model,
                 boardfit_survey=b5_survey,
+                review_generation=review_generation,
+                review_wish=review_wish,
                 b5_only=case.upper() == "B5",
-                offline_models=case.upper() == "B5" or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
+                offline_models=case.upper() in {"B5", "555"}
+                or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1",
             ) as server,
         ):
             url = f"http://{host}:{server.server_port}/"
@@ -1125,7 +1144,8 @@ def wish(
             )
             result = HardwareWorkflowOrchestrator(primary, reviewer).run_wish(brief, target)
     except (ValueError, OSError) as exc:
-        console.print(str(exc), markup=False)
+        code = getattr(exc, "code", None)
+        console.print(f"{code}  {exc}" if code else str(exc), markup=False)
         raise typer.Exit(3) from exc
     table = Table("Step", "Agent", "Status", "Summary")
     for step in result.traces:
@@ -1148,6 +1168,11 @@ def wish(
                 console.print(issue["message"], markup=False)
     for label, path in result.artifacts.items():
         console.print(f"{label}  {path}", markup=False, soft_wrap=True)
+    if result.ok and delivery.get("evidence_files"):
+        console.print("需求、原理图、PCB 和 BOM 复验通过。实物封装和装配仍需核实。")
+        for name in delivery["evidence_files"]:
+            if Path(name).stem not in result.artifacts:
+                console.print(f"{name}  {target / name}", markup=False, soft_wrap=True)
     raise typer.Exit(result.exit_code)
 
 

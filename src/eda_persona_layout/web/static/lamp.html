@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>555 需求核对 · BoardFit AI</title>
+  <link rel="stylesheet" href="/boardfit.css">
+  <link rel="stylesheet" href="/lamp.css">
+  <script type="module" src="/lamp.js"></script>
+</head>
+<body class="lamp">
+  <header class="mast">
+    <a class="wordmark" href="/" aria-label="BoardFit AI 首页">
+      <svg viewBox="0 0 36 36" aria-hidden="true">
+        <rect x="1" y="1" width="34" height="34" rx="8" fill="#096868"/>
+        <path d="M8 26V10h14l5 5-4 4H13m0 0 6 7h7" fill="none" stroke="white" stroke-width="2.2" stroke-linejoin="round"/>
+        <g fill="#ffcc70"><circle cx="8" cy="26" r="2.2"/><circle cx="13" cy="19" r="2.2"/><circle cx="26" cy="26" r="2.2"/></g>
+      </svg>
+      BoardFit AI
+    </a>
+    <nav aria-label="工作方式">
+      <a href="/?case=A">面板新建</a>
+      <a href="/?case=B">保壳改版</a>
+      <a href="/?case=B5">USB-C 换型</a>
+      <a href="/?case=555" aria-current="page">555 核对</a>
+    </nav>
+    <div class="utilities">
+      <span class="local">本机离线</span>
+      <button id="lamp-history" class="link" disabled>已存副本</button>
+    </div>
+  </header>
+
+  <main class="lamp-desk">
+    <section class="lamp-work" aria-labelledby="lamp-title">
+      <header class="lamp-title">
+        <div>
+          <h1 id="lamp-title">555 呼吸灯核对</h1>
+          <p id="lamp-intro">选择合成样板，按原话逐项核对。仅使用本机规则，不调用模型。</p>
+        </div>
+        <button class="link" id="lamp-example" disabled>载入示例原话</button>
+      </header>
+
+      <section id="lamp-origin" class="lamp-origin" hidden aria-label="原始需求和生成来源"></section>
+      <form id="lamp-input">
+        <fieldset id="lamp-fields" disabled>
+          <label class="heading" for="lamp-text">设计原话</label>
+          <textarea id="lamp-text" maxlength="4096" rows="3" spellcheck="false" required
+            aria-describedby="lamp-help"></textarea>
+          <p id="lamp-help">充电指示灯独立计数。电源限定为带外部保护的单节锂电池。</p>
+          <div class="lamp-pick">
+            <span class="heading" id="lamp-choice-title">候选样板</span>
+            <div role="group" class="lamp-switch" aria-labelledby="lamp-choice-title">
+              <button id="lamp-single" type="button" aria-pressed="true">单颗主灯</button>
+              <button id="lamp-ring" type="button" aria-pressed="false">八灯环</button>
+            </div>
+            <button class="primary" type="submit" id="lamp-check">核对方案</button>
+          </div>
+          <details id="lamp-settings">
+            <summary>阻容与指示支路 <span id="lamp-values"></span></summary>
+            <div class="lamp-choices">
+              <label>R6 定时电阻<select id="lamp-timing-r"></select></label>
+              <label>C3 定时电容<select id="lamp-timing-c"></select></label>
+              <label>R3 充电设定<select id="lamp-program"></select></label>
+              <label>R7 发射极<select id="lamp-emitter"></select></label>
+              <label>从输入到状态脚<select id="lamp-indicator"></select></label>
+            </div>
+          </details>
+        </fieldset>
+      </form>
+      <div class="lamp-status" id="lamp-status" role="status" aria-live="polite">正在读取本机样板…</div>
+      <div class="lamp-gate" hidden id="lamp-gate">
+        <label><input type="checkbox" id="lamp-agree">我已核对原话和选项，确认只创建本次合成副本。</label>
+        <button class="primary" id="lamp-confirm" disabled>生成新副本</button>
+        <button id="lamp-discard" class="link">撤销本次确认</button>
+      </div>
+      <div class="lamp-copy" hidden id="lamp-copy">
+        <button id="lamp-reopen">从盘上重读</button>
+        <details id="lamp-files">
+          <summary id="lamp-folder"></summary>
+          <div id="lamp-file-list"></div>
+        </details>
+      </div>
+      <section id="lamp-review" aria-labelledby="lamp-list-label" hidden>
+        <div id="lamp-authorization"></div>
+        <div class="lamp-line">
+          <h2 id="lamp-list-label">逐项核对</h2>
+          <span>选中一项可查看原句与器件</span>
+        </div>
+        <div class="lamp-columns" aria-hidden="true">
+          <span>对象与原话</span><span>要求</span><span id="lamp-column">样板</span><span>盘上读回</span><span>结论</span>
+        </div>
+        <div id="lamp-rows"></div>
+        <details id="lamp-replaced" hidden><summary>查看已被更正的原句</summary><div></div></details>
+        <p class="lamp-note">盘上复验逐份核对逻辑网表、原理图、PCB 与 BOM。通过只说明这些文件中的证据符合本次要求。</p>
+      </section>
+    </section>
+
+    <aside class="lamp-inspector" id="lamp-inspector" aria-labelledby="lamp-focus-title" tabindex="-1">
+      <header class="lamp-line">
+        <h2 id="lamp-focus-title">核对依据</h2>
+        <button id="lamp-back" class="link" hidden>返回核对表</button>
+      </header>
+      <div id="lamp-proof"><p class="lamp-note">核对后可以查看原句位置、样板接线和实物资料的缺口。</p></div>
+      <section id="lamp-locator" hidden aria-label="盘上器件定位">
+        <div class="lamp-line">
+          <h2>定位器件</h2>
+          <label class="lamp-search">位号<select id="lamp-ref"></select></label>
+        </div>
+        <div class="lamp-quick" id="lamp-quick"></div>
+        <div class="lamp-switch lamp-tabs" id="lamp-tabs" role="group" aria-label="盘上视图">
+          <button data-view="pcb" aria-pressed="true">PCB</button>
+          <button data-view="sheet" aria-pressed="false">原理图</button>
+          <button data-view="pads" aria-pressed="false">焊盘</button>
+          <button data-view="bom" aria-pressed="false">BOM</button>
+        </div>
+        <div id="lamp-viewport">
+          <svg id="lamp-board" viewBox="0 0 70 48" role="group" aria-label="按盘上数据绘制"></svg>
+          <div id="lamp-board-info">
+            <span id="lamp-key"></span>
+            <button id="lamp-zoom" aria-pressed="false">放大选中</button>
+          </div>
+        </div>
+        <div id="lamp-physical"></div>
+        <div id="lamp-part"></div>
+      </section>
+    </aside>
+  </main>
+  <footer class="lamp-foot">教学用合成封装。未核实原生 ERC、DRC、实物装配、充放电或电池安全。</footer>
+  <dialog id="lamp-dialog" aria-labelledby="lamp-dialog-title">
+    <header class="lamp-line">
+      <h2 id="lamp-dialog-title">已存副本</h2>
+      <form method="dialog"><button class="link">关闭</button></form>
+    </header>
+    <p class="lamp-note" id="lamp-dialog-note"></p>
+    <div id="lamp-dialog-items"></div>
+  </dialog>
+</body>
+</html>

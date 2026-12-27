@@ -85,7 +85,12 @@ from .workspace import (
 
 STATIC = Path(__file__).with_name("static")
 MEDIA = {".svg": "image/svg+xml", ".json": "application/json", ".scad": "text/plain"}
+APPROVAL_ASSETS = {
+    "/approval_evidence.css": ("approval_evidence.css", "text/css"),
+    "/approval_evidence.js": ("approval_evidence.js", "text/javascript"),
+}
 B5_ASSETS = {
+    **APPROVAL_ASSETS,
     "/b5.css": ("b5.css", "text/css"),
     "/b5_limits.css": ("b5_limits.css", "text/css"),
     "/b5_limits.js": ("b5_limits.js", "text/javascript"),
@@ -105,8 +110,15 @@ B5_ASSETS = {
     "/b5_compare.js": ("b5_compare.js", "text/javascript"),
     "/b5_optics.js": ("b5_optics.js", "text/javascript"),
 }
+LAMP_ASSETS = {
+    **APPROVAL_ASSETS,
+    "/lamp.js": ("lamp.js", "text/javascript"),
+    "/lamp_drawing.js": ("lamp_drawing.js", "text/javascript"),
+    "/lamp.css": ("lamp.css", "text/css"),
+}
 ASSETS = {
     **B5_ASSETS,
+    **LAMP_ASSETS,
     "/": ("index.html", "text/html"),
     "/entry.js": ("entry.js", "text/javascript"),
     "/boardfit.js": ("boardfit.js", "text/javascript"),
@@ -297,15 +309,27 @@ def create_server(
     boardfit_survey=None,
     offline_models=False,
     b5_only=False,
+    review_generation=None,
+    review_wish=None,
 ):
     if host not in {"localhost", "127.0.0.1"}:
         raise ValueError("Use a loopback host (127.0.0.1 or localhost)")
+    if review_generation is None and review_wish is not None:
+        raise ValueError("只读核对原话需要同时指定 --review-generation。")
     manager = manager or ProviderStoreManager()
     settings_manager = settings_manager or AppSettingsManager(
         manager.config_path.with_name("settings.json")
     )
     root = output_path(output_root)
-    panel_workspace = PanelWorkspace(root / "boardfit", boardfit_model, survey=boardfit_survey)
+    viewing = review_generation is not None
+    if viewing:
+        from .lamp_workspace import GenerationViewer
+
+        if b5_only or boardfit_survey is not None or boardfit_model is not None:
+            raise ValueError("只读核对不能同时启动换型工作台或推理。")
+        panel_workspace = GenerationViewer(review_generation, wish_text=review_wish)
+    else:
+        panel_workspace = PanelWorkspace(root / "boardfit", boardfit_model, survey=boardfit_survey)
     cases_dir = resolve_cases_dir(cases_dir)
     previews = {}
     projects = {}
@@ -346,7 +370,8 @@ def create_server(
             with lock:
                 return projects.get((rid, number)), candidate
 
-    restore(output_directory(settings_manager.load().output_root, root))
+    if not viewing:
+        restore(output_directory(settings_manager.load().output_root, root))
 
     def resolve_lceda(settings):
         if settings.lceda_path and Path(settings.lceda_path).is_file():
@@ -585,6 +610,25 @@ def create_server(
                 return self.reject_unread(403, "仅允许本机同源请求")
             try:
                 url = urlsplit(self.path)
+                if viewing and not (
+                    self.command == "GET"
+                    and (
+                        url.path
+                        in {
+                            "/",
+                            "/favicon.ico",
+                            "/boardfit.css",
+                            "/dimensions.css",
+                            "/b3.css",
+                            "/copper.js",
+                        }
+                        or url.path in LAMP_ASSETS
+                    )
+                    or self.command == "POST"
+                    and not url.query
+                    and url.path in {"/api/boardfit/lamp-start", "/api/boardfit/lamp-read"}
+                ):
+                    return self.reject_unread(404, "此窗口只提供 555 工程的盘上核对。")
                 if b5_only and not (
                     self.command == "GET"
                     and (url.path in {"/", "/favicon.ico"} or url.path in B5_ASSETS)
@@ -695,10 +739,14 @@ def create_server(
                 )
 
         def get(self, path, query):
+            if path == "/" and viewing:
+                return self.send_data((STATIC / "lamp.html").read_bytes(), "text/html")
             if path == "/" and (
                 b5_only or "classic" not in query and query.get("case", [""])[0].upper() == "B5"
             ):
                 return self.send_data((STATIC / "b5.html").read_bytes(), "text/html")
+            if path == "/" and "classic" not in query and query.get("case", [""])[0] == "555":
+                return self.send_data((STATIC / "lamp.html").read_bytes(), "text/html")
             if path == "/api/extensions/plugins/template":
                 return self.send_data(
                     plugins.example_archive(), "application/zip", filename="bench-demo.zip"

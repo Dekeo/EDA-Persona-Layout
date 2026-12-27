@@ -141,9 +141,11 @@ def collect_protection(studio, draft, ranking, reviews):
     for mask in range(1 << len(direct)):
         chosen = [n for i, n in enumerate(direct) if mask & (1 << i)]
         locked = set(chosen)
-        study = rank_fixture(studio, draft, protected=chosen)
         text = B5_TEXT + ("保护网络 " + "、".join(chosen) + "。" if chosen else "")
         prose = rank_fixture(studio, draft, text) if chosen else ranking
+        # Each ranking supersedes its predecessor. Exercise the current
+        # control selection below, so a refusal actually tests copper locks.
+        study = rank_fixture(studio, draft, protected=chosen)
         for current in (study, prose):
             s = current["scope"]
             _require(

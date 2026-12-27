@@ -24,6 +24,7 @@ from ..boardfit.store import StalePlan, project_hash, verify_readback, verify_re
 from ..boardfit.workflow import Studio
 from ..eda.eprj3 import Eprj3IO
 from ..llm.local_gguf import LocalGGUF
+from .preview_requests import PreviewRequests
 
 
 def _fields(body, required=(), optional=()):
@@ -82,6 +83,9 @@ def review_view(studio, rid):
     if not audit["passed"]:
         view["stale"] = True
         view["historical_only"] = True
+        permission = audit.get("permission_recheck", {})
+        if permission.get("next_step"):
+            view["warning"] = "历史记录仅供查阅。" + permission["reason"] + permission["next_step"]
         return view
     before, after = verify_review(run)
     if "amendment" in run["plan"]:
@@ -123,6 +127,9 @@ class Session:
     preview: str | None = None
     edited: bool = False
     amending: str | None = None
+    selecting: object | None = None
+    saving: str | None = None
+    request_id: str | None = None
 
     def editing_state(self):
         return {"amending": self.amending} if self.amending else {}
@@ -189,6 +196,7 @@ class B5Workspace:
 
     def __init__(self, root, model=None, survey=None):
         self.studio = Studio(Path(root), model)
+        self._previews = PreviewRequests(self.studio)
         self.sessions = OrderedDict()
         self.lock = Lock()
         self.catalogue = load_catalogue(survey)
@@ -218,7 +226,11 @@ class B5Workspace:
             "example": example_sheet(draft),
         }
 
-    def _change(self, action, body):
+    def _clear_choice(self, session, *, keep):
+        self.studio.discard_replacements(session.draft, keep_comparison=keep)
+        session.preview = session.selecting = session.request_id = None
+
+    def _prepare(self, action, body):
         common = {"session", "revision"}
         allowed = {
             "b5-edit": set(),
@@ -231,21 +243,28 @@ class B5Workspace:
             "b5-decline": set(),
         }
         session = self._get(body)
-        draft = session.draft
         if action in ("b5-edit", "b5-rank", "b5-refresh", "b5-preview", "b5-decline"):
-            self.studio.discard_replacements(
-                draft, keep_comparison=action in ("b5-refresh", "b5-preview")
+            self._clear_choice(
+                session, keep=not session.edited and action in ("b5-refresh", "b5-preview")
             )
-            session.preview = None
         if action in ("b5-edit", "b5-rank"):
             # Revoke before field validation. Keep the last submitted text for
             # reference on reload, but never use it for a new authorization.
             session.edited = True
+            if action == "b5-edit" or "amend" in body:
+                # A malformed edit notification must not shed the existing
+                # named party, documentary medium or physical prerequisite.
+                # A standalone full rank request is a separate work order.
+                session.begin_edit(None)
         try:
             _fields(
                 body,
                 common | allowed[action],
-                {"amend"} if action in ("b5-rank", "b5-edit") else (),
+                {"amend"}
+                if action in ("b5-rank", "b5-edit")
+                else {"request_id"}
+                if action == "b5-preview"
+                else (),
             )
         except ValueError:
             if (
@@ -256,6 +275,149 @@ class B5Workspace:
                 self.studio.discard(session.preview)
                 session.preview = None
             raise
+        return session
+
+    def _rank(self, body):
+        # Reserve the comparison before releasing the session lock. A slow
+        # model response cannot overtake a later edit, cancellation or order.
+        with self.lock:
+            session = self._prepare("b5-rank", body)
+            update = None
+            if session.amending and "amend" not in body:
+                raise ValueError("原条件仍有效。请补齐依据并重新比选，或撤回补充恢复原话。")
+            if "amend" in body:
+                change = body["amend"]
+                if not isinstance(change, dict) or session.begin_edit(change) == "restore":
+                    raise ValueError("请提供补充类型和比选摘要。撤回补充只能恢复原文。")
+                update = change["kind"], session.ranking
+            if not isinstance(body["protected"], list) or type(body["use_model"]) is not bool:
+                raise TypeError("请提供保护网络数组和明确的本机模型选择")
+            if body["use_model"] and not isinstance(self.studio.model, LocalGGUF):
+                raise ValueError("当前未启动离线模型，仍可使用规则")
+            draft = session.draft
+            ticket = self.studio.begin_comparison(draft, session_bound=True)
+        ranking = rank_fixture(
+            self.studio,
+            draft,
+            body["text"],
+            protected=body["protected"],
+            use_model=body["use_model"],
+            comparison_id=uuid4().hex,
+            update=update,
+            _ticket=ticket,
+        )
+        with self.lock:
+            session = self._get(body)
+            self.studio.check_comparison(draft, ranking["review_digest"])
+            session.replace_ranking(ranking)
+            return {"session": body["session"], "revision": session.revision, "ranking": ranking}
+
+    def _preview(self, body):
+        # Candidate selection is ordered by request arrival. A slow geometric
+        # check may finish after an edit, a different choice, or a navigation.
+        with self.lock:
+            session = self._get(body)
+            # Reject an old POST before touching the new choice in this
+            # revision. A repeated handle may revoke only its own request.
+            try:
+                request = self._previews.reserve((body["session"], session.revision), body)
+            except StalePlan:
+                if body.get("request_id") == session.request_id:
+                    self._clear_choice(session, keep=True)
+                raise
+            self._prepare("b5-preview", body)
+            session.check_comparison()
+            if body["review_digest"] != session.review_digest:
+                raise StalePlan("本页比选摘要已失效")
+            draft, ranking = session.draft, session.ranking
+            choice = self.studio.choose_comparison(draft, session.review_digest)
+            session.selecting = choice
+            session.request_id = body.get("request_id")
+        plan = None
+        issued = False
+        try:
+            plan = select_fixture(
+                self.studio,
+                draft,
+                ranking,
+                body["key"],
+                approve_scope=body["approve_scope"],
+                _choice=choice,
+            )
+            with self.lock:
+                if self._get(body) is not session or session.selecting is not choice:
+                    raise StalePlan("预览已取消或候选已更新，请按最新比选重新确认。")
+                self._previews.bind(request, plan["id"])
+                result = self._offer(plan, body["key"], session)
+                session.preview = plan["id"]
+                issued = True
+                return result
+        finally:
+            if plan and not issued:
+                self.studio.discard(plan["id"])
+            with self.lock:
+                if session.selecting is choice:
+                    session.selecting = None
+
+    @staticmethod
+    def _offer(plan, key, session):
+        auth = plan["replacement"]["authorization"]
+        return {
+            "id": plan["id"],
+            "approval_digest": plan["approval_digest"],
+            "authorization_version": auth["version"],
+            "approval": auth["approval"],
+            **({"amendment": plan["amendment"]} if "amendment" in plan else {}),
+            "basis_digest": auth["basis_digest"],
+            "operation": auth["operation"],
+            "review_digest": session.review_digest,
+            "key": key,
+            "model": plan["replacement"]["new"]["record"]["model"],
+            "locks": plan["locks"],
+            "protected": plan["protected_nets"],
+            "routing": plan["replacement"]["routing_preview"],
+            "delta_mm": plan["replacement"]["delta_mm"],
+            "base_hash": session.draft.base_hash,
+            "records_digest": plan["replacement"]["records_digest"],
+        }
+
+    def _save(self, body):
+        # Keep the ID cancellable until the final publication check. Releasing
+        # the HTTP session lock here lets edits reach Studio during disk I/O.
+        with self.lock:
+            session = self._prepare("b5-save", body)
+            rid = _identifier(body["id"])
+            if session.preview != rid or session.saving == rid:
+                raise StalePlan("本次预览已经取消、使用或被替换。")
+            try:
+                session.check_comparison()
+            except StalePlan:
+                self._clear_choice(session, keep=False)
+                raise
+            session.saving = rid
+            draft, ranking = session.draft, session.ranking
+        published = False
+        try:
+            validate_ranking(draft, ranking)
+            with self.lock:
+                if self._get(body) is not session or session.preview != rid:
+                    raise StalePlan("保存前审批已更新或取消，请按最新比选重新确认。")
+            run = self.studio.confirm(rid, approval_digest=body["approval_digest"])
+            published = True
+        finally:
+            self.studio.discard(rid)
+            with self.lock:
+                if session.saving == rid:
+                    session.saving = None
+                if session.preview == rid:
+                    session.preview = None
+                    if published and self.sessions.get(body["session"]) is session:
+                        del self.sessions[body["session"]]
+        return review_view(self.studio, run["id"])
+
+    def _change(self, action, body):
+        session = self._prepare(action, body)
+        draft = session.draft
         if action == "b5-edit":
             if "amend" in body and not isinstance(body["amend"], dict):
                 raise ValueError("请提供补充类型和当前比选摘要。")
@@ -298,80 +460,25 @@ class B5Workspace:
                 "requires_rank": session.edited,
                 **session.editing_state(),
             }
-        if action == "b5-rank":
-            update = None
-            if session.amending and "amend" not in body:
-                raise ValueError("原条件仍有效。请补齐依据并重新比选，或撤回补充恢复原话。")
-            if "amend" in body:
-                # API clients can submit an amendment directly, without the
-                # editor's initial notification. Bind it before checking the
-                # proposed text so a failed retry cannot shed its constraints.
-                change = body["amend"]
-                if not isinstance(change, dict) or session.begin_edit(change) == "restore":
-                    raise ValueError("请提供补充类型和比选摘要。撤回补充只能恢复原文。")
-                update = change["kind"], session.ranking
-            if not isinstance(body["protected"], list) or type(body["use_model"]) is not bool:
-                raise TypeError("请提供保护网络数组和明确的本机模型选择")
-            if body["use_model"] and not isinstance(self.studio.model, LocalGGUF):
-                raise ValueError("当前未启动离线模型，仍可使用规则")
-            ranking = rank_fixture(
-                self.studio,
-                draft,
-                body["text"],
-                protected=body["protected"],
-                use_model=body["use_model"],
-                comparison_id=uuid4().hex,
-                update=update,
-            )
-            session.replace_ranking(ranking)
-            return {"session": body["session"], "revision": session.revision, "ranking": ranking}
-        if action in ("b5-sample", "b5-preview"):
+        if action == "b5-sample":
             session.check_comparison()
             if body["review_digest"] != session.review_digest:
                 raise StalePlan("本页比选摘要已失效")
-            if action == "b5-sample":
-                if session.preview:
-                    raise StalePlan("请先取消当前预览，再进行只读位移试算")
-                self.studio._guard(draft)
-                sweep = Sweep.prepare(draft, session.ranking, body["key"])
-                info = sweep.info
-                um = body["um"]
-                if um is None:
-                    # A literal cap can put the proposed position outside the
-                    # aperture window. Show why its centre is forbidden.
-                    um = info["picked_um"]
-                    if um is None or not info["from_um"] <= um <= info["to_um"]:
-                        um = info["center_um"]
-                sample = sweep.sample(um)
-                self.studio._guard(draft)
-                return {"info": info, "sample": sample}
-            plan = select_fixture(
-                self.studio,
-                draft,
-                session.ranking,
-                body["key"],
-                approve_scope=body["approve_scope"],
-            )
-            session.preview = plan["id"]
-            auth = plan["replacement"]["authorization"]
-            return {
-                "id": plan["id"],
-                "approval_digest": plan["approval_digest"],
-                "authorization_version": auth["version"],
-                "approval": auth["approval"],
-                **({"amendment": plan["amendment"]} if "amendment" in plan else {}),
-                "basis_digest": auth["basis_digest"],
-                "operation": auth["operation"],
-                "review_digest": session.review_digest,
-                "key": body["key"],
-                "model": plan["replacement"]["new"]["record"]["model"],
-                "locks": plan["locks"],
-                "protected": plan["protected_nets"],
-                "routing": plan["replacement"]["routing_preview"],
-                "delta_mm": plan["replacement"]["delta_mm"],
-                "base_hash": draft.base_hash,
-                "records_digest": plan["replacement"]["records_digest"],
-            }
+            if session.preview or session.selecting is not None:
+                raise StalePlan("请先取消当前预览，再进行只读位移试算")
+            self.studio._guard(draft)
+            sweep = Sweep.prepare(draft, session.ranking, body["key"])
+            info = sweep.info
+            um = body["um"]
+            if um is None:
+                # A literal cap can put the proposed position outside the
+                # aperture window. Show why its centre is forbidden.
+                um = info["picked_um"]
+                if um is None or not info["from_um"] <= um <= info["to_um"]:
+                    um = info["center_um"]
+            sample = sweep.sample(um)
+            self.studio._guard(draft)
+            return {"info": info, "sample": sample}
         if action == "b5-decline":
             del self.sessions[body["session"]]
             return {
@@ -383,18 +490,7 @@ class B5Workspace:
         if not session.preview or rid != session.preview:
             raise StalePlan("本次预览已经取消或被替换")
         session.preview = None
-        if action == "b5-discard":
-            self.studio.discard(rid)
-            return {"discarded": True}
-        try:
-            session.check_comparison()
-            validate_ranking(draft, session.ranking)
-            run = self.studio.confirm(rid, approval_digest=body["approval_digest"])
-        finally:
-            self.studio.discard(rid)
-        self.studio.discard_replacements(draft)
-        del self.sessions[body["session"]]
-        return review_view(self.studio, run["id"])
+        return {"discarded": self.studio.discard(rid)}
 
     def _decision(self, action, body):
         _fields(
@@ -466,17 +562,31 @@ class B5Workspace:
             # The structured editor never reparses arbitrary JSON with a
             # last-key-wins browser parser. It starts from validated fields.
             return inspect_sheet(survey=self.catalogue, include_sheet=True, **options)
+        if action == "b5-rank":
+            return self._rank(body)
+        if action == "b5-preview":
+            return self._preview(body)
+        if action == "b5-save":
+            return self._save(body)
         with self.lock:
             if action == "b5-open":
                 _fields(body)
                 return self._new()
+            if action == "b5-discard" and isinstance(body, dict) and "request_id" in body:
+                _fields(body, {"session", "revision", "request_id"})
+                session = self._get(body)
+                discarded, rid = self._previews.cancel(
+                    (body["session"], session.revision), body["request_id"]
+                )
+                if rid and session.preview == rid:
+                    session.preview = None
+                elif discarded and session.request_id == body["request_id"]:
+                    self._clear_choice(session, keep=True)
+                return {"discarded": discarded}
             if action in (
                 "b5-edit",
-                "b5-rank",
                 "b5-refresh",
-                "b5-preview",
                 "b5-sample",
-                "b5-save",
                 "b5-discard",
                 "b5-decline",
             ):

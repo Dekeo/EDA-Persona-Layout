@@ -17,7 +17,9 @@ from ..eda.component_dimensions import KEY as MEASUREMENTS
 from ..eda.eprj3 import Eprj3IO
 from ..eda.saved_pads import Footprints
 from .b5_workspace import B5Workspace
+from .lamp_workspace import LampWorkspace
 from .port_workspace import PortWorkspace
+from .preview_requests import PreviewRequests
 
 
 def board_view(design, *, copper=False):
@@ -88,12 +90,14 @@ class PanelWorkspace:
 
     def __init__(self, root, model=None, *, survey=None):
         self.studio = Studio(root, model)
+        self._previews = PreviewRequests(self.studio)
         self.drafts = {}
         self.lock = Lock()
         self._native_lock = Lock()
         self._drawings = OrderedDict()
-        self.ports = PortWorkspace(self)
+        self.ports = PortWorkspace(self, self._previews)
         self.b5 = B5Workspace(self.studio.root / "b5", model, survey)
+        self.lamps = LampWorkspace(self.studio.root / "generation")
 
     def _drawing(self, artifact, manifest, measurements=None):
         # Each request verifies the files first. Only the immutable rendering
@@ -185,6 +189,8 @@ class PanelWorkspace:
             raise TypeError("请求内容必须是 JSON 对象")
         if action == "open":
             return self._open(body)
+        if action.startswith("lamp-"):
+            return self.lamps.handle(action.removeprefix("lamp-"), body)
         if action.startswith("b3-"):
             return self.ports.handle(action, body)
         if action.startswith("b5-"):
@@ -192,14 +198,34 @@ class PanelWorkspace:
         if action == "history":
             return self.studio.store.history_page(before=body.get("before"))
         if action == "plan":
-            if not isinstance(body.get("draft"), str) or "text" not in body:
+            if not isinstance(body.get("draft"), str):
                 raise ValueError("请提供当前面板草稿和设计要求")
             with self.lock:
                 draft = self.drafts.get(body.get("draft"))
             if draft is None:
                 raise ValueError("草稿已过期，请重新载入面板")
-            if body.get("model", "mock") not in ("local", "mock"):
+            request = self._previews.reserve(body["draft"], body)
+            superseded = self.studio.superseded_panel(
+                draft,
+                body.get("text"),
+                submitted_scope=any(
+                    key in body
+                    for key in ("protected_nets", "locked", "protect_others", "zones", "tolerance")
+                ),
+            )
+            if "text" not in body or body.get("model", "mock") not in ("local", "mock"):
+                if not superseded:
+                    self.studio.discard_draft(draft)
+                if "text" not in body:
+                    raise ValueError("请提供当前面板草稿和设计要求")
                 raise ValueError("请明确选择 Mock 或本机离线模型")
+            if superseded:
+                edits = body.get("edits")
+                refs = "、".join(r for r in draft.items() if isinstance(edits, dict) and r in edits)
+                raise StalePlan(
+                    f"切换模板或调整板框后，旧草稿的{refs or '面板'}坐标可能冲突。"
+                    "请从当前预览返回编辑，重新核对坐标和锁定项。"
+                )
             result = self.studio.plan(
                 draft,
                 body["text"],
@@ -213,23 +239,41 @@ class PanelWorkspace:
                 tolerance=body.get("tolerance", 0.1),
                 model=body.get("model") == "local",
             )
-            if (
-                result["board_size_mm"] != list(draft.spec.board_size_mm)
-                or result["template"] != draft.template_name
-            ):
-                result["resized_draft"] = self._open(
-                    {
-                        "mode": draft.mode,
-                        "template": result["template"],
-                        "workspace": draft.key,
-                        "size": result["board_size_mm"],
-                    }
-                )
+            try:
+                if (
+                    result["board_size_mm"] != list(draft.spec.board_size_mm)
+                    or result["template"] != draft.template_name
+                ):
+                    result["resized_draft"] = self._open(
+                        {
+                            "mode": draft.mode,
+                            "template": result["template"],
+                            "workspace": draft.key,
+                            "size": result["board_size_mm"],
+                        }
+                    )
+                self._previews.bind(request, result.get("id"))
+            except Exception:
+                if result.get("id"):
+                    self.studio.discard(result["id"])
+                raise
             return result
+        if action == "discard" and set(body) == {"draft", "request_id"}:
+            if not isinstance(body["draft"], str) or len(body["draft"]) != 32:
+                raise ValueError("请提供当前面板草稿。")
+            discarded, _ = self._previews.cancel(body["draft"], body["request_id"])
+            return {"discarded": discarded}
         rid = body.get("id")
         if not isinstance(rid, str) or not rid:
             raise ValueError("缺少有效的计划或评审编号")
+        if action == "discard":
+            if set(body) != {"id"}:
+                raise ValueError("撤销预览只需要本次计划编号。")
+            return {"discarded": self.studio.discard(rid)}
         if action == "confirm":
+            if set(body) - {"id", "approval_digest"}:
+                self.studio.discard(rid)
+                raise ValueError("确认时不能改写需求或保护范围。旧计划已失效，请重新预览。")
             if "approval_digest" in body:
                 return self.studio.confirm(rid, approval_digest=body["approval_digest"])
             return self.studio.confirm(rid)
@@ -247,6 +291,8 @@ class PanelWorkspace:
                 raise ValueError("编辑副本只使用当前工作台中新建的独立目录")
             return self.studio.store.editable_copy(rid, body["generation"], body["choice"])
         if action == "review":
+            if set(body) - {"id", "generation", "choice", "action"}:
+                raise ValueError("评审只接受已保存的版本、操作和候选名称。")
             if type(body.get("generation")) is not int or body["generation"] < 0:
                 raise ValueError("评审需要当前版本号，请刷新页面")
             if body.get("action") not in ("accept", "reject", "rollback"):

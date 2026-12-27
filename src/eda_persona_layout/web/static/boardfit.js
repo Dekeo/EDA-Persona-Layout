@@ -2,19 +2,30 @@ import "/copper.js";
 import "/dimensions.js";
 import "/port_views.js";
 import "/b3.js";
+import "/approval_evidence.js";
 import {renderContrast,inspectContrast} from "/contrast.js";
 
 const $ = name => document.getElementById("bf-" + name);
 const fmt = (v, n=2) => String(+Number(v).toFixed(n));
 const svg = $("board");
-const role = { led:"指示灯", button:"按键", connector:"接口", mounting_hole:"安装孔" };
+const role = { led:"发光二极管", button:"按键", connector:"接口", mounting_hole:"安装孔" };
+function roleName(part) {
+  if(part.role==="led" && ["single","ring"].includes(draft?.template)) {
+    return part.ref==="D2" ? "充电指示灯" : "呼吸主灯";
+  }
+  return role[part.role] || part.role;
+}
+function conflictText(conflict) {
+  const message=conflict.message.replace(/^Height exceeds (.+)$/, "超出$1限高");
+  return conflict.designators.join(" / ")+" "+message;
+}
 const edges = {left:"左侧",right:"右侧",top:"上侧",bottom:"下侧"};
 const names = {panel:"面板",radial:"随环",local:"局部",full:"整体",retrace:"重布",keep:"留线",rejoin:"重接",balance:"微调"};
 const states={pending:"待选择",accepted:"已接受",rejected:"已拒绝",rolled_back:"已回滚"};
 const views = ["panel","baseline","after","delta"];
 const sessionKey="boardfit.review.v1";
 let draft, items={}, selection, zones=[], undo=[], plan, run, choice, detail, view="panel";
-let beforePreview=null, pendingSource=null, coordinatesTyped=false;
+let beforePreview=null, pendingSource=null, pendingPlan=null, coordinatesTyped=false;
 let drag, focus, zoom=false, invalid=[], busy=false, input, currentCase="A";
 let portDesk;
 let pair=null, pairView=false, preference="changes";
@@ -177,7 +188,7 @@ function render() {
   if(currentCase==="B3"&&!run) describePort(p);
   coordinatesTyped=false;
   if(!p) return;
-  $("ref").textContent=p.ref+" · "+(role[p.role]||p.role);
+  $("ref").textContent=p.ref+" · "+roleName(p);
   $("kind").textContent=(edges[p.edge]||"顶面")+"　"+fmt(p.w)+" × "+fmt(p.h)+" mm　"+fmt(p.rotation)+"°";
   if(p.keepout_radius_mm) $("kind").textContent="孔径 "+fmt(p.w)+" · 孔柱外径 "+fmt(p.boss_outer_diameter_mm)+" · 禁区 R"+fmt(p.keepout_radius_mm)+" mm";
   if(p.opening_width_mm) $("kind").textContent=edges[p.edge]+"开孔 "+fmt(p.opening_width_mm)+" × "+fmt(p.opening_height_mm)+" mm　底边高 "+fmt(p.z_bottom_mm)+" mm　"+fmt(p.rotation)+"°";
@@ -206,7 +217,7 @@ function refresh() {
     },null,"part "+p.role+(invalid.includes(p.ref)?" invalid":""));
     b.dataset.ref=p.ref;
     pressed(b,p.ref===selection);
-    b.title=(role[p.role]||p.role)+(p.locked?" · 已锁定":"");
+    b.title=roleName(p)+(p.locked?" · 已锁定":"");
     b.append(create("b",p.ref),create("span",fmt(p.x)),create("span",fmt(p.y)));
     list.append(b);
   }
@@ -243,7 +254,7 @@ function inspectOriginal() {
     const p=board.parts.find(p=>p.ref===focus.ref);
     if(!p) return;
     const nets=Object.entries(board.nets).filter(([,refs])=>refs.includes(p.ref)).map(([n])=>n);
-    box.append(create("strong",p.ref+" · "+(p.value||role[p.role]||p.role)+"　"+p.package),
+    box.append(create("strong",p.ref+" · "+(p.value||roleName(p))+"　"+p.package),
       create("p","原位置 ("+fmt(p.x,4)+", "+fmt(p.y,4)+") mm，"+(p.layer==="top"?"顶面":"底面")+" "+fmt(p.rotation)+"°"),
       create("p","封装 "+fmt(p.w)+" × "+fmt(p.h)+" mm　高度 "+(p.height_source==="缺失，待补录"?p.height_source:fmt(p.z)+" mm · "+p.height_source)+(nets.length?"　"+nets.join("、"):"")));
     if(items[p.ref]) box.append(button("查看面板开孔",()=>{selection=p.ref;focus=null;zoom=false;view="panel";refresh();},null,"link"));
@@ -440,6 +451,27 @@ function describeDraft() {
     create("p","工程 "+draft.source_hash),create("p","原壳 "+draft.shell_hash));
   $("sources").open=!!draft.notes.length;
 }
+async function discardPreview() {
+  if(!plan||run) return;
+  if(plan.id) await api("discard",{id:plan.id});
+  editMode();
+}
+function revokeOnExit(request) {
+  // The server may already have issued a plan while the response is in flight.
+  const url="/api/boardfit/discard", body=JSON.stringify(request);
+  try {
+    if(navigator.sendBeacon?.(url,new Blob([body],{type:"application/json"}))) return;
+  } catch {}
+  fetch(url,{method:"POST",keepalive:true,headers:{"Content-Type":"application/json"},body}).catch(()=>{});
+}
+window.addEventListener("pagehide",()=>{
+  if(run||(!pendingPlan&&!plan?.id)) return;
+  revokeOnExit(pendingPlan||{id:plan.id});
+  pendingPlan=null;
+});
+window.addEventListener("pageshow",event=>{
+  if(event.persisted&&plan&&!run) task("正在撤销旧预览",discardPreview);
+});
 function editMode() {
   // A preview can add text-only limits or change the entire template. Going
   // back must never quietly promote those suggestions to manual form inputs.
@@ -486,7 +518,7 @@ function openPort() {
   const options={text:$("wish").value,tolerance:threshold,
     locked:$("locked").value.toUpperCase().split(/[,，、\s]+/).filter(Boolean),
     protected_nets:$("protected").value.split(/[,，、\s]+/).filter(Boolean)};
-  portDesk??=window.BoardFitPortDesk(api);
+  portDesk??=window.BoardFitPortDesk(api,revokeOnExit);
   task("正在载入换型资料",()=>portDesk.edit(draft,selection,options,next=>{
     plan=next;
     confirmPlan();
@@ -498,9 +530,12 @@ function preview() {
   output.hidden=false;
   output.replaceChildren();
   const title=section("审核设计计划 · "+plan.model);
-  if(plan.preview_only) title.append(create("p","本次仅分析。更新原话并重新核对后，才能申请生成副本。","caution"));
+  if(plan.preview_only) title.append(create("p","本次仅分析。"+(plan.write_permission?.reason||
+    "更新原话并重新核对后，才能申请生成副本。"),"caution"));
   const circuit=plan.template==="ring"?"555 八灯环":plan.template==="single"?"555 单灯与按键":"导入电路";
   title.append(create("p",plan.instruction),create("p",circuit+" · "+plan.board_size_mm.join(" × ")+" mm · "+plan.locks.length+" 个固定位姿","hint"));
+  const evidence=window.BoardFitApprovalEvidence(plan.instruction,plan.write_permission,{held:!!plan.preview_only});
+  if(evidence) title.append(evidence);
   if(plan.dimensions?.length) title.append(button("查看本次尺寸及来源",viewDimensions,"plan-dimensions","link"));
   const moves=Object.entries(plan.requested_moves_mm||{});
   if(moves.length) {
@@ -522,9 +557,10 @@ function preview() {
     }
   }
   if(plan.conflicts.length) {
-    title.append(create("p","当前冲突　"+plan.conflicts.map(c=>c.designators.join(" / ")+" "+c.message).join("，"),"caution"));
+    title.append(create("p","当前冲突　"+plan.conflicts.map(conflictText).join("，"),"caution"));
   }
-  for(const [key,label] of [["must_do","必须完成"],["must_not_change","禁止改动"],["allowed","允许调整"],["pending","待复核"]]) {
+  const scopeTitle=plan.preview_only?"模拟调整范围（仅试算）":"允许调整";
+  for(const [key,label] of [["must_do","必须完成"],["must_not_change","禁止改动"],["allowed",scopeTitle],["pending","待复核"]]) {
     const box=section(label);
     const ul=create("ul");
     for(const text of plan[key]) ul.append(create("li",text));
@@ -533,7 +569,7 @@ function preview() {
     if(key==="allowed"&&plan.routing_rules) box.append(create("p",plan.routing_rules.sizing,"hint"));
   }
   output.scrollTop=0;
-  const actions=[button("返回编辑",editMode,"back")];
+  const actions=[button("返回编辑",()=>task("正在撤销本次预览",discardPreview),"back")];
   if(!plan.preview_only && plan.id) actions.push(button("确认并生成",confirmPlan,"confirm","primary"));
   setActions(...actions);
 }
@@ -551,13 +587,24 @@ function makePlan() {
     for(const [ref,p] of Object.entries(items)) {
       if(!draft.items[ref].fixed) edits[ref]={x:p.x,y:p.y,locked:p.locked};
     }
-    plan=await api("plan",{draft:draft.id,text:$("wish").value,edits,zones:zones.slice(draft.zones.length),
-      locked:$("locked").value.toUpperCase().split(/[,，、\s]+/).filter(Boolean),
-      protected_nets:$("protected").value.split(/[,，、\s]+/).filter(Boolean),
-      protect_others:$("preserve").checked,
-      compare_routing:$("retrace").checked,
-      balance_contacts:!$("balance-option").hidden&&$("balance").checked,
-      tolerance:$("tol").valueAsNumber, model:$("model").value});
+    const request={draft:draft.id,request_id:crypto.randomUUID().replaceAll("-","")};
+    pendingPlan=request;
+    try {
+      const next=await api("plan",{...request,text:$("wish").value,edits,zones:zones.slice(draft.zones.length),
+        locked:$("locked").value.toUpperCase().split(/[,，、\s]+/).filter(Boolean),
+        protected_nets:$("protected").value.split(/[,，、\s]+/).filter(Boolean),
+        protect_others:$("preserve").checked,
+        compare_routing:$("retrace").checked,
+        balance_contacts:!$("balance-option").hidden&&$("balance").checked,
+        tolerance:$("tol").valueAsNumber, model:$("model").value});
+      if(pendingPlan!==request) {
+        if(next.id) await api("discard",{id:next.id});
+        return;
+      }
+      plan=next;
+    } finally {
+      if(pendingPlan===request) pendingPlan=null;
+    }
     beforePreview={draft,items,zones,selection,undo,input,currentCase};
     if(plan.resized_draft) {
       draft=plan.resized_draft;
@@ -644,6 +691,10 @@ function cancelSource() {
 }
 function stageSource(kind) {
   if(!draft) return;
+  if(plan&&!run&&!busy) return task("正在撤销旧面板的预览",async()=>{
+    await discardPreview();
+    stageSource(kind);
+  });
   if(!pendingSource) pendingSource={buttons:[...$("buttons").children],message:$("error").textContent};
   sourceReadOnly(true);
   const imported=kind==="import";
@@ -655,6 +706,7 @@ function stageSource(kind) {
 for(const id of ["project","shell"]) $(id).oninput=()=>stageSource("import");
 for(const id of ["w","h"]) $(id).oninput=()=>stageSource("size");
 async function loadCase(c, params, saved, resumed) {
+  if(plan&&!run&&(!saved||saved.id!==plan.id)) await discardPreview();
   const reuse=["B","B2","B3","import"].includes(c);
   const data=params||{mode:reuse?"reuse":"new",template:c==="A"?"ring":"single"};
   if(c==="import"&&!data.project) {
@@ -1079,11 +1131,12 @@ function reviewPanel() {
       create("p",item?.passed?"工程回读通过 · 插口沿边偏差 "+fmt(measured.along_error_mm,5)+" mm":"工程回读待核对",item?.passed?"good":"caution"),
       create("p","实物待试装。BF 系列均为演示件。","caution"),
       button("复核叠图与尺寸依据",()=>task("正在核对冻结图纸",async()=>{
-        portDesk??=window.BoardFitPortDesk(api);
+  portDesk??=window.BoardFitPortDesk(api,revokeOnExit);
         await portDesk.frozen(run,row);
       }),"port-review","wide"));
   }
-  if(run.stale) head.append(create("p","基准已更新，本次结果只供查阅。","caution"));
+  if(run.historical_only) head.append(create("p","历史文件仍可查阅。本次许可已失效，请重新输入完整要求并预览。","caution"));
+  else if(run.stale) head.append(create("p","基准已更新，本次结果只供查阅。","caution"));
   if(run.warning) head.append(create("p",run.warning,"caution"));
   if(run.balance_omitted) head.append(create("p","未增加微调方案。"+run.balance_omitted,"hint"));
   if(run.checkpoint_warning) head.append(create("p",run.checkpoint_warning,"caution"));

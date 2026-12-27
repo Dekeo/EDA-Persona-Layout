@@ -143,8 +143,14 @@ def _difference(a: VerifiedGeneration, b: VerifiedGeneration):
 
 
 def _summary(report, text):
+    physical = report.get("requirement_check", {}).get("physical") or {}
     return {
         "wish_sha256": sha256(text.encode()),
+        "physical_summary": {
+            key: physical[key]
+            for key in ("status", "counts", "pending", "physical_verified")
+            if key in physical
+        },
         **{
             k: report[k]
             for k in (
@@ -203,8 +209,10 @@ def compare_generations(folder, wish, other, other_wish, *, require_local=False)
         both_local=before["local_evidence"] and after["local_evidence"],
         same_wish=wish == other_wish,
         same_method=before["method"] == after["method"],
-        same_weight=before["weight_sha256"] == after["weight_sha256"],
-        same_responses=before["response_hashes"] == after["response_hashes"],
+        same_weight=bool(before["weight_sha256"])
+        and before["weight_sha256"] == after["weight_sha256"],
+        same_responses=bool(before["response_hashes"])
+        and before["response_hashes"] == after["response_hashes"],
         same_artifacts=a.files.hashes == b.files.hashes,
         difference=delta,
     )

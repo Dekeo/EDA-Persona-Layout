@@ -243,11 +243,11 @@ def add_mounting_holes(c):
         )
 
 
-def breathing_light(name, *, ring=False):
+def breathing_light(name, *, ring=False, indicator="R_LED"):
     """Preserve the original deterministic template and component order."""
     c = _Circuit()
     c.usb("输入接口")
-    cell = add_1s_charger(c, source="VBUS", program="10k", indicator="R_LED")
+    cell = add_1s_charger(c, source="VBUS", program="10k", indicator=indicator)
     power = add_power_switch(c, supply=cell)
     ramp = add_555_timer(c, power=power, resistance="100k", capacitance="22uF")
     add_ramp_driver(c, power=power, signal=ramp, emitter="220", ring=ring)

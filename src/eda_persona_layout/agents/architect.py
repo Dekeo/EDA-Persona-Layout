@@ -21,7 +21,8 @@ from ..persona.profile import StyleProfile, list_builtin_profiles
 from ..placement.constraints import EnclosureProfile
 from .breakout import mcu_prompt, prepare_mcu_plan
 from .functional_plan import KitConnectionError, assemble_modules, choice_schema, module_messages
-from .generation_scope import require_generation_request
+from .generation_quantities import RequirementError
+from .generation_scope import is_light_brief, requested_light, require_generation_request
 from .normalization import normalize_plan
 from .repair_review import topology_id
 from .schemas import ArchitecturePlan, DesignBrief
@@ -269,6 +270,15 @@ class ArchitectAgent:
             proposal["terminal_review"] = self.terminal_review
         self.proposals.append(proposal)
 
+    def plan_reference(self, brief, selection):
+        """An explicit local workbench choice has no model response to claim."""
+        if self.client.config.api_style != "mock":
+            raise ValueError("离线样板核对不能启用推理模型")
+        plan, assembly = assemble_modules(brief, selection)
+        design = plan.to_design()
+        self._record("reference", design, assembly=assembly)
+        return plan, design
+
     def _constrained(self, brief, emit):
         client = self.active_client
         cfg = client.config
@@ -327,6 +337,8 @@ class ArchitectAgent:
                 )
                 response = client.chat(review.messages, expect_json=True, schema=review.schema)
                 plan, record = review.apply(response.parsed_json if response else None)
+        except RequirementError:
+            raise
         except ValueError as exc:
             raise ArchitectureContractError(str(exc)) from None
         design = plan.to_design()
@@ -409,7 +421,7 @@ class ArchitectAgent:
             if current_design is not None:
                 raise ArchitectureContractError("组合库只用于生成新板，不能代替增量改版")
             return self._constrained(brief, emit)
-        if getattr(self.active_client, "generation_mode", "") == "direct":
+        if current_design is None or getattr(self.active_client, "generation_mode", "") == "direct":
             require_generation_request(brief)
 
         if cfg.api_style == "mock":
@@ -436,12 +448,8 @@ class ArchitectAgent:
                 )
             elif re.search(r"rc[\s-]*(?:低通|low[\s-]*pass)", wish):
                 plan = rc_low_pass(brief.project_name)
-            elif any(term in wish for term in ("555", "呼吸灯", "充电", "八灯环", "8灯环")):
-                ring = bool(
-                    re.search(
-                        r"(?<![\d十])(?:八|8)\s*(?:颗|路|个)?\s*(?:led|灯|呼吸灯)|led\s*ring", wish
-                    )
-                )
+            elif is_light_brief(wish) or "充电" in wish:
+                ring = requested_light(brief.wish_text) == "ring8_red"
                 plan = breathing_light(brief.project_name, ring=ring)
                 plan.metadata["reference_layout"] = "breath555_ring" if ring else "breath555"
                 # The reference library keeps USB copper inside both clients' outline clearance.

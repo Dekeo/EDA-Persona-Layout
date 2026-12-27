@@ -21,6 +21,7 @@ from .b5_constraints import constraints
 from .brief_approval import approval_record
 from .panel import rules_for, shell_fields
 from .pcb_travel import check_disk_travel, disk_displacement
+from .port_brief import write_permission
 from .port_records import PortRecord, inspect_record, port_conditions
 from .replacement import plug_for, verify_exchange
 from .store import (
@@ -31,6 +32,7 @@ from .store import (
     guard,
     local_path,
     project_files,
+    require_write_instruction,
     verify_project,
     verify_readback,
     verify_record,
@@ -62,6 +64,14 @@ def _read_original(root):
         except StalePlan as exc:
             # An old review is still readable. Never synthesize the permission
             # it would have needed under today's parser or rewrite its files.
+            permission_issue = exc.reason
+    else:
+        try:
+            require_write_instruction(plan)
+            require_receipt(saved)
+        except StalePlan as exc:
+            # Still measure the archived geometry and verify the actual nets.
+            # The grant is a separate conclusion about accepting or exporting.
             permission_issue = exc.reason
     # Deliberately remove the inverse-solver output, including the predicted alignment.
     for key in ("states", "selected", "delta_mm", "routing_preview", "old_plug", "plug"):
@@ -125,6 +135,28 @@ def audit_replacement(review, project=None):
         "issues": failures,
         "limits": "仅复查冻结记录、工程文件、数字几何及离线连通。原生 ERC、DRC 和实物需另外核对。",
     }
+    # Preserve the historical receipt verbatim. Re-read the text separately
+    # even for older, non-anchored exchanges without an authorization object.
+    anchored = bool(info.get("anchored"))
+    instruction = saved["plan"].get("instruction")
+    if isinstance(instruction, str) and instruction.strip() and len(instruction) <= 4000:
+        current = write_permission(
+            instruction, preliminary=anchored, confirm_copy=not anchored, operation="replace"
+        )
+    else:
+        current = {"allowed": False, "reason": "缺少可核对的完整原话。", "events": []}
+    if not current["allowed"]:
+        permission_issue = current["reason"]
+    result["permission_recheck"] = {
+        "passed": not permission_issue,
+        "current": current,
+        "reason": permission_issue,
+        "next_step": "请核对原板与完整授权原话，重新比选并手动确认本次副本。"
+        if permission_issue
+        else None,
+    }
+    if permission_issue and not anchored:
+        failures.append("写入授权复核 · " + permission_issue)
     if not result["byte_identical"]:
         failures.append("工程字节与评审版本不同")
     if info.get("anchored"):
@@ -153,6 +185,30 @@ def audit_replacement(review, project=None):
         verify_readback(actual, manifest)
         result["placement"] = vars(Placement.on_board(actual.get_component(ref), actual.board))
         result["identity"] = read_identity(actual, ref)
+        if not info.get("anchored"):
+            origin, observed = (pose(d.get_component(ref)) for d in (original, actual))
+            result["travel_mm"] = travel_mm(ref, origin, observed, None)
+            result["pcb_displacement"] = disk_displacement(original, actual, ref)
+            if permission_issue:
+                # The historic geometry is still evidence, never a replacement
+                # for the missing grant. Leave the actual receipt untouched.
+                info.pop("authorization", None)
+                from .b5_constraints import same_land_limits
+
+                try:
+                    literal = same_land_limits(
+                        instruction, ref, {c.designator for c in original.components}
+                    )
+                    result["unconfirmed_limits"] = literal
+                    cap = literal["max_shift_mm"]
+                    travel_mm(ref, origin, observed, cap)
+                    check_disk_travel(ref, result["pcb_displacement"], cap)
+                except (KeyError, TypeError, ValueError) as exc:
+                    failures.append(f"原文复核 · {exc}")
+            else:
+                result["max_shift_mm"] = info["authorization"]["max_shift_mm"]
+                result["approval_evidence"] = info["authorization"]["approval"]
+                result["approval_digest"] = saved["plan"]["approval_digest"]
         if info.get("anchored"):
             origin, observed = (pose(d.get_component(ref)) for d in (original, actual))
             result["travel_mm"] = travel_mm(ref, origin, observed, None)

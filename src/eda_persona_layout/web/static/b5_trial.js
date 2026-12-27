@@ -11,7 +11,7 @@ window.BoardFitTrial = async ctx => {
   const delta = d => d ? d.map(v => signed(v)).join(" / ") + " mm" : "未计算";
   const capLabel = v => v === null ? "未另加限制" :
     Number.isFinite(v) ? num(v, Number(v.toFixed(3)) === v ? 3 : 6) + " mm" : "缺少记录";
-  let ranking = report?.ranking, session, preview, declined, invalid = false;
+  let ranking = report?.ranking, session, preview, pendingPreview, declined, invalid = false;
   let selected = ranking?.recommended, mark = "", view = "face", position = "final";
   let text = data.text, protect = [], useModel = false, changed = false;
   let amendment = "", scopeError = "";
@@ -39,6 +39,20 @@ window.BoardFitTrial = async ctx => {
   // plan ID, approval digest or either checkbox. A reload revokes any preview.
   const handle = "boardfit-b5-comparison";
   let reloadNotice = "", revoking = null;
+  if (!staticView) {
+    window.addEventListener("pagehide", () => {
+      if (!session || (!pendingPreview && !preview?.id)) return;
+      const url = "/api/boardfit/b5-discard";
+      const body = JSON.stringify(pendingPreview || {...session, id: preview.id});
+      pendingPreview = preview = null;
+      if (!navigator.sendBeacon?.(url, new Blob([body], {type: "application/json"}))) {
+        fetch(url, {method: "POST", keepalive: true, headers: {"Content-Type": "application/json"}, body}).catch(() => {});
+      }
+    });
+    window.addEventListener("pageshow", event => {
+      if (event.persisted && session) redraw(true);
+    });
+  }
   function remember() {
     if (staticView) return;
     try {
@@ -189,9 +203,20 @@ window.BoardFitTrial = async ctx => {
   function prepare(event) {
     if (!live(event) || preview || !canPreview() || !$("scope-ok")?.checked) return;
     attempt("复核计划、冻结材料摘要…", async () => {
-      preview = await api("preview", {
-        ...session, review_digest: ranking.review_digest, key: selected, approve_scope: true,
-      });
+      const request = {...session, request_id: crypto.randomUUID().replaceAll("-", "")};
+      pendingPreview = request;
+      try {
+        const next = await api("preview", {
+          ...request, review_digest: ranking.review_digest, key: selected, approve_scope: true,
+        });
+        if (pendingPreview !== request) {
+          await api("discard", {...session, id: next.id});
+          return;
+        }
+        preview = next;
+      } finally {
+        if (pendingPreview === request) pendingPreview = null;
+      }
       redraw(true);
       window.scrollTo(0, 0);
     });
@@ -320,8 +345,11 @@ window.BoardFitTrial = async ctx => {
     if (kind === "authority") {
       const item = s.approval.events.find(e => e.timing !== "stated");
       if (item) {
-        const start = chars.slice(0, item.start).join("").length;
-        input.setSelectionRange(start, start + item.text.length);
+        // A sheet decision spans intervening columns. Select just its
+        // answer so replacing a value cannot erase names or other limits.
+        const focus = item.answer || (item.field ? {start:item.end,text:""} : item);
+        const start = chars.slice(0, focus.start).join("").length;
+        input.setSelectionRange(start, start + focus.text.length);
       }
     }
     $("scope-edit").scrollIntoView({block:"nearest"});
@@ -370,8 +398,10 @@ window.BoardFitTrial = async ctx => {
     const forms = [...new Set(pending.filter(e => e.medium).map(e =>
       (e.actors?.join("、") || e.actor || "审批方") + "的" + e.medium + "许可"))];
     const checks = s.approval.prerequisites || [];
+    const evidence = hold.field
+      ? hold.field.text + " · " + (hold.answer?.text || "空白或缺列") : hold.text;
     return div({id:"scope-guidance", class:"brief-answer"},
-      div("line",p([bold("「" + hold.text + "」"),
+      div("line",p([bold("「" + evidence + "」"),
         state === "pending" ? " 是后续条件。本次只读，可试算位移。" : " 未授予写入许可。本次只读，可试算位移。"]),
         btn("update-approval","补充审批依据",e => beginAmendment(e,"authority"))),
       checks.length > 0 && p("待核实的条件有 " + checks.map(c => "「" + c.text + "」").join("、") +
@@ -386,6 +416,7 @@ window.BoardFitTrial = async ctx => {
       revokeOnEdit();
       scopeError = "";
       $("scope-problem")?.remove();
+      $("approval-evidence")?.remove();
       $("instruction")?.removeAttribute("aria-invalid");
       $("instruction")?.removeAttribute("aria-describedby");
       $("scope-caption").textContent = "上次提交";
@@ -456,6 +487,9 @@ window.BoardFitTrial = async ctx => {
         s.requested_models.length > 0 && chip("指定 " + names(s.requested_models)),
         s.excluded_models.length > 0 && chip("排除 " + names(s.excluded_models))),
       guidance,
+      !changed && !invalid && window.BoardFitApprovalEvidence(s.text, s.approval, {
+        held: Boolean(s.preview_only || s.locked || s.clarifications?.length), archived: Boolean(staticView)
+      }),
       !changed && !invalid && changeRecord(ranking.amendment),
       s.preview_only && !guidance && !changed && !invalid &&
         note("本次只读，可查看候选、冲突和位移试算。不会生成写入计划或改版副本。"),

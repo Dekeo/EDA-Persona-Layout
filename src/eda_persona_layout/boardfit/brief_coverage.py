@@ -8,6 +8,7 @@ import re
 from decimal import Decimal
 from math import isfinite
 
+from .brief_columns import columns
 from .brief_layout import normalized_chunks
 
 # Deliberately independent of the consuming grammar. A short trigger should
@@ -153,7 +154,7 @@ _FILE_ACTION = re.compile(
     r"|(?:项目|工程|文件|副本|电路板|PCB|原理图|整板|全板|板子)(?:文件|副本|目录)?"
     r"[^,。;!?]{0,12}?(?:禁止|不得|不准|不许|不允许|不可|不能|别|不要|请勿|暂不|不)"
     r"(?:再|随意|直接|实际|擅自)?(?:碰|改|动|写|保存|变更|修改|编辑)"
-    r"|(?:改板|写入|回写|落盘|另存|(?:生成|创建|保存|更新|修改|更改)(?:工程|副本|文件|设计文件|项目|PCB)|"
+    r"|(?:改板|写入|回写|落盘|写盘|落板|出板|另存|(?:生成|创建|保存|更新|修改|更改)(?:工程|副本|文件|设计文件|项目|PCB)|"
     r"(?:工程|项目|副本|文件|PCB)(?:里|上|中|内)?的?(?:改动|变更|修改))"
     r"[^,。;!?]{0,12}?(?:暂停|暂缓|推迟|搁置|停止|延后|取消|放一?放|缓一?缓|(?:不要?|禁止|别)(?:做|执行|进行))"
     r"|(?:禁止|不准|不能|不许|不要|请勿|别|不得|暂不|不允许)[^,。;!?]{0,24}?"
@@ -187,6 +188,9 @@ _WAIT = re.compile(
     r"|(?:如果|只有|除非|若|等|待|必须|须先|需先|先由|还需|尚需)[^,。;!?]{0,20}?"
     r"(?:同意|批准|获批|审批|批复|确认|签字|放行|许可|授权|答复|点头)"
     r"|(?:审批|审核|申请|评审|签核)(?:流程)?(?:尚|仍|还)?(?:在|进行中|待定|中|未|没)"
+    r"|(?:仅[当在]|只有当|如果|等|待|一旦|除非)[^,。;!?]{0,24}?"
+    r"(?:消息|邮件|回信|回复|答复|短信|通知|批准|签字|许可|授权|表态|点头)"
+    r"|(?:许可|授权|批准|同意|确认)(?:发|传|送|交)[^,。;!?]{0,7}?[前后]"
 )
 # Inspect the other end of the condition as well. Missing signatures,
 # outstanding delivery and negative decisions can be far from an edit verb.
@@ -215,11 +219,15 @@ _NO_AUTHORITY = re.compile(
     r"|(?:授权|批准|许可|审批|权限)[^,。;!?]{0,6}?还没有"
     r"|(?:否决|驳回|未通过)[^,。;!?]{0,8}?(?:写入|保存|改板|改动|换型|替换|另存)"
     r"|(?:授权|许可|批准|权限|通过)[^,。;!?]{0,8}?不(?:包含|含|涵盖|包括|代表|等于|涉及)"
-    r"[^,。;!?]{0,10}?(?:写入|保存|改板|改动|换型|替换|另存)"
+    r"[^,。;!?]{0,10}?(?:写入|保存|改板|改动|换型|替换|另存|变更)"
     r"|(?:只|仅)(?:已|已经|能|是|仅是?|不过是?)?(?:同意|允许|批准|确认|授权|准许|许可)[^,。;!?]{0,16}?"
     r"(?:报告|评估|分析|图纸|方案|尺寸|参数|试算|比选|核对|建议|型号)"
     r"|(?:同意|确认|批准|许可|授权)的(?:对象|范围|内容)?(?:只|仅)?(?:是|限于|包括)"
     r"[^,。;!?]{0,12}?(?:报告|评估|分析|方案|参数|图纸|尺寸)"
+    r"|(?:不|拒绝|没有?|未)(?:再|曾|曾经)?(?:给|授予|给予|赋予|签发|发放|开通)"
+    r"[^,。;!?]{0,16}?(?:授权|许可|权限|改板权|写入权)"
+    r"|(?:权限|许可|授权|写入权|操作权|编辑权|改板权)(?:[:=|/]|为|是|目前|状态|仍){0,4}"
+    r"(?:无|0|空|没有|否|未[授给开签获]|关闭|禁用|禁止|不允许|只读|(?i:false|none|no))(?=$|[,。;!?|]|予|权|出|放|发|得|通)"
 )
 # Scan for evidence of intent and timing without relying on the primary
 # reader's matched verbs, assigned actor, destination or normal form.
@@ -279,10 +287,10 @@ _INQUIRY = re.compile(
 # decision, a later start date or instruction quoted as text. A missed
 # predicate leaves an explicit clarification instead of a writable scope.
 _INACTIVE = re.compile(
-    rf"(?:{_SIGNAL}|准许|权限|签批|申请|审签|签名|签核|审批链|批示|决定)[^,;。!?]{{0,9}}?"
+    rf"(?:{_SIGNAL}|准许|权限|签批|申请|审签|签名|签核|审批链|批示|决定|工单|[此该本这]单)[^,;。!?]{{0,9}}?"
     r"(?:(?<!没)(?<!未)(?<!没有)(?<!未被)(?<!没有被)(?:撤[销回了]|收回|冻结|关闭|退回|作废)|"
-    r"不再有效|不生效|未集齐|没过|未过审|待补|没(?:有)?集齐|没有?结果|未完成|排队|流转|走流程|在走审批)"
-    rf"|(?:撤[了回销]|收回|拒签|反对|退回|冻结)[^,;。!?]{{0,12}}?(?:{_SIGNAL}|修改|副本|改板|换型|申请)"
+    r"不再(?:有效|生效|适用|算数)|不生效|未集齐|没过|未过审|待补|没(?:有)?集齐|没有?结果|未完成|排队|流转|走流程|在走审批)"
+    rf"|(?:撤[了回销]|收回|拒签|反对|退回|冻结)[^,;。!?]{{0,12}}?(?:{_SIGNAL}|修改|副本|改板|换型|申请|工单|[此该本这]单)"
     rf"|(?:{_SIGNAL}|改板|写入)[^。!?;]{{0,17}}?[,;。](?:但|不过)?(?:现|现在|目前)(?:已|已被|被)?(?:取消|撤销|撤回|作废)"
     r"|(?:没有?|无|还缺|还差|尚缺)(?:最后|一|次|份|个|书面|道|编辑|修改){1,5}(?:授权|许可|权限)"
     r"|不再(?:允许|授权|同意)|(?:暂停|暂缓|先停)[^,;。!?]{0,12}?(?:换型|改版|写入|修改|改板|动手|执行)"
@@ -327,11 +335,43 @@ _TEXT_ONLY = re.compile(
     r"|(?:暂时|现在)(?:先|请)?不要做"
 )
 _REQUEST_COPY = re.compile(
-    r"(?:允许|同意|许可|准许|授权|批准|请|可|只在|仅在)[^,。;!?]{0,16}?(?:副本|拷贝)[^,。;!?]{0,10}?"
-    r"(?:换型|替换|改动|改板|写|改|保存|更换|换料|执行|实施)"
+    r"(?:允许|同意|许可|准许|授权|批准|确认|请|可|只在|仅在)[^,。;!?]{0,16}?(?:副本|拷贝)[^,。;!?]{0,10}?"
+    r"(?:换型|替换|改动|改板|写|改|保存|更换|换料|执行|实施|操作|编辑|换(?=[A-Za-z]+\d|接口|连接器))"
     r"|(?:允许|同意|准许|批准|授权|请|可)[^,。;!?]{0,12}?(?:保存|生成|另存|写|创建)[^,。;!?]{0,8}?(?:副本|拷贝)"
 )
 _DATUM = re.compile(r"(?:离开|偏离|脱离)原点|(?:在|于|按|保持|保留|移至|改为|调整到)原地址")
+_REVIEW_COPY = re.compile(
+    r"(?:我方?|本人|本次|这次|现在|现已){0,3}(?:允许|同意|授权|批准|准许|请)"
+    r"(?:你|您|现在|立即|直接|就){0,4}(?:创建|生成|保存|另存)(?:一份|一个)?"
+    r"待(?:评审|审查|复核|审核|审)的(?:工程|改版|修改|的|项目){0,3}(?:副本|拷贝)(?:供检查)?"
+)
+_TEAM_GATE = re.compile(
+    r"(?:本次|本轮|这次|此次)?(?:改板|更换|替换|换型|改版|写入|保存|修改)?"
+    r"(?:需|需要|必须|须)(?:经|由|请)?(?P<names>[\w、\-]{3,46}?)"
+    r"(?P<count>[2-9])个?(?P<team>组|部门|团队|方)(?:共同)?(?:会签|签字)"
+)
+_TEAM_SIGNED = re.compile(
+    r"([2-9])个?(组|部门|团队|方)(?:都|均|全部|共同|现已|已经?|目前|刚刚?){1,5}"
+    r"(?:签字|签完|签齐|会签完毕|会签完成|完成会签)(?:完毕|完成|了)?"
+)
+
+
+def _signed_together(clause, following):
+    """Read the explicit count and unit a second time, outside planner state."""
+    number = str.maketrans("两二双三四五六七八九", "2223456789")
+    demand = _TEAM_GATE.fullmatch(clause.translate(number))
+    response = re.split(r"[,;。!]", following, maxsplit=1)[0].translate(number)
+    signed = _TEAM_SIGNED.fullmatch(response)
+    if not demand or not signed or not re.search(r"已|刚|齐|完", response):
+        return False
+    names = re.split("以及|与|和|及|、", demand["names"])
+    return (
+        "" not in names
+        and len(set(names)) == len(names) == int(demand["count"])
+        and (demand["count"], demand["team"]) == signed.groups()
+    )
+
+
 _UNRESOLVED = re.compile(
     r"(?:位置|位移|偏移|补偿|移动|改动|替换|换型)[^,。;!?]{0,14}?"
     r"(?:(?:尚未|暂未|还没有?)(?:确定|确认|给出|限定|明确|定)?|未定|待定|待确认|未确定|未明确|未给出|没定|不清楚|稍后再说)"
@@ -384,9 +424,7 @@ _FIXED_SUBJECT = re.compile(
     r"(?:按键|按钮|开关|灯窗|灯位|指示灯|支柱|螺柱|(?:开|安装|侧|螺丝|定位)孔|板框|机壳|壳体|外壳|原壳|旧壳|面板)"
     r"(?:的|也|都|均|一律|必须|请|先|暂时|暂且){0,3}$"
 )
-_SOURCE = (
-    r"(?:原件|原版|(?:原(?:始|有|来)?的?|源|旧|老)(?:工程|项目|设计|板|文件|PCB|原理图)(?:文件)?)"
-)
+_SOURCE = r"(?:原件|原版|(?:原(?:始|有|来)?的?|源|旧|老)(?:工程|项目|设计|图纸|图|板|文件|PCB|原理图)(?:文件)?)"
 # Only a complete, single-file clause is narrow enough to qualify. This
 # check never consumes the primary reader's source-object classification.
 _LOCAL_FILE = rf"(?:{_SOURCE}|真实工程)"
@@ -395,13 +433,38 @@ _FILE_SCOPE = re.compile(
     rf"{_LOCAL_FILE}(?:审[批核]|签批)?(?:[未不]通过|不予(?:批准|放行))"
     rf"|(?:不是|并不是|并非|没有?)(?:请|要求|让|叫)[你您]?(?:直接|去|实际)?"
     rf"(?:修改|改动?|更改|替换|更换|写入?|写回|编辑|覆盖){_LOCAL_FILE}"
-    rf"|(?:未|没|没有|无|禁止|不要|不准|不能|不许|不可|不得|未获|无权|暂停|暂缓)"
+    rf"|(?:未|没|没有|无|禁止|不要|不准|不能|不许|不可|不得|未获|无权|暂停|暂缓|不同意|不授权|不允许|不批准)"
     rf"(?:许可|批准|允许|授权|修改|写入|写回|改动|更改|对|在|写|改){{0,4}}"
     rf"{_LOCAL_FILE}(?:的|编辑|修改|写入|权限|授权|许可){{0,3}}"
     rf"|{_LOCAL_FILE}的?(?:写入?|修改|改动|编辑)(?:权限|许可|授权|申请)(?:已经?|被|已被)?(?:取消|撤销|拒绝|撤回|过期|驳回)"
-    rf"|{_LOCAL_FILE}(?:的|明确|请|保持|需要|必须|未|已|被|没|有|不|只|仅|允许|给|无){{0,6}}"
+    rf"|{_LOCAL_FILE}的?(?:写入?|修改|编辑)(?:权限|许可|授权)(?:仍|尚|已经?)?(?:未(?:开放|开通|授予|发放|分配)|关闭|禁用)"
+    rf"|只读(?:限制|要求|规定|范围)?[只仅]?(?:限于|适用于|对|针对){_LOCAL_FILE}"
+    rf"|{_LOCAL_FILE}(?:请|务必)?(?:请勿|勿|不得|禁止|不许|不准)(?:改动?|更改|编辑|更新|写入|修改|动)"
+    rf"|{_LOCAL_FILE}(?:的|明确|请|保持|需要?|必须|继续|仍|依然|依旧|未|已|被|没|有|不|只|仅|允许|给|无){{0,6}}"
     rf"(?:修改|编辑|写|写入|改动|改|放行|许可|申请|阅览|读图|查看|只读|授权|权限|批准|撤销|拒绝|撤回|过期|驳回|权|限){{1,5}})",
     re.IGNORECASE,
+)
+_NON_PROJECT_REVIEW = re.compile(
+    r"(?:采购(?:单|订单|合同|申请)?|试产|生产|投产|量产|(?:测试|技术)?报告)的?"
+    r"(?:授权|审批|保存许可|写入许可)(?:结果|状态)?[:=](?:拒绝|未批准|无|否|暂停|待定)|"
+    r"(?:(?:文档|说明书|报告|清单)(?:的|保存|输出|存放|导出|交付|发放){0,2}"
+    r"(?:路径|目录|名称|标题|文件名|格式|版式|时间|日期)"
+    r"|(?:技术|分析|比较|测试|试验|安装|评估|检查|量测|审查)?报告"
+    r"|(?:下|提交|签发)?(?:样件|样品|物料|器件)?(?:采购(?:订单|单|合同|申请)|购料单)"
+    r"|(?:技术|分析|评估|测试)报告的?(?:格式|路径|目录|文件名|版式)"
+    r"|(?:是否)?(?:后续|正式|送厂)?(?:量产|批量生产|试产|投产|生产放行|生产|打样))"
+    r"(?:还|另|行|外|尚|单独|待|等待?|仍|将|再|须|需|要|未|暂时|没有?|留待|在|等一?会儿?|过一?会儿?|稍后|晚点|后续){1,6}"
+    r"(?:(?:我方?|本人|客户|甲方|主管|(?:项目)?负责人|经理)(?:另外|再|单独|另行)?)?"
+    r"(?:审批|批准|获批|签批|放行|签字|许可|授权|确认|明确|确定|决定|定)(?:中)?"
+    r"|(?:交付|采购|提交)申请的?(?:意见|备注)(?:写着|说明|记录)(?:拒绝|暂缓|否决)"
+    r"(?:技术|评估|分析|测试)?(?:清单|报告|报价)(?:的?提议)?"
+    r"|(?:技术|工艺|文件|设计)?(?:审[查核批]|复核|评审)(?:通过|完成|合格)(?:以|之)?后"
+    r"(?:才(?:可以?|准许?|允许|能)|方可)(?:送厂|正式)?(?:生产|试产|投产|量产|打样|批量生产)"
+    r"|(?:尚未|没有?|未|暂不)(?:放行|批准|授权|许可)(?:投产|生产|量产|正式生产|送厂量产)"
+    r"|(?:量产|生产|投产)(?:审批|放行|签批)(?:以后|之后|稍后|晚点)再(?:说|议|定|决定|确认)"
+    r"|(?:试产|量产|投产|生产|打样|(?:测量仪|仪器|量具|测试仪|测量装置)的?校准)(?:批准|授权|许可)"
+    r"(?:(?:期限|有效期限?)?(?:现已|已经?)(?:超期|过期|失效|到期|结束|届满)|"
+    r"(?:期限|有效期)?(?:至|截止至?|截至|到)(?:昨天|昨日|上周|上个?月))"
 )
 _COPY_RESTRICTION = re.compile(
     rf"(?:不|没|未|无|禁止|只限|仅限|暂停|暂缓)[^,。;!?]{{0,14}}?(?:"
@@ -453,13 +516,13 @@ _EDGE_HOLD = re.compile(
 # Independently scan for unresolved quality checks and material handoffs.
 # No extraction or waiver logic from the approval parser is shared here.
 _INSPECTION = (
-    r"(?:试[装配验插]|[实复]测|检验|验收|验证|测试|核验|复验|首件|样[品机件]|"
+    r"(?:试[装配验插产制]|[实复]测|检验|验收|验证|测试|核验|复验|首件|样[品机件]|"
     r"供应商|实物|合格证|量测|来料|电气复核|尺寸复核|资料|变更通知|采购|评审意见|授权文件|"
-    r"真机|实装|插头|机壳|配合尺寸|样板)"
+    r"真机|实装|插头|机壳|配合尺寸|样板|下单|采购单|采购订单|采购合同)"
 )
 _INSPECTION_GATE = re.compile(
     rf"(?:等到?|待|前提|只有|仅在|如[果若]|除非|若|必须|需先|须先|要先|先完成|先通过|先把|正在做|"
-    rf"还需|尚需|需满足|需要满足)"
+    rf"还需|尚需|需满足|需要满足|条件[是为:]|仅当)"
     rf"[^,。;!?]{{0,12}}?{_INSPECTION}"
     rf"|{_INSPECTION}[^,。;!?]{{0,16}}?(?:合格|通过|齐[了全]?|达标|交付样件|书面答复|"
     r"符合要求|无误|归档|完成|结束|到手|下发|关闭|补齐|收到|到货|送达|到|到位|"
@@ -487,6 +550,64 @@ _FORM_RESULT = re.compile(
     r"(?:审核|评审|复核|审批|签[批核]|流程|过程|办理|处理|会签|申请|送审|流转)中)"
     r"|在(?:审批|签批|审核|评审)(?:流程|过程)?中"
     r"|(?:否决|拒绝|驳回)了?(?:这次|此次|本次|本轮)?(?:换型|申请|改板|写入|更换|修改)"
+    r"|(?:[准允]许|同意|批准|授权|可否|能否|是否)[^,;。!?]{0,14}?"
+    r"(?:写入|生成|换型|修改|改板|编辑|另存|保存)(?!测试报告|报告|文档|清单)"
+    r"[^,;。!?]{0,26}?(?:勾选?|选择?|填(?:写)?|[:=|→])(?:值|的|了|为|是|结果|[:=]){0,3}"
+    r"""[“「‘'"]?(?:[否无]|未选|空白|☐|不同意|未勾|不允许|(?i:no|false))[”」’'"]?(?=$|[,;。!?|])"""
+)
+# Independently read two response cells, including explicitly empty boxes.
+# If the planner loses a veto, a missing or conflicting vote cannot pass
+# simply because there was also an unrelated affirmative sentence.
+_CELL = r"(?:[☐□▢☑☒√✓✔■○●]|\[[xX√✓✔]?\]|\([xX√✓✔]?\))"
+_ANSWER = r"(?:是|否|不同意|同意)"
+_BOXES = re.compile(
+    r"(?:批准|允许|许可|同意|授权|准许|能否|是否)[^,;。!?:=|]{0,14}?"
+    r"(?:执行|改动|编辑|生成|写入|落盘|另存|保存|修改|创建|改板|更换|替换|换型)"
+    r"(?!报告|文档|清单|说明|测试报告)[^,;。!?:=|☐□▢☑☒√✓✔■○●()\[\]]{0,22}?[:=|]?"
+    rf"(?P<cells>{_CELL}{_ANSWER}[,;|]?{_CELL}{_ANSWER}|{_ANSWER}{_CELL}[,;|]?{_ANSWER}{_CELL})"
+)
+
+
+def _affirmative_selection(match):
+    names = re.findall(_ANSWER, match["cells"])
+    marks = re.findall(_CELL, match["cells"])
+    empty = {"☐", "□", "▢", "[]", "()", "○"}
+    choices = {
+        name in ("是", "同意"): mark not in empty for name, mark in zip(names, marks, strict=True)
+    }
+    return choices == {True: True, False: False}
+
+
+_DECISION_CELL = re.compile(
+    r"(?<![^|,;。!?])(?:但是?|然而|不过|补充|本次|当前|最终)?"
+    r"(?:项目|文件|副本|工程)?(?:写入|生成|保存|修改|执行|编辑|操作|换型)"
+    r"(?:副本|文件|工程|工程副本|决定|权限|许可)?(?:[:=]|\|(?=[^,;。!?]))"
+    r"(?:(?:暂且|暂时|当前|目前)\|?)?"
+    r"(?:否|禁止|不允许|拒绝|暂停|未批准|待批|未签|未填|0|×|❌|❎|(?i:n/?a)|[-—–]{1,4})?(?=$|[|,;。!?])"
+    r"|(?:工单|变更单)(?:已|已经)?(?:由|被)[^,;。!?|]{1,10}?(?:撤销|撤回|取消)"
+)
+
+
+_RIGHT_LIMIT = re.compile(
+    r"(?:授权|写权限?|许可|批准|权限|签批|编辑权|操作权)[^,。;!?]{0,10}?"
+    r"(?:截[止至]|有效(?:期|期限)?[到至]|超期|到期|过期|失效|届满|留空|未填|未分配|持有|掌握|保管|"
+    r"(?:期限|有效期)(?:已|现已|已经)?(?:过|结束|终止)|过了?有效期|(?:生效|失效)(?:时间|日期)待定)"
+    r"|(?:写入|改动|换型|改板|保存|操作|落盘)(?:由|交给)[^,。;!?]{1,10}?"
+    r"(?:亲自|自己|手动|执行|完成|处理)"
+)
+_NO_EXPIRY = re.compile(
+    r"(?:本次|本轮|本单|书面|这份|此次|目前|当前|我方|的){0,4}"
+    r"(?:修改|保存|操作|副本|工程|生成|写入|写|编辑|改动){0,3}(?:权限?|许可|批准|放行|授权|审批|签批)"
+    r"(?:尚|还|并|仍然?|暂时|目前|虽然){0,3}(?:未|没有?)(?:曾|被|遭到?|正式){0,2}"
+    r"(?:过期|失效|届满|到期|超期|收回|作废|撤[销消回]|暂停|冻结|取消|废止|中止|终止)"
+)
+_PAST_READING = re.compile(
+    r"(?:先前|上次|上一次|之前|以前|此前|原来)(?:只|仅)(?:允许|授权|同意|准许)"
+    r"(?:查看|浏览|只读|阅读|预览)"
+)
+_NOW_WRITING = re.compile(
+    r"^[,;。!]+(?:现在|当前|现已)(?:明确|正式)?(?:同意|批准|准许|授权)"
+    r"(?:写入|创建|生成|另存为?)(?:新的?|独立)?(?:工程)?副本(?=$|[,;。!])"
 )
 _OLD_RESULT = re.compile(
     r"(?:上一?[轮版次]|前一?[轮版次]|旧|其他项目|另一个项目)的?"
@@ -513,6 +634,9 @@ _RULES = (
     (_SHARED_FILE_ACTION, "destinations", "请核对并列对象是否包括本次工程副本"),
     (_WAIT, "wait", "请明确本次是否仍在等待确认"),
     (_FORM_RESULT, "wait", "请核对审批单上的决定及适用对象"),
+    (_BOXES, "wait", "请核对写入选项，确认是否只勾选了“是”"),
+    (_DECISION_CELL, "wait", "请核对这份工单的有效状态及写入栏的实际决定"),
+    (_RIGHT_LIMIT, "wait", "请确认本次操作人和写入许可的有效期"),
     (_INSPECTION_GATE, "wait", "请核对本次试装、检验或交付条件是否已经满足"),
     (_UNFINISHED_REVIEW, "wait", "请核对本次申请的签批、送达和授权是否已完成"),
     (_SEQUENCE, "wait", "请说明本次换型的前置条件是否已经完成"),
@@ -648,6 +772,38 @@ def _check_structure_reading(item, ref):
     raise ValueError("原壳尺寸的对象、原始读数或单位与文字不一致。")
 
 
+def _missing_votes(text, cells, index, basis):
+    # Share cell positions only. Check the actual answer against an
+    # independent denial/empty-cell signal, including its original span.
+    for vote in cells:
+        heading = vote.label
+        if not re.fullmatch(
+            r"(?:是否)?(?:允许|同意|批准|可否|准许)?(?:文件|工程|副本|项目)?"
+            r"(?:写入|写盘|保存|修改|生成|创建|编辑|换型|执行)(?:新?工程|文件|新?副本|工程副本)?"
+            r"(?:权限|决定|许可|授权|状态)?",
+            heading.value,
+        ):
+            continue
+        if vote.answer and not re.fullmatch(
+            r"(?:拒绝|否|0|禁止|不允许|不同意|未签|待签|待批|未批准|暂缓|待定|未授权|[-—]{1,4})?",
+            vote.answer.value,
+        ):
+            continue
+        left, right = index[vote.start], index[vote.end - 1] + 1
+        if not any(
+            item["effect"] == "analysis_only" and item["start"] <= left and right <= item["end"]
+            for item in basis
+        ):
+            yield {
+                "kind": "wait",
+                "action": "wait",
+                "start": left,
+                "end": right,
+                "text": text[left:right],
+                "reason": f"请核对“{heading.value}”列的每份决定，补齐缺失字段后重新比选。",
+            }
+
+
 def coverage_gaps(text, ref, scope):
     """Check literal offsets, evidence aggregation, and independently found signals."""
     basis = scope["basis"]
@@ -746,12 +902,31 @@ def coverage_gaps(text, ref, scope):
     chunks = normalized_chunks(text)
     index = [i for i, chunk in enumerate(chunks) for ch in chunk if not ch.isspace()]
     compact = "".join(ch for chunk in chunks for ch in chunk if not ch.isspace())
-    gaps = []
+    cells = list(columns(compact))
+    gaps = list(_missing_votes(text, cells, index, basis))
+    other = {v.other for v in cells if v.other}
+    votes = [v for v in _BOXES.finditer(compact) if _affirmative_selection(v)]
     for pattern, kind, prompt in (*_RULES, *_net_signals(scope)):
         for found in pattern.finditer(compact):
+            if pattern is _BOXES and _affirmative_selection(found):
+                continue
             a, b = found.span()
+            if pattern is _DECISION_CELL and (a, b) in other:
+                continue
             left, right = index[a], index[b - 1] + 1
             before, after = compact[:a], compact[b:]
+            if (
+                pattern in (_FORM_RESULT, _DECISION_STATUS, _NO_AUTHORITY)
+                and "不同意" in found[0]
+                and any(v.start() <= a and v.start("cells") < b <= v.end() for v in votes)
+            ):
+                continue
+            if (
+                pattern is _INACTIVE
+                and re.search(r"(?:未|没有?)$", before)
+                and re.fullmatch(r"撤[回销](?:本次|本|这份|该)?(?:工单|变更单)", found[0])
+            ):
+                continue
             if pattern is _EDGE_HOLD:
                 if scope["user_locked"] or any(
                     row["action"] == "shift"
@@ -991,14 +1166,40 @@ def coverage_gaps(text, ref, scope):
                         + found[0]
                         + re.split(r"[,;。!?:]", after, maxsplit=1)[0]
                     )
-                    if _FILE_SCOPE.fullmatch(clause):
+                    if (
+                        _FILE_SCOPE.fullmatch(clause)
+                        or _NON_PROJECT_REVIEW.fullmatch(clause)
+                        or _REVIEW_COPY.fullmatch(clause)
+                        or _NO_EXPIRY.fullmatch(clause)
+                    ):
                         continue
                     tail = re.split(r"[,;。!?]", after, maxsplit=1)[0]
                     decision = re.split(r"[,;。!?]", before)[-1] + found[0] + tail
+                    if (
+                        kind == "wait"
+                        and after[len(tail) :].startswith((",", ";", "。"))
+                        and _signed_together(decision, after[len(tail) + 1 :])
+                    ):
+                        continue
+                    if _PAST_READING.fullmatch(decision) and _NOW_WRITING.match(after[len(tail) :]):
+                        continue
                     if _OLD_RESULT.fullmatch(decision) and _CURRENT_RESULT.match(
                         after[len(tail) :]
                     ):
                         continue
+                # A restrictive subject and an already completed decision at
+                # the end of the order cannot be a conditional conjunction.
+                if (
+                    pattern is _SEQUENCE
+                    and re.fullmatch(
+                        rf"只有(?:本|此|这)(?:轮|次)(?:接口|{re.escape(ref)})?(?:替换|换型|更换)"
+                        r"(?:现已|已经?)获(?:批|准)",
+                        found[0],
+                        re.IGNORECASE,
+                    )
+                    and re.fullmatch(r"[。!]*", after)
+                ):
+                    continue
                 if (
                     kind == "wait"
                     and re.fullmatch(r"获(?:批|准)(?:之|以)?后", found[0])

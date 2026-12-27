@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from .passives import passive_issues
 from .pin_identity import pin_errors, pin_number
 from .units import normalize_angle_deg, rotated_size
 
@@ -250,7 +251,10 @@ class CircuitDesign(Model):
         ]
 
     def validate_integrity(self) -> list[str]:
-        errors: list[str] = []
+        errors = [message for _, message in passive_issues(self.components)]
+        # A valid component.value can mask a conflicting declaration on
+        # the other drawing or in an active library record.
+        errors.extend(getattr(getattr(self, "_eprj3_source", None), "nominal_errors", ()))
         refs = Counter(c.designator for c in self.components)
         if not refs:
             errors.append("Empty board: componentCount must be > 0")

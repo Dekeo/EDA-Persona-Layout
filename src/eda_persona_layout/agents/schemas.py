@@ -5,6 +5,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from ..core.change_plan import ChangePlan, PlanCheckReport
 from ..core.models import CircuitDesign, Model
+from ..core.passives import passive_issues
 from ..core.pin_identity import check_model_pins
 from ..critic.critic import CriticReport
 from ..persona.profile import StyleProfile
@@ -35,14 +36,18 @@ class ArchitecturePlan(CircuitDesign):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_logical_pins(cls, value):
+    def validate_model_parts(cls, value):
         if isinstance(value, dict) and isinstance(value.get("components"), list):
             check_model_pins(value["components"])
+            if errors := [msg for _, msg in passive_issues(value["components"])]:
+                raise ValueError(" / ".join(errors))
         return value
 
     def to_design(self) -> CircuitDesign:
         data = self.model_dump()
         check_model_pins(data["components"])
+        if errors := [msg for _, msg in passive_issues(data["components"])]:
+            raise ValueError(" / ".join(errors))
         return CircuitDesign.model_validate(data)
 
 

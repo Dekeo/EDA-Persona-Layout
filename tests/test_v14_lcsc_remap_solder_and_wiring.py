@@ -143,6 +143,11 @@ def test_charger_ep_and_swapped_function_numbers():
             )
         ],
     )
+    # A candidate's exposed pad does not supply the missing circuit instruction.
+    assert select_candidate(c, [row], "project", "project-library") is None
+    assert all(p.number != "9" for p in c.pins)
+    c.pins.append(PinDef(number="9", name="EP", net="GND"))
+    netlist(d)
     hit = select_candidate(c, [row], "project", "project-library")
     assert hit.pin_remap["2"] == "3" and hit.pin_remap["3"] == "2"
     apply_pin_remaps(d, {"U1": hit})

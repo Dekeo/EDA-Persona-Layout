@@ -1,0 +1,42 @@
+#approval-evidence {
+  color:#173542; font-size:13px; line-height:1.55; text-align:left;
+  min-width:0; max-width:100%; margin:10px 0; padding:0 12px;
+  border:1px solid #c6d9d9; border-radius:8px; background:#f8fbfb;
+  overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+}
+#approval-evidence summary {
+  display:list-item; cursor:pointer; padding:10px 0; color:#075e5a;
+  background:transparent; font-weight:650; line-height:1.6;
+}
+#approval-evidence summary span {
+  display:inline-block; padding:1px 8px; margin-left:10px; font-size:12px;
+  border-radius:5px; color:#385965; background:#e5edef;
+}
+#approval-evidence[data-state=held] summary span {color:#8c4205; background:#ffeacc}
+#approval-evidence p {font-size:12px; margin:0 0 8px; color:#4a6269; line-height:1.55}
+#approval-evidence .ae-list {
+  display:grid; gap:6px; grid-template-columns:repeat(auto-fit,minmax(min(206px,100%),1fr));
+  max-height:20em; overflow:auto; padding:3px;
+}
+#approval-evidence button {
+  min-width:0; display:flex; align-items:flex-start; flex-direction:column;
+  gap:3px; padding:8px 10px; min-height:48px; font:inherit; cursor:pointer;
+  white-space:pre-wrap; text-align:left; color:#173542; background:white;
+  border:1px solid #ccdcdc; border-radius:6px; box-shadow:none;
+}
+#approval-evidence button span, #approval-evidence strong {max-width:100%; overflow-wrap:anywhere}
+#approval-evidence button small {display:inline; font:inherit; color:#49646b}
+#approval-evidence strong {color:#12625e; font-size:12px; font-weight:650}
+#approval-evidence .ae-hold strong {color:#8c4205}
+#approval-evidence button:hover {background:#edf5f5}
+#approval-evidence button[aria-pressed=true] {border-color:#08716e; background:#e3f4f1}
+#approval-evidence :focus-visible {outline:2px solid #196c98; outline-offset:1px}
+#approval-evidence .ae-position {margin:9px 0 4px; font-size:12px; color:#435e6a}
+#approval-evidence .ae-original {
+  position:relative; max-height:11em; overflow:auto; background:white; padding:9px 12px;
+  border-left:3px solid #50988f; line-height:1.85; white-space:pre-wrap; margin-bottom:12px;
+}
+#approval-evidence mark {background:#ffe19e; color:#382800; padding:1px 0}
+#approval-evidence .ae-answer {
+  font-weight:700; outline:1px solid currentColor; outline-offset:1px;
+}

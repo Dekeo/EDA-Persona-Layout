@@ -13,6 +13,9 @@ from ..placement.autorouter import Pad
 from ..placement.copper_clearance import edge_distance
 from .board_shape import copper_text, corner_radius, mechanical_pads, require_unique_records
 from .eprj3 import _compound_id, _parts
+from .generated_links import GeneratedLink, generated_links
+from .record_defaults import check_fixture_pad_values
+from .teaching_footprints import TEACHING_KEY, check_teaching_fixture, teaching_instances
 
 
 @dataclass(frozen=True)
@@ -127,11 +130,106 @@ def _bore(ref, row, offset):
     return diameter
 
 
+def _bindings(pcb, refs, strict, teaching):
+    """Retain the native land ID *and* assigned net, including secondary lands."""
+    bindings = {}
+    declarations = set()
+    if strict:
+        for uid, _ in pcb.active("NET"):
+            key = _compound_id(uid)
+            if (
+                len(key) != 2
+                or key[0] != "NET"
+                or not isinstance(key[1], str)
+                or key[1] in declarations
+            ):
+                raise ValueError(f"生成板的 NET 标识不完整或重复 {uid}")
+            declarations.add(key[1])
+    for uid, body in pcb.active("PAD_NET"):
+        fields = _compound_id(uid)
+        net = body.get("padNet")
+        if strict and (
+            len(fields) != 4
+            or fields[0] != "PAD_NET"
+            or not all(isinstance(v, str) and v.strip() == v and v for v in fields[1:])
+            or not isinstance(net, str)
+            or net not in declarations
+            or body.get("partitionId") is not None
+            or type(body.get("padLen")) not in (int, float)
+            or not isfinite(body["padLen"])
+        ):
+            raise ValueError(f"生成板的 PAD_NET 标识、网络声明、长度或分区无效 {uid}")
+        if len(fields) < 4 or not fields[3] or (not strict and not net):
+            continue
+        key = fields[1], str(fields[2])
+        if strict:
+            if fields[1] not in refs:
+                raise ValueError(f"PAD_NET 引用了未知器件 {uid}")
+            if key in bindings:
+                raise ValueError(f"{refs[key[0]]}.{key[1]} PAD_NET 绑定重复")
+            if refs[key[0]] in teaching:
+                check_fixture_pad_values(body, f"{refs[key[0]]}.{key[1]}", binding=True)
+        bindings[key] = (str(fields[3]), net or None, body.get("attrsMap"))
+    return bindings
+
+
+def _check_teaching_footprint(ref, spec, fp, canvases, offset):
+    meta = list(fp.active("META"))
+    if len(meta) != 1 or meta[0][1].get("description") != spec.description:
+        raise ValueError(f"{ref} 教学封装版本或定义摘要不一致")
+    if (
+        len(canvases) != 1
+        or any(_number(canvases[0][1], key) != 0 for key in ("originX", "originY"))
+        or any(offset)
+    ):
+        raise ValueError(f"{ref} 教学封装的局部原点与定义不一致")
+    expected = {p.number: p for p in spec.pads}
+    for _, row in fp.active("PAD"):
+        number = row.get("num")
+        if not isinstance(number, str) or (pad := expected.pop(number, None)) is None:
+            raise ValueError(f"{ref}.{number} 教学封装存在未知或重复焊盘")
+        check_fixture_pad_values(row, f"{ref}.{number}", binding=False)
+        default = row.get("defaultPad")
+        hole = pad.kind == "hole"
+        if (
+            type(row.get("layerId")) is not int
+            or row.get("layerId") != pad.layer
+            or row.get("plated") is not pad.plated
+            or row.get("padType") != "NORMAL"
+            or row.get("netName") != ""
+            or row.get("unusedInnerLayers", []) != []
+            or row.get("refs", []) != []
+            or "hole" not in row
+            or (not hole and row["hole"] is not None)
+            or any(
+                type(row.get(k)) not in (int, float) or row[k] != 0
+                for k in ("padAngle", "relativeAngle", "padOffsetX", "padOffsetY")
+            )
+            or not isinstance(default, dict)
+            or default.get("padType") != pad.shape
+            or row.get("specialPad") != []
+        ):
+            raise ValueError(f"{ref}.{number} 层、角度、接网、孔或形状与教学定义不一致")
+        for data, key, value in (
+            (row, "centerX", pad.x),
+            (row, "centerY", pad.y),
+            (default, "width", pad.width),
+            (default, "height", pad.height),
+        ):
+            if not isclose(pcb_mil_to_mm(_number(data, key)), value, abs_tol=1e-7):
+                raise ValueError(f"{ref}.{number} 焊盘 {key} 与教学定义不一致")
+        if hole and not isclose(_round_hole(ref, row), pad.drill, abs_tol=1e-7):
+            raise ValueError(f"{ref} 钻孔孔径与教学定义不一致")
+    if expected:
+        raise ValueError(f"{ref} 教学封装缺少实体焊盘 " + "、".join(sorted(expected)))
+
+
 @dataclass(frozen=True)
 class Footprints:
     pads: tuple[Land, ...]
     holes: tuple[tuple[str, float], ...] = ()
     corner_radius_mm: float = 0
+    links: tuple[GeneratedLink, ...] = ()
 
     def __call__(self, design):
         parts = {c.designator: c for c in design.components}
@@ -141,6 +239,8 @@ class Footprints:
     def read(cls, design, *, require_bindings=False):
         source = design._eprj3_source
         pcb = source.main("PCB")
+        teaching = teaching_instances(design)
+        strict = require_bindings or bool(teaching)
         radius = corner_radius(pcb)
         library = {}
         for block in source.docs["PCB"]:
@@ -166,24 +266,12 @@ class Footprints:
                 raise ValueError(f"{ref} 无法对应固定安装孔")
             x, y = (_number(pad, key) for key in ("centerX", "centerY"))
             holes.append((ref, _bore(ref, pad, (x, y))))
-        bindings = {}
-        for uid, body in pcb.active("PAD_NET"):
-            fields = _compound_id(uid)
-            if (
-                require_bindings
-                and body.get("padNet")
-                and (
-                    len(fields) != 4
-                    or fields[0] != "PAD_NET"
-                    or not isinstance(fields[3], str)
-                    or not fields[3].strip()
-                )
-            ):
-                raise ValueError(f"生成板缺少 PAD_NET 实体焊盘标识 {uid}")
-            if body.get("padNet") and len(fields) >= 4 and fields[3]:
-                bindings[fields[1], str(fields[2])] = str(fields[3])
+        parts = list(_parts(pcb))
+        refs = {uid: attrs.get("Designator") for uid, _, attrs in parts}
+        bindings = _bindings(pcb, refs, strict, teaching)
         offsets = source.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
-        for component_id, body, attrs in _parts(pcb):
+        native = source.index.get("metadata", {}).get("nativeParts", {})
+        for component_id, body, attrs in parts:
             ref = attrs.get("Designator")
             part = design.get_component(ref)
             if part is None:
@@ -201,6 +289,11 @@ class Footprints:
             canvases = list(fp.active("CANVAS"))
             if len(canvases) > 1 or any(c.get("unit") != "mil" for _, c in canvases):
                 raise ValueError(f"{ref} 封装单位不是 mil")
+            spec = teaching.get(ref)
+            if spec:
+                if ref in native:
+                    raise ValueError(f"{ref} 原生器件不能用教学封装证明")
+                _check_teaching_footprint(ref, spec, fp, canvases, offsets.get(ref, (0, 0)))
             if next(fp.active("VIA"), None) is not None:
                 raise ValueError(f"{ref} 封装含独立过孔，需原生复核")
             if copper_text(fp) or any(
@@ -212,9 +305,25 @@ class Footprints:
             rows = []
             for pad_id, row in fp.active("PAD"):
                 number = str(row.get("num", ""))
-                tied = bindings.get((component_id, number))
-                if tied and tied != pad_id:
+                tied = bindings.pop((component_id, number), None)
+                if tied and tied[0] != pad_id:
                     raise ValueError(f"{ref}.{number} PAD_NET 引用的焊盘编号与实际封装不符")
+                if spec and (
+                    not tied
+                    or not isinstance(tied[2], dict)
+                    or tied[2].get(TEACHING_KEY) != spec.assignment(number)
+                ):
+                    raise ValueError(f"{ref}.{number} PAD_NET 缺少教学版端子对照或角色与定义不符")
+                if strict:
+                    if row.get("netName"):
+                        raise ValueError(f"{ref}.{number} 库焊盘不应预接网络 {row['netName']}")
+                    logical = spec.pad(number).pin if spec else number
+                    expected = nets[ref].get(logical)
+                    actual = tied[1] if tied else None
+                    if actual != expected:
+                        raise ValueError(
+                            f"{ref}.{number} PAD_NET 需要 {expected or '未连接'}，实际 {actual or '未连接'}"
+                        )
                 rows.append(row)
             if not rows:
                 raise ValueError(f"{ref} 缺少有效焊盘")
@@ -231,14 +340,18 @@ class Footprints:
             numbers = set()
             for row in rows:
                 number = str(row.get("num", ""))
-                if number in numbers and number in nets[ref]:
+                if number in numbers and (strict or number in nets[ref]):
                     raise ValueError(f"{ref}.{number} 有多个焊盘，需逐个复核")
                 numbers.add(number)
+                logical = spec.pad(number).pin if spec else number
                 land_list.append(
-                    _land(ref, row, offsets.get(ref, (0, 0)), nets[ref].get(number), design.dfm)
+                    _land(ref, row, offsets.get(ref, (0, 0)), nets[ref].get(logical), design.dfm)
                 )
             if missing := nets[ref].keys() - numbers:
                 raise ValueError(f"{ref} 封装缺少网表焊盘 " + "、".join(sorted(missing)))
+        if strict and bindings:
+            uid, number = next(iter(bindings))
+            raise ValueError(f"{refs[uid]}.{number} PAD_NET 没有对应实体焊盘")
         by_ref = {p.ref for p in land_list}
         if (
             missing := {c.designator for c in design.components if c.role != "mounting_hole"}
@@ -257,16 +370,19 @@ class Footprints:
                 > max(part.width_mm / 2, part.footprint_depth_mm / 2, part.keepout_radius_mm) + 1e-6
             ):
                 raise ValueError(f"{ref} 钻孔直径超过安装禁区，请复核机械孔实测值")
-        return cls(tuple(land_list), tuple(holes), radius)
+        links = generated_links(design) if strict else ()
+        return cls(tuple(land_list), tuple(holes), radius, links)
 
     def check_generated_kit(self, design):
         """Compare the specific offline kit to its saved lands, including unconnected pads.
 
-        These one-to-one surface-mount parts are not a general rule for imported libraries.
+        The generated kit and teaching definitions have unique physical numbers.
+        Imported libraries may use different numbering conventions.
         """
         from .library_synth import _pad_geometry, offline_routing_pads
 
-        desired = {(p.ref, p.number): p for p in offline_routing_pads(design)}
+        check_teaching_fixture(design)
+        desired = {(p.ref, p.number): p for p in offline_routing_pads(design, include_drills=True)}
         actual = self(design)
         if len(actual) != len(desired):
             raise ValueError("保存的焊盘数与生成方案不一致")

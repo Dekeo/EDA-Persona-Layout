@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from copy import deepcopy
 
-from ..core.passives import passive_kind, passive_value
+from ..core.passives import passive_kind, passive_value, validate_passive_value
 from ..core.pin_identity import check_model_pins, pin_number
 
 _ROLES = {
@@ -107,9 +107,11 @@ def _normalize_part(part):
     if "designator" in part:
         part["designator"] = _ref(part["designator"])
     role = str(part.get("role", "other")).strip().lower()
-    if not str(part.get("value") or "").strip():
-        ref, name = str(part.get("designator", "")), str(part.get("name", ""))
+    ref, name = str(part.get("designator", "")), str(part.get("name", ""))
+    if part.get("value", "") == "":
         part["value"] = passive_value(passive_kind(ref, name, role), name)
+    if part["value"] != "":
+        validate_passive_value(ref, name, role, part["value"])
     role = part["role"] = _ROLES.get(role, role)
     if "polarity" in part:
         part["polarity"] = _normalize_polarity(part["polarity"], part.get("pins"))

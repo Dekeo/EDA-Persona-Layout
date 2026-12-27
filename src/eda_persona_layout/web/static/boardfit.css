@@ -1,5 +1,6 @@
 @import "./dimensions.css";
 @import "./b3.css";
+@import "./approval_evidence.css";
 * { box-sizing:border-box }
 :root {
   --ink:#173542; --sub:#536b76; --edge:#d6e1e5; --soft:#f1f6f7;
@@ -111,7 +112,7 @@ summary::marker { color:var(--teal) }
 #bf-edit .hint { margin:0 }
 .coords { flex-wrap:wrap; gap:9px; margin-top:12px }
 .coords label { margin:0 }
-.coords input:not([type=checkbox]) { width:84px }
+.coords input:not([type=checkbox]) { width:96px; font-variant-numeric:tabular-nums; }
 #bf-grouplabel { margin-left:auto }
 #bf-input,#bf-output { flex:1; overflow:auto; scrollbar-width:thin }
 #bf-model { width:auto; max-width:155px; font-size:12px; padding:4px 6px }
@@ -214,7 +215,7 @@ summary::marker { color:var(--teal) }
   .canvas { margin:10px }
   #bf-grouplabel { margin:0 }
   .tools button { padding:5px 8px }
-  .coords input:not([type=checkbox]) { width:75px }
+  .coords input:not([type=checkbox]) { width:88px; padding-inline:6px; }
   .coords button { padding:7px }
 }
 @media (max-width:940px) {
@@ -243,4 +244,7 @@ summary::marker { color:var(--teal) }
   .plan,#bf-input,#bf-output { max-height:none; position:static; overflow:visible }
   .actions { position:sticky; bottom:0 }
   .readout { flex-wrap:wrap }
+  .coords input[type=number] { width:94px; appearance:textfield; }
+  .coords input[type=number]::-webkit-inner-spin-button,
+  .coords input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0; }
 }

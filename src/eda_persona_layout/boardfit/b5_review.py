@@ -1,8 +1,10 @@
 """Read-only comparison cards and explicit consent for a single synthetic trial."""
 
 import re
+import weakref
 from collections import Counter
 from math import hypot
+from uuid import uuid4
 
 from ..core.revision_meta import digest
 from .b5_authorization import comparison_choice
@@ -18,6 +20,22 @@ from .store import StalePlan
 STATUS = {"eligible": "可在副本试改", "review": "证据不足", "blocked": "明确冲突"}
 ORDER = ["硬约束", "无关网络改动数", "移动器件数", "位移 mm", "线长 mm", "过孔数"]
 CANDIDATES = tuple(k for k in DRAWINGS if k != "original")
+
+
+class _Catalogue(dict):
+    """Keep deterministic evidence separate from its in-memory comparison.
+
+    Saved JSON remains a reproducible report. It does not carry the permission
+    to request a write preview, even if its public digest is reproduced.
+    """
+
+    def __init__(self, report, issuer):
+        super().__init__(report)
+        self.issuer = weakref.ref(issuer)
+        self._revision = uuid4().hex
+
+    def binding(self):
+        return digest([self._revision, self.get("review_digest")])
 
 
 def fixture_pair(key):
@@ -159,7 +177,7 @@ def describe_scope(draft, scope, text, ref):
         "intent": scope["intent"],
         "locked": scope["user_locked"] or scope["file_locked"],
         "preview_only": scope["preview_only"],
-        "approval": approval_record(text, scope),
+        "approval": approval_record(text, scope, include_context=True),
         "clarifications": scope["clarifications"],
         "basis": scope["basis"],
         "coverage_gaps": scope["coverage_gaps"],
@@ -185,12 +203,13 @@ def rank_fixture(
     use_model=False,
     comparison_id=None,
     update=None,
+    _ticket=None,
 ):
     """Never remember an approval, allocate an ID, or write candidate files while ranking."""
     from .b5_intake import InspectionSheet, example_sheet
 
     ref = "J1"
-    ticket = studio.begin_comparison(draft, session_bound=comparison_id is not None)
+    ticket = _ticket if _ticket is not None else studio.begin_comparison(draft, session_bound=True)
     studio._guard(draft)
     scope = _scope(draft, ref, text, locked, protected, anchored=True)
     scope_card = describe_scope(draft, scope, text, ref)
@@ -278,8 +297,12 @@ def rank_fixture(
     if change:
         frozen["amendment"] = change
     reviewed = digest(frozen)
+    report = {**frozen, "review_digest": reviewed, "advice": advice}
+    if comparison_id is None:
+        report = _Catalogue(report, studio)
+        reviewed = report.binding()
     studio.finish_comparison(draft, ticket, reviewed, choices)
-    return {**frozen, "review_digest": reviewed, "advice": advice}
+    return report
 
 
 def validate_ranking(draft, ranking):
@@ -300,14 +323,28 @@ def validate_ranking(draft, ranking):
         raise StalePlan("比选缺少原文或保护范围，请重新比选。") from exc
 
 
-def select_fixture(studio, draft, ranking, key, *, approve_scope):
+def select_fixture(studio, draft, ranking, key, *, approve_scope, _choice=None):
     """Re-evaluate the chosen fixture. Approval is bound to the actual comparison."""
-    reviewed = None
+    issuer = studio
     if "comparison_id" in ranking:
         reviewed = ranking.get("review_digest")
-        studio.choose_comparison(draft, reviewed)
+    elif isinstance(ranking, _Catalogue):
+        reviewed = ranking.binding()
+        issuer = ranking.issuer()
     else:
-        studio.discard_replacements(draft)
+        raise StalePlan("保存的报告仅供查阅，请重新比选。")
+    if issuer is studio and _choice is None:
+        _choice = studio.choose_comparison(draft, reviewed)
+    try:
+        return _select_fixture(
+            studio, draft, ranking, key, approve_scope, issuer, reviewed, _choice
+        )
+    finally:
+        if _choice is not None:
+            studio.release_choice(draft, _choice)
+
+
+def _select_fixture(studio, draft, ranking, key, approve_scope, issuer, reviewed, choice):
     if approve_scope is not True:
         raise ValueError("请先确认仅允许在合成副本中更换 J1 和调整必要直连走线")
     validate_ranking(draft, ranking)
@@ -324,6 +361,23 @@ def select_fixture(studio, draft, ranking, key, *, approve_scope):
             reasons = [item["message"] for item in selected["issues"][:2]]
             detail = " · " + " / ".join([*reasons, selected["next_step"]])
         raise ValueError("只有通过硬约束和证据核对的合成候选才能预览写入" + detail)
+    if issuer is not studio:
+        if issuer is None or issuer.root == studio.root:
+            raise StalePlan("本次比选已过期或服务已重启，请重新比选。")
+        # A live, read-only inspection can be used as input in an independent
+        # output workspace. Recompute there instead of transferring a grant.
+        issuer.check_comparison(draft, reviewed)
+        fresh = rank_fixture(
+            studio,
+            draft,
+            ranking["scope"]["text"],
+            protected=ranking["protected"],
+            locked=ranking["locked"],
+        )
+        issuer.check_comparison(draft, reviewed)
+        if fresh["review_digest"] != ranking["review_digest"]:
+            raise StalePlan("独立工作区的复算与原比选不一致，请重新比选。")
+        reviewed = fresh.binding()
     plan = studio.plan_replacement(
         draft,
         ranking["scope"]["text"],
@@ -335,6 +389,7 @@ def select_fixture(studio, draft, ranking, key, *, approve_scope):
         b5_advice=ranking["advice"],
         comparison_digest=reviewed,
         amendment=ranking.get("amendment"),
+        _choice=choice,
     )
     observed = card(key, plan["replacement"], [n.net_name for n in draft.design.nets])
     if not plan.get("id") or digest(selected) != digest(observed):

@@ -56,7 +56,7 @@ from .panel import (
     validate_zone,
 )
 from .planner import board_size, design_template, extract
-from .port_brief import preview_only
+from .port_brief import write_permission
 from .port_records import verify_transcription
 from .replacement import READY, SourceBundle, assess, exchange_for, route_exchange
 from .replacement import preview as replacement_preview
@@ -93,6 +93,28 @@ def _inputs(draft):
     }
 
 
+def _panel_permission(draft, text):
+    if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+        raise ValueError("请输入不超过 4000 字的设计要求")
+    return write_permission(text, operation=draft.mode)
+
+
+def _ordinary_stamp(draft, plan, spec, rules, locks):
+    """Seal server-side values, including the solver inputs absent from the UI."""
+    return digest(
+        [
+            draft.key,
+            draft.generation,
+            _inputs(draft),
+            draft.design.model_dump(mode="json"),
+            plan,
+            spec.model_dump(mode="json"),
+            rules.model_dump(mode="json"),
+            locks,
+        ]
+    )
+
+
 def _read_candidate(artifact):
     """Pose and copper comparisons must also use the bytes in the original review."""
     files = verify_project(artifact["project"], artifact["hash"])
@@ -108,6 +130,10 @@ def _copy_hash(original_files, written):
     return digest({**unchanged, **written})
 
 
+class _CancelledPlan(StalePlan):
+    """A concurrent edit or discard superseded an already running solve."""
+
+
 def _quarantine(folder, kind, error):
     """A rejected candidate is never published. Keep its files for inspection."""
     directory = local_path(folder)
@@ -115,8 +141,11 @@ def _quarantine(folder, kind, error):
     if target.parent == directory and target.is_dir():
         quarantine = directory / ("quarantine-" + kind)
         target.rename(quarantine)
+        marker = directory / "quarantine.json"
+        if marker.exists():
+            marker = directory / (quarantine.name + ".json")
         save(
-            directory / "quarantine.json",
+            local_path(marker, must_exist=False),
             {"folder": quarantine.name, "eligible": False, "reason": str(error)},
         )
 
@@ -197,11 +226,11 @@ class Studio:
 
     def __init__(self, root, model=None):
         self.root = output_path(root)
-        self.store = ReviewStore(self.root)
+        self.store = ReviewStore(self.root, publication_check=self._claim_publication)
         self._plans = {}
         self._inflight = {}
         self._comparisons = {}
-        self._read_only_revisions = {}
+        self._active = {}
         self._lock = Lock()
         self.model = model
 
@@ -335,6 +364,35 @@ class Studio:
             raise StalePlan()
         guard(_inputs(draft))
 
+    def superseded_panel(self, draft, text, *, submitted_scope):
+        """A resize hands the editor a new draft for the same workspace.
+
+        An older tab cannot replace that preview with coordinates from the
+        previous layout. A withdrawal or changed protection still cancels
+        the specific offer, even during a later validation failure.
+        """
+        if draft.mode != "new" or draft.base:
+            return False
+        with self._lock:
+            rid = self._active.get(draft.key)
+            saved = self._plans.get(rid)
+            if not saved:
+                return False
+            current = saved[0]
+            if (
+                current.template_name == draft.template_name
+                and current.spec.board_size_mm == draft.spec.board_size_mm
+            ):
+                return False
+        try:
+            if not _panel_permission(draft, text)["allowed"] or submitted_scope:
+                self.discard(rid)
+            design_template(text)
+        except ValueError:
+            self.discard(rid)
+            raise
+        return True
+
     def plan(
         self,
         draft,
@@ -350,6 +408,51 @@ class Studio:
         compare_routing=False,
         balance_contacts=False,
     ):
+        # Revoke on receipt, even when input validation or template selection
+        # fails. A slower earlier request must never issue a fresh approval.
+        revision = object()
+        with self._lock:
+            self._revoke_preview(draft)
+            self._comparisons.pop(draft.key, None)
+            self._active[draft.key] = revision
+        try:
+            return self._evaluate_plan(
+                draft,
+                text,
+                revision,
+                edits=edits,
+                zones=zones,
+                locked=locked,
+                tolerance=tolerance,
+                model=model,
+                protected=protected,
+                protect_others=protect_others,
+                compare_routing=compare_routing,
+                balance_contacts=balance_contacts,
+            )
+        finally:
+            # Validation may fail before any plan can be issued. Do not leave
+            # a draft reservation behind or release a newer caller's offer.
+            with self._lock:
+                if self._active.get(draft.key) is revision:
+                    del self._active[draft.key]
+
+    def _evaluate_plan(
+        self,
+        draft,
+        text,
+        revision,
+        *,
+        edits,
+        zones,
+        locked,
+        tolerance,
+        model,
+        protected,
+        protect_others,
+        compare_routing,
+        balance_contacts,
+    ):
         self._guard(draft)
         if type(tolerance) not in (int, float) or not 0 < tolerance <= 1:
             raise ValueError("中心容差应大于 0 且不超过 1 mm")
@@ -364,22 +467,10 @@ class Studio:
             raise ValueError("留线微调是原壳改版的可选布尔开关")
         if not isinstance(zones, (list, tuple)):
             raise TypeError("限高区必须是矩形列表")
-        if model and self.model is None:
+        permission = _panel_permission(draft, text)
+        restricted = not permission["allowed"]
+        if model and self.model is None and not restricted:
             raise ValueError("尚未连接完全离线的模型，请使用 Mock")
-        if not isinstance(text, str) or not 0 < len(text.strip()) or len(text) > 4000:
-            raise ValueError("请输入不超过 4000 字的设计要求")
-        restricted = preview_only(text)
-        with self._lock:
-            if restricted:
-                # A read-only instruction also revokes the prior draft during
-                # a slow model call. Other projects and alternatives are independent.
-                self._read_only_revisions[draft.key] = object()
-                self._drop_replacements(draft)
-                self._comparisons.pop(draft.key, None)
-                for plan_id, (prior, *_) in list(self._plans.items()):
-                    if prior.key == draft.key:
-                        del self._plans[plan_id]
-            revision = self._read_only_revisions.get(draft.key)
         requested = board_size(text)
         selected = design_template(text)
         switching = bool(selected and draft.template_name and selected != draft.template_name)
@@ -443,7 +534,7 @@ class Studio:
         intent = extract(
             text,
             refs,
-            self.model if model else None,
+            self.model if model and not restricted else None,
             groups=groups,
             panel=positions,
             nets=net_names,
@@ -627,7 +718,7 @@ class Studio:
         preview = {
             "mode": draft.mode,
             "generation": draft.generation,
-            "model": self.model.config.model if model else "Mock",
+            "model": self.model.config.model if model and not restricted else "Mock",
             "template": draft.template_name,
             "requested_moves_mm": changes,
             "intent": intent.model_dump(mode="json"),
@@ -654,6 +745,7 @@ class Studio:
             "zones": [z.model_dump() for z in inputs],
             "frozen_zone_count": len(draft.zones),
             "instruction": text,
+            "write_permission": permission,
             "must_do": [
                 *intent.must_do,
                 *(f"将 {r} 固定在 ({p['x']:g}, {p['y']:g}) mm" for r, p in targets.items()),
@@ -708,8 +800,12 @@ class Studio:
         # for a source or active revision changed during that call.
         if restricted:
             self._guard(draft)
+            with self._lock:
+                if self._active.get(draft.key) is not revision:
+                    raise StalePlan("分析期间需求已更新或取消。")
+                del self._active[draft.key]
             preview["preview_only"] = True
-            preview["pending"].insert(0, "仅分析。审批或写入条件尚未满足，请按实际授权更新原话。")
+            preview["pending"].insert(0, "仅分析。" + permission["reason"])
             return preview
         preview["id"] = uuid4().hex
         self._remember(draft, preview, spec, rules, locks, {}, revision=revision)
@@ -720,8 +816,8 @@ class Studio:
         with self._lock:
             if request is not None and self._inflight.get(draft.key) is not request:
                 raise StalePlan("试算期间需求已更新或取消，未签发旧计划。")
-            if request is None and self._read_only_revisions.get(draft.key) is not revision:
-                raise StalePlan("分析期间收到只读要求，请重新核对。")
+            if request is None and self._active.get(draft.key) is not revision:
+                raise StalePlan("分析期间需求已更新或取消，请重新核对。")
             self._check_choice(draft, preview)
 
             def cost(blobs):
@@ -731,29 +827,53 @@ class Studio:
                 len(self._plans) >= 64
                 or sum(cost(p[-1]) for p in self._plans.values()) + cost(files) > 64 * 1024 * 1024
             ):
-                self._plans.pop(next(iter(self._plans)))
+                old, *_ = self._plans.pop(next(iter(self._plans)))
+                self._active.pop(old.key, None)
             # Keep the issued digest outside the mutable plan. Re-hashing a
             # different instruction cannot renew an old confirmation.
-            issued = preview.get("approval_digest")
+            issued = (
+                preview["approval_digest"]
+                if request is not None
+                else _ordinary_stamp(draft, preview, spec, rules, locks)
+            )
             self._plans[preview["id"]] = deepcopy(
                 (draft, preview, spec, rules, locks, issued, files)
             )
+            self._active[draft.key] = preview["id"]
 
     def discard(self, rid):
+        """Cancel a single unconsumed or in-progress plan, never a newer edit."""
         with self._lock:
             self._plans.pop(rid, None)
+            for key, current in self._active.items():
+                if current == rid:
+                    del self._active[key]
+                    return True
+            return False
 
-    def discard_replacements(self, draft, *, plan_id=None, keep_comparison=False):
+    def _require_active(self, key, rid):
+        if self._active.get(key) != rid:
+            raise _CancelledPlan("本次计划已失效或取消，请按最新要求重新预览。")
+
+    def _claim_publication(self, run):
+        # The SQL transaction can still roll back after the last disk read.
+        with self._lock:
+            self._require_active(run["key"], run["id"])
+            del self._active[run["key"]]
+
+    def discard_draft(self, draft, *, plan_id=None, keep_comparison=False):
         """An edit supersedes the prior approval. Back cancels just the displayed plan."""
         with self._lock:
-            self._drop_replacements(draft, plan_id)
+            self._revoke_preview(draft, plan_id)
             if not keep_comparison and plan_id is None:
                 self._comparisons.pop(draft.key, None)
+
+    discard_replacements = discard_draft
 
     def begin_comparison(self, draft, *, session_bound):
         """A submitted workbench comparison lives only in its issuing Studio."""
         with self._lock:
-            self._drop_replacements(draft)
+            self._revoke_preview(draft)
             self._comparisons.pop(draft.key, None)
             if not session_bound:
                 return None
@@ -770,9 +890,22 @@ class Studio:
             self._comparisons[draft.key] = (reviewed, frozenset(choices))
 
     def choose_comparison(self, draft, reviewed):
+        """Reserve this choice before any potentially slow validation."""
         with self._lock:
             self._require_comparison(draft, reviewed)
-            self._drop_replacements(draft)
+            self._revoke_preview(draft)
+            ticket = object()
+            self._inflight[draft.key] = ticket
+            return ticket
+
+    def release_choice(self, draft, ticket):
+        with self._lock:
+            if self._inflight.get(draft.key) is ticket:
+                self._inflight.pop(draft.key, None)
+
+    def check_comparison(self, draft, reviewed):
+        with self._lock:
+            self._require_comparison(draft, reviewed)
 
     def _require_comparison(self, draft, reviewed):
         bound = self._comparisons.get(draft.key)
@@ -792,33 +925,32 @@ class Studio:
         ):
             raise StalePlan("本次原话、保护范围或候选与比选结果不一致。")
 
-    def _drop_replacements(self, draft, plan_id=None):
+    def _revoke_preview(self, draft, plan_id=None):
         if plan_id is None:
             self._inflight.pop(draft.key, None)
-        for rid, (prior, preview, *_) in list(self._plans.items()):
-            if plan_id is not None and rid != plan_id:
-                continue
-            if "replacement" in preview and prior.key == draft.key:
-                del self._plans[rid]
+        current = self._active.get(draft.key)
+        if plan_id is None or current == plan_id:
+            self._active.pop(draft.key, None)
+            self._plans.pop(current, None)
 
     @contextmanager
-    def _assessing_replacement(self, draft, comparison_digest):
+    def _assessing_replacement(self, draft, comparison_digest, choice):
         # Keep unrelated projects responsive during geometry and route checks.
         # The publication check and all revocations share one critical section.
-        request = object()
+        request = choice if choice is not None else object()
         with self._lock:
+            if choice is not None and self._inflight.get(draft.key) is not choice:
+                raise StalePlan("候选已更新或预览已取消，请按最新比选重新确认。")
             if comparison_digest is not None:
                 self._require_comparison(draft, comparison_digest)
             else:
                 self._comparisons.pop(draft.key, None)
-            self._drop_replacements(draft)
+            self._revoke_preview(draft)
             self._inflight[draft.key] = request
         try:
             yield request
         finally:
-            with self._lock:
-                if self._inflight.get(draft.key) is request:
-                    del self._inflight[draft.key]
+            self.release_choice(draft, request)
 
     def plan_replacement(
         self,
@@ -841,9 +973,10 @@ class Studio:
         b5_advice=None,
         comparison_digest=None,
         amendment=None,
+        _choice=None,
     ):
         """Assessment is read-only. A usable ID requires a reviewed, bounded exchange."""
-        with self._assessing_replacement(draft, comparison_digest) as request:
+        with self._assessing_replacement(draft, comparison_digest, _choice) as request:
             self._guard(draft)
             bundle = SourceBundle()
             for key, raw, page in (("old", old, old_page), ("new", new, new_page)):
@@ -876,8 +1009,7 @@ class Studio:
             self._guard(draft)
             bundle.checked()
             if result["outcome"] in READY:
-                if result.get("anchored"):
-                    require_authorization(result, original=draft.design, spec=draft.spec)
+                require_authorization(result, original=draft.design, spec=draft.spec)
                 if comparison_digest is not None:
                     plan["comparison_digest"] = comparison_digest
                 if amendment is not None:
@@ -903,12 +1035,27 @@ class Studio:
         with self._lock:
             if rid not in self._plans:
                 raise ValueError("计划已使用或失效，请重新预览")
-            draft, plan, spec, rules, locks, issued, files = self._plans.pop(rid)
+            saved = self._plans.pop(rid)
+        created = []
+        try:
+            return self._generate(rid, approval_digest, created, *saved)
+        except _CancelledPlan as exc:
+            # Only move directories created by this attempt. The ledger has
+            # rolled back and no cancelled candidate may look published.
+            for target in created:
+                _quarantine(target.parent, target.name, exc)
+            raise
+        finally:
+            self.discard(rid)
+
+    def _generate(
+        self, rid, approval_digest, created, draft, plan, spec, rules, locks, issued, files
+    ):
         require_write_instruction(plan)
         replacement = plan.get("replacement")
         exchange = None
         inputs = _inputs(draft)
-        if issued is not None or "replacement" in plan:
+        if "replacement" in plan:
             if (
                 not isinstance(replacement, dict)
                 or plan.get("id") != rid
@@ -927,22 +1074,29 @@ class Studio:
             exchange = exchange_for(replacement)
             inputs["replacement_inputs"] = replacement["bindings"]
             guard(inputs)
+            require_plan(plan, locks)
+            auth = require_authorization(replacement, original=draft.design, spec=spec)
             if replacement.get("anchored"):
                 from .b5_installation import draft_gaps
 
-                require_plan(plan, locks)
-                auth = require_authorization(replacement, original=draft.design, spec=spec)
                 if missing := draft_gaps(draft):
                     raise StalePlan("原壳证据不完整 · " + " / ".join(missing))
-                exchange = bind_confirmed_write(exchange, auth)
+            exchange = bind_confirmed_write(exchange, auth)
+        elif (
+            approval_digest is not None
+            or plan.get("id") != rid
+            or issued != _ordinary_stamp(draft, plan, spec, rules, locks)
+        ):
+            raise StalePlan("确认内容与签发时的原话、保护范围或对象不一致，请重新预览。")
         self._guard(draft)
-        if "comparison_digest" in plan:
-            with self._lock:
-                self._check_choice(draft, plan)
-                self._comparisons.pop(draft.key, None)
         start = perf_counter()
         folder = output_path(self.root) / rid
-        folder.mkdir(parents=True, exist_ok=False)
+        with self._lock:
+            self._require_active(draft.key, rid)
+            if "comparison_digest" in plan:
+                self._check_choice(draft, plan)
+                self._comparisons.pop(draft.key, None)
+            folder.mkdir(parents=True, exist_ok=False)
         evidence = {"plan.json": save(folder / "plan.json", plan)}
         if replacement:
             for key in ("old", "new"):
@@ -973,7 +1127,7 @@ class Studio:
                         "authorization": replacement["authorization"],
                         "approval_digest": plan["approval_digest"],
                     }
-                    if replacement and replacement.get("anchored")
+                    if replacement
                     else {}
                 ),
             },
@@ -1075,6 +1229,8 @@ class Studio:
             modes = ["local"]
         diagnostics = []
         for kind in modes:
+            with self._lock:
+                self._require_active(draft.key, rid)
             t = perf_counter()
             created_here = False
             try:
@@ -1082,9 +1238,8 @@ class Studio:
                 routed = None
                 parent, parent_files = original, source_files
                 if exchange:
-                    if replacement.get("anchored"):
-                        require_plan(plan, locks)
-                        require_authorization(replacement, original=original, spec=spec)
+                    require_plan(plan, locks)
+                    require_authorization(replacement, original=original, spec=spec)
                     new = apply_target_poses(base, locks)
                     routed = route_exchange(
                         original if replacement.get("anchored") else base,
@@ -1213,7 +1368,10 @@ class Studio:
                         **new.metadata["enclosure_profile"],
                     }
                 target = folder / kind
-                target.mkdir(exist_ok=False)
+                with self._lock:
+                    self._require_active(draft.key, rid)
+                    target.mkdir(exist_ok=False)
+                    created.append(target)
                 created_here = True
                 written = {}
                 options = {"exchange": exchange} if exchange else {}
@@ -1316,6 +1474,13 @@ class Studio:
             run["seconds"] = round(perf_counter() - start, 3)
             evidence["comparison.json"] = save(folder / "comparison.json", run)
             run["evidence"] = evidence
+            if replacement:
+                from .b5_authorization import require_saved_exchange
+                from .store import verify_review
+
+                # Creating a new exchange requires a current, measured receipt.
+                # The store can still index historical, read-only evidence.
+                require_saved_exchange(run, run["recommended"], verify_review(run))
             return self.store.publish(run)
         except CheckpointDelayed:
             # The SQL transaction is already durable. Its references must remain intact.

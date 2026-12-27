@@ -29,6 +29,7 @@ from ..core.models import (
     Point2D,
     WireSegment,
 )
+from ..core.passives import nominal_si, passive_kind, validate_passive_value
 from ..core.units import (
     api_angle_to_file_angle,
     mm_to_pcb_mil,
@@ -55,6 +56,7 @@ from .library_synth import embed_libraries, global_port
 from .record_defaults import complete_record, mark_schematic_coordinates
 from .sch_connectivity import global_name, resolve_part, trace_sheet
 from .schematic_symbols import label_font_size, power_marks, symbol_captions
+from .teaching_footprints import TEACHING_KEY, teaching_footprint, teaching_instances
 
 Body = dict[str, Any]
 EXT = "edaPersonaLayout"
@@ -132,6 +134,85 @@ def _parts(block: DocumentBlock) -> Iterator[tuple[str, Body, Body]]:
         yield uid, body, {**(body.get("attrs") or {}), **attrs[uid]}
 
 
+def _component_value(ref, name, role, *fields):
+    """An explicit passive value must not be replaced by a convenient default."""
+    passive = passive_kind(ref, name, role) in ("resistor", "capacitor")
+    for attrs in fields:
+        if "Value" not in attrs:
+            continue
+        value = attrs["Value"]
+        if passive:
+            if not isinstance(value, str):
+                validate_passive_value(ref, name, role, value)
+            return value
+        if value:
+            return value
+    return ""
+
+
+def _saved_value_errors(project, design):
+    """Check declarations before ATTR merging can shadow an invalid nominal.
+
+    Only our generated documents promise these fields are pure R/C nominals.
+    Library defaults on imported projects may additionally encode ratings.
+    """
+    declared = defaultdict(list)
+    missing = defaultdict(list)
+    for section in ("SCH_PAGE", "PCB"):
+        if section not in project.docs:
+            continue
+        main = project.main(section)
+        if main.records[0].body.get("client") != "eda-persona-layout":
+            continue
+        devices = {
+            b.uuid: meta.get("attributes", {})
+            for b in project.docs[section]
+            if b.doc_type == "DEVICE"
+            for _, meta in b.active("META")
+        }
+        values = defaultdict(list)
+        for aid, row in main.active("ATTR"):
+            if row.get("key") == "Value":
+                values[row.get("parentId")].append((f"{section} ATTR {aid}", row.get("value")))
+        for uid, body, attrs in _parts(main):
+            ref = attrs.get("Designator")
+            if not ref:
+                continue
+            declared[ref].extend(values[uid])
+            if "Value" not in attrs:
+                missing[ref].append(f"{section} COMPONENT {uid}")
+            for origin, fields in (
+                ("COMPONENT", body.get("attrs") or {}),
+                ("DEVICE", devices.get(attrs.get("Device"), {})),
+            ):
+                if "Value" in fields:
+                    declared[ref].append((f"{section} {origin} {uid}", fields["Value"]))
+    occurrences = Counter(part.designator for part in design.components)
+    for part in design.components:
+        ref = part.designator
+        if occurrences[ref] != 1:
+            # Integrity rejects duplicates independently. A shared label is
+            # not proof that a resistor and an LED are the same component.
+            continue
+        raw = declared[ref]
+        kind = passive_kind(ref, part.name, part.role)
+        if kind not in ("resistor", "capacitor") or all(value == "" for _, value in raw):
+            continue
+        for where in missing[ref]:
+            yield f"{ref}.value: {where} 缺少实例标称值，不能用另一份图纸或库默认值代替"
+        first = None
+        for where, value in raw:
+            try:
+                quantity = nominal_si(kind, value)
+            except ValueError:
+                yield f"{ref}.value: {where} 无效的电气标称值 {value!r}"
+                continue
+            if first is None:
+                first = quantity, value
+            elif first[0] != quantity:
+                yield f"{ref}.value: {where} 标称值 {value!r} 与 {first[1]!r} 矛盾"
+
+
 @dataclass
 class _Project:
     index: Body
@@ -145,6 +226,7 @@ class _Project:
     ports: set[str] = field(default_factory=set)
     anonymous: set[str] = field(default_factory=set)
     read_hashes: dict[Path, str] = field(default_factory=dict)
+    nominal_errors: tuple[str, ...] = ()
 
     def main(self, kind: str) -> DocumentBlock:
         return self.docs[kind][-1]
@@ -304,8 +386,12 @@ def _board(block: DocumentBlock) -> BoardOutline:
     raise Eprj3FormatError("Missing rectangular POLY board outline on layer 11")
 
 
-def _read_nets(block: DocumentBlock, refs: dict[str, str], source: _Project) -> list[NetConnection]:
+def _read_nets(
+    block: DocumentBlock, refs: dict[str, str], source: _Project, components
+) -> list[NetConnection]:
     nets: dict[str, list[tuple[str, str]]] = {}
+    teaching = {c.designator: spec for c in components if (spec := teaching_footprint(c))}
+    saved = {}
     for uid, body in block.active("NET"):
         parts = _compound_id(uid)
         name = parts[1] if len(parts) >= 2 else body.get("netName", body.get("name", uid))
@@ -325,7 +411,26 @@ def _read_nets(block: DocumentBlock, refs: dict[str, str], source: _Project) -> 
         if parts[1] not in refs:
             source.errors.append(f"PAD_NET {uid} references missing component ID {parts[1]}")
         ref = refs.get(parts[1], parts[1])
-        nets.setdefault(net, []).append((ref, str(parts[2])))
+        number = str(parts[2])
+        if spec := teaching.get(ref):
+            if (ref, number) in saved:
+                source.errors.append(f"{ref}.{number} PAD_NET 实体焊盘重复")
+            saved[ref, number] = net
+            pad = spec.pad(number)
+            if pad is None or pad.pin is None:
+                source.errors.append(f"{ref}.{number} 教学定义未授权接入网络 {net}")
+            elif pad.pin != number:
+                # Secondary contacts are checked independently below. Never
+                # add them to the schematic's logical terminal list.
+                continue
+        nets.setdefault(net, []).append((ref, number))
+    for ref, spec in teaching.items():
+        for pin, _, expected in spec.terminals:
+            for number in spec.physical_numbers(pin):
+                if (net := saved.get((ref, number))) != expected:
+                    source.errors.append(
+                        f"{ref}.{number} 教学定义要求逻辑脚 {pin} 接 {expected}，实际 {net or '未连接'}"
+                    )
     return [NetConnection(net_name=name, nodes=nodes) for name, nodes in nets.items()]
 
 
@@ -391,7 +496,9 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
                 designator=ref,
                 name=device_name,
                 package=package,
-                value=attrs.get("Value") or sch_attrs.get("Value") or vendor.get("Value") or "",
+                value=_component_value(
+                    ref, device_name, data.get("role", "other"), attrs, sch_attrs, vendor
+                ),
                 lcsc_part=attrs.get("LCSC")
                 or attrs.get("Supplier Part")
                 or vendor.get("Supplier Part")
@@ -435,7 +542,7 @@ def _design(root: Path, source: _Project, titles: tuple[str, str, str]) -> Circu
         pcb_title=titles[2],
         board=_board(pcb),
         components=components,
-        nets=_read_nets(pcb, refs, source),
+        nets=_read_nets(pcb, refs, source, components),
         wires=wires,
         net_labels=labels,
         **settings,
@@ -1163,6 +1270,19 @@ def _write_silk(pcb, refs, labels, previous):
 
 def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     old = project.baseline
+    teaching = teaching_instances(design)
+    if old is not None and teaching:
+        # Removing a supplier attribute or renaming an imported package in
+        # memory must never turn it into an authored teaching footprint.
+        from .saved_pads import Footprints
+
+        for ref, spec in teaching.items():
+            if not (original := old.get_component(ref)):
+                raise ValueError(f"{ref} 教学封装只能在独立示例中创建")
+            spec.validate(original)
+        saved = old.model_copy()
+        saved._eprj3_source = project
+        Footprints.read(saved, require_bindings=True)
     # Upgrade v0.1-authored main records only. Native library blocks are opaque.
     if EXT in project.index.get("metadata", {}):
         for blocks in project.docs.values():
@@ -1221,6 +1341,8 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         if a.get("Designator") and a.get("Device") in generated
     }
     native = project.index.get("metadata", {}).get("nativeParts", {})
+    if conflicts := native.keys() & teaching.keys():
+        raise ValueError("教学封装不能代替原生器件 " + "、".join(sorted(conflicts)))
     native_holes = {r for r, spec in native.items() if spec["role"] == "mounting_hole"}
     native_holes.update(ref for ref, _ in mechanical_pads(pcb.block))
     offsets = project.index.get("metadata", {}).get("nativeCenterOffsetsMil", {})
@@ -1343,21 +1465,36 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
         for net in design.nets:
             net_id = compact(["NET", net.net_name])
             pcb.add("NET", native_nets.get(net_id, {"netType": None, "retLine": True}), net_id)
+
+        def bind_pad(ref, number, name):
+            comp_id = refs.get(ref, ref)
+            previous = pads.get((comp_id, number))
+            if previous and ref not in targets:
+                uid, body = previous.pop(0)
+            else:
+                pad_id = pad_ids.get(comp_id, {}).get(number, "")
+                uid = compact(["PAD_NET", comp_id, number, pad_id])
+                body = {}
+            if spec := teaching.get(ref):
+                body.setdefault("attrsMap", {})[TEACHING_KEY] = spec.assignment(number)
+            pcb.add("PAD_NET", {**body, "padNet": name}, uid)
+
         for net in design.nets:
             for ref, pin in net.nodes:
-                comp_id = refs.get(ref, ref)
-                previous = pads.get((comp_id, pin))
-                if previous and ref not in targets:
-                    uid, body = previous.pop(0)
-                else:
-                    uid = compact(["PAD_NET", comp_id, pin, pad_ids.get(comp_id, {}).get(pin, "")])
-                    body = {}
-                pcb.add("PAD_NET", {**body, "padNet": net.net_name}, uid)
+                spec = teaching.get(ref)
+                for number in spec.physical_numbers(pin) if spec else (pin,):
+                    bind_pad(ref, number, net.net_name)
+        for ref, spec in teaching.items():
+            for pad in spec.pads:
+                if pad.pin is None:
+                    bind_pad(ref, pad.number, "")
     _write_routing(pcb, old, design.metadata.get("routing"))
     silk = design.metadata.get("silkscreen")
     previous_silk = old.metadata.get("silkscreen", []) if old else []
     if not native and silk is not None and (old is None or silk != previous_silk):
         _write_silk(pcb, refs, silk, previous_silk)
+    if issues := list(_saved_value_errors(project, design)):
+        raise ValueError(" / ".join(issues))
     files = dict(project.extras)
     for kind, rel in paths.items():
         files[rel] = serialize_document_blocks(project.docs[kind]).encode("utf-8")
@@ -1367,7 +1504,9 @@ def _encode(design: CircuitDesign, project: _Project) -> dict[Path, bytes]:
     return files
 
 
-def install_new_directory(stage: Path, root: Path) -> None:
+def install_new_directory(
+    stage: Path, root: Path, *, before_install: Callable[[], None] | None = None
+) -> None:
     """Publish a fresh folder once. Never replace an occupied destination.
 
     Windows can transiently deny a rename just after the final file is
@@ -1378,6 +1517,8 @@ def install_new_directory(stage: Path, root: Path) -> None:
             time.sleep(delay)
         if os.path.lexists(root):
             raise FileExistsError("目标目录已被占用，拒绝覆盖 " + root.name)
+        if before_install is not None:
+            before_install()
         try:
             stage.rename(root)
             return
@@ -1386,7 +1527,72 @@ def install_new_directory(stage: Path, root: Path) -> None:
                 raise
 
 
-def publish_files(root: Path, files: dict[Path, bytes], *, create_only=False) -> None:
+def _add_exclusively(
+    root: Path,
+    stage: Path,
+    files: dict[Path, bytes],
+    before_install: Callable[[], None] | None,
+) -> None:
+    """Add a first revision to an existing output folder, never merging projects.
+
+    The destination may already contain unrelated user files. Reserve each
+    subdirectory by mkdir and install each file without a replace operation.
+    The caller puts the version marker last. A racing writer cannot turn our
+    rollback into a deletion of its own, unrelated file.
+    """
+    branches = {root / p.parts[0] for p in files}
+    if any(os.path.lexists(part) for part in branches):
+        raise FileExistsError("目标已有同名文件或工程目录，未覆盖。请另选新目录。")
+    installed = {}
+    folders = {}
+    try:
+        for relative in files:
+            if before_install is not None:
+                before_install()
+            for part in reversed(relative.parents):
+                if not part.parts or part in folders:
+                    continue
+                directory = root / part
+                directory.mkdir()
+                folders[part] = directory.lstat()
+            source, destination = stage / relative, root / relative
+            identity = source.lstat()
+            # On Windows rename is exclusive. On other platforms a rename
+            # could overwrite a concurrent file, whereas link fails with EEXIST.
+            if os.name == "nt":
+                source.rename(destination)
+            else:
+                os.link(source, destination)
+            installed[relative] = identity
+    except BaseException:
+        for relative, identity in reversed(installed.items()):
+            path = root / relative
+            try:
+                if (
+                    os.path.samestat(identity, path.lstat())
+                    and path.read_bytes() == files[relative]
+                ):
+                    path.unlink()
+            except OSError:
+                continue
+        for relative, identity in reversed(folders.items()):
+            path = root / relative
+            try:
+                if os.path.samestat(identity, path.lstat()):
+                    path.rmdir()  # Only our now-empty subdirectory.
+            except OSError:
+                continue
+        raise
+
+
+def publish_files(
+    root: Path,
+    files: dict[Path, bytes],
+    *,
+    create_only=False,
+    exclusive=False,
+    before_install: Callable[[], None] | None = None,
+) -> None:
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root.parent) as temp:
         stage, backup = Path(temp) / "new", Path(temp) / "previous"
@@ -1394,9 +1600,20 @@ def publish_files(root: Path, files: dict[Path, bytes], *, create_only=False) ->
             path = stage / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        if exclusive or create_only:
+            actual = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+            if actual != files.keys() or any(
+                (stage / rel).read_bytes() != data for rel, data in files.items()
+            ):
+                raise ValueError("落盘前暂存副本的内容已变化，请重新核对。")
         if create_only or not root.exists():
-            install_new_directory(stage, root)
+            install_new_directory(stage, root, before_install=before_install)
             return
+        if exclusive:
+            _add_exclusively(root, stage, files, before_install)
+            return
+        if before_install is not None:
+            before_install()
         saved, installed = [], []
         try:
             for rel in files:
@@ -1470,7 +1687,9 @@ def _sheet_design(root: Path) -> CircuitDesign:
                 designator=ref,
                 name=device.get("title") or a.get("Name") or ref,
                 package=package or "",
-                value=a.get("Value") or vendor.get("Value") or "",
+                value=_component_value(
+                    ref, device.get("title") or a.get("Name") or ref, "other", a, vendor
+                ),
                 lcsc_part=a.get("Supplier Part") or a.get("LCSC") or vendor.get("Supplier Part"),
                 sch_pos=_point(b, sch_unit_to_mm),
                 sch_rotation=api_angle_to_file_angle(b.get("rotation") or 0),
@@ -1492,6 +1711,8 @@ def _sheet_design(root: Path) -> CircuitDesign:
         power_rails=settings.get("power_rails", []),
     )
     design._eprj3_source = source
+    source.nominal_errors = tuple(_saved_value_errors(source, design))
+    source.errors.extend(source.nominal_errors)
     geometry, _ = schematic_library_geometry(design)
     for c in parts:
         if c.designator not in geometry:
@@ -1789,6 +2010,8 @@ class Eprj3IO:
         try:
             source, titles = _load(root)
             design = _design(root, source, titles)
+            source.nominal_errors = tuple(_saved_value_errors(source, design))
+            source.errors.extend(source.nominal_errors)
             if measurements is not None or component_dimensions.KEY in design.metadata:
                 attrs = {a.get("Designator"): a for _, _, a in _parts(source.main("PCB"))}
                 component_dimensions.apply_measurements(design, source, attrs, measurements)
@@ -1821,7 +2044,8 @@ class Eprj3IO:
         errors: list[str] = []
         warnings: list[str] = []
         source = design._eprj3_source
-        errors.extend(f"Integrity: {e}" for e in source.errors + design.validate_integrity())
+        integrity = dict.fromkeys(source.errors + design.validate_integrity())
+        errors.extend(f"Integrity: {e}" for e in integrity)
         try:
             Eprj3IO.verify_offline_routing(design, geometry_only=geometry_only)
         except Eprj3FormatError as exc:

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from ..core.revision_meta import digest
 from ..critic.breathing import requests_breathing, review_breathing
 from ..llm.provider import LLMMessage
-from .generation_scope import module_requirements, requested_light
+from .generation_scope import module_requirements, requested_light, require_kit_choice
 from .topologies import (
     _Circuit,
     add_1s_charger,
@@ -83,6 +83,8 @@ def module_messages(brief):
         system += "用户明确指定了以下参数，请按原文选择。" + json.dumps(
             required, ensure_ascii=False
         )
+    if requested_light(brief.wish_text) == "ring8_red":
+        system += "用户要求 8 颗呼吸主灯，充电指示灯另计。请核对 light 选择的实际主灯数。"
     if "indicator_series" in required:
         system += (
             "两个选项都可限流。请从 VBUS 沿充电指示支路到 CHRG 读一遍。"
@@ -98,6 +100,7 @@ def module_messages(brief):
 def _require_connections(choice, brief):
     # Each port has a direction and a purpose. Never substitute a module
     # or reroute a bad selection into an apparently complete design.
+    require_kit_choice(brief.wish_text, light=choice.light, cell=choice.cell)
     failures = []
     if choice.inlet != "USB-C_CC":
         failures.append("Type-C 输入需要双 CC 下拉")
@@ -105,8 +108,6 @@ def _require_connections(choice, brief):
         failures.append("锂电充电需要本库支持的受保护单节电池和充电管理器")
     if choice.timer != "TLC555" or choice.drive != "BCV47":
         failures.append("缺少可核对的 555 时基或模拟驱动级")
-    if choice.light != requested_light(brief.wish_text):
-        failures.append("灯组缺失或与用户需求不一致")
     if choice.charger_input != "inlet.VBUS":
         failures.append("充电器输入未接外部供电端")
     if choice.load_power != "switch.OUT":
@@ -173,6 +174,12 @@ def assemble_modules(brief, raw):
     for key, value in required.items():
         if getattr(choice, key) != value:
             raise ValueError(f"模型返回的 {key} 与指定值 {value} 不同，未替换参数，停止生成。")
+    plan = expand_choice(choice, brief.project_name or "BoardFit-Modules")
+    return plan, {**assembly_record(plan.to_design(), choice), "requested": required}
+
+
+def expand_choice(choice: ModuleChoice, name: str):
+    """Expand the selected component set. Preview alone confers no permission."""
     ring = choice.light == "ring8_red"
     circuit = _Circuit()
     circuit.usb("输入接口")
@@ -197,8 +204,7 @@ def assemble_modules(brief, raw):
         emitter=choice.emitter,
         ring=ring,
     )
-    plan = finish_kit(circuit, brief.project_name or "BoardFit-Modules", ring=ring)
-    return plan, {**assembly_record(plan.to_design(), choice), "requested": required}
+    return finish_kit(circuit, name, ring=ring)
 
 
 class KitConnectionError(ValueError):

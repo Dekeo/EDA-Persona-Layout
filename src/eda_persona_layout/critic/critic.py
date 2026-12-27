@@ -192,6 +192,8 @@ class DesignCritic:
                         repair("add_i2c_pullup", f.designators, f.code, net=net, rail=rail)
         source = getattr(design, "_eprj3_source", None)
         for msg in dict.fromkeys(design.validate_integrity() + (source.errors if source else [])):
+            if any(f.code == "E10_INVALID_VALUE" and msg == f.message for f in findings):
+                continue
             if any(
                 msg.startswith(f"Series passive {f.designators[0]} short:")
                 for f in findings

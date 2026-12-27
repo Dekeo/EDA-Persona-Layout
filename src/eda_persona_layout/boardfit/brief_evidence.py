@@ -6,6 +6,7 @@ The evidence can explain a restriction. It cannot authorize an exchange.
 
 import re
 
+from .brief_decisions import UNKNOWN_DECISION
 from .brief_layout import normalized_chunks
 from .planner import DENY
 from .port_brief import (
@@ -22,6 +23,10 @@ _ORIGINAL = re.compile(
     rf"(?:(?:不许|不得|不要|不能|禁止|不|别|请勿)(?:修改|改动?|动|覆盖|写入|写回|更改|碰)(?:到|至)?)?"
     rf"{_ORIGINAL_FILE}(?:中的?任何文件)?(?:只读|不变|保持原样|(?:仅|只)(?:供|用于|作为|作)(?:参考|比对|核对|查阅))?",
     re.IGNORECASE,
+)
+_DRAWING_MENTION = re.compile(r"(?:原(?:有|始|来)?的?|源|旧|老)图纸?(?:文件)?")
+_DRAWING_RESTRICTION = re.compile(
+    r"(?:请|也|仍|均|一律|都)?(?:不许|不得|不要|不能|禁止|不|别|请勿|勿|只读|仅供|只供)"
 )
 _COPY = re.compile(
     r"(?:允许|同意|请|可以|只能|仅限|只在)?(?:在|于|另存为?|生成|保存|写入|修改?|改动?)?"
@@ -69,6 +74,13 @@ class Brief:
     ):
         left, right = span
         start, end = self.index[left], self.index[right - 1] + 1
+        # Decoration around a field value can disappear during compaction.
+        # Include the closing quote if its opening quote is inside this veto.
+        if effect == "analysis_only" and end < len(self.text):
+            mark = self.text[end]
+            opening = {"”": "“", "」": "「", "】": "【"}.get(mark)
+            if opening and self.text.count(opening, start, end) > self.text.count(mark, start, end):
+                end += 1
         self.basis.append(
             {
                 "start": start,
@@ -97,7 +109,7 @@ class Brief:
         if not spans:
             for m in re.finditer(alias, text, re.IGNORECASE):
                 self.record(m.span(), ref, "target", "mention", explicit=False)
-        vetoes = list(read_only_matches(text, preliminary=True))
+        vetoes = list(read_only_matches(text, preliminary=True, operation="replace"))
         # In “禁止把 J1 换型写回原工程” the negation governs the write.
         # Keep the source and the destination together. A separate “禁止
         # 更换 J1” remains visible to both lock detectors and the planner.
@@ -166,6 +178,12 @@ class Brief:
                     prohibited=True,
                 )
         for m in _ORIGINAL.finditer(part_text):
+            # A drawing may simply be the dimensional reference. Do not add
+            # a prohibition to an old receipt when no restriction was stated.
+            if _DRAWING_MENTION.fullmatch(m[0]) and not _DRAWING_RESTRICTION.match(
+                part_text, m.end()
+            ):
+                continue
             self.record(m.span(), "原件", "write", "preserve", scope="original", prohibited=True)
         for m in _COPY.finditer(text):
             if not _NEGATIVE.search(text[: m.start()]) and not any(
@@ -182,18 +200,32 @@ class Brief:
                     explicit=request,
                 )
         for m in vetoes:
-            deferred = m.lastgroup == "deferred"
-            deliverable = m.lastgroup == "exclusive" or m.lastgroup is None
-            self.record(
-                m.span(),
-                "本次操作",
-                "report" if deliverable else "write",
-                "analysis_only",
-                prohibited=True,
-                scope="all",
-                when="after_confirmation" if deferred else "now",
-            )
+            self.record_veto(m)
+            if m.lastgroup == "deferred" and UNKNOWN_DECISION.fullmatch(m[0]):
+                # This is an unresolved permission and an immediate write veto.
+                # Keep its question separate from any geometric uncertainty.
+                self.record(
+                    m.span(),
+                    "写入许可",
+                    "write",
+                    "pending",
+                    scope="all",
+                    explicit=False,
+                    when="after_confirmation",
+                )
         return bool(vetoes)
+
+    def record_veto(self, match):
+        """The same literal veto binds new projects, revisions and exchanges."""
+        self.record(
+            match.span(),
+            "授权对象不符" if match.lastgroup == "wrong_operation" else "本次操作",
+            "report" if match.lastgroup in ("exclusive", None) else "write",
+            "analysis_only",
+            prohibited=True,
+            scope="all",
+            when="after_confirmation" if match.lastgroup == "deferred" else "now",
+        )
 
     def circuits(self, intent):
         """Point only to named nets. Implicit protection comes from board facts."""

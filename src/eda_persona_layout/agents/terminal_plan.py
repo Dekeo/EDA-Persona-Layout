@@ -10,7 +10,8 @@ import json
 from ..core.revision_meta import digest
 from ..llm.provider import LLMMessage
 from .functional_plan import check_kit_scope, choice_schema, finish_kit, parts_and_terminals
-from .generation_scope import requested_light
+from .generation_passives import FIXED_PASSIVES, PARAMETER_REFS
+from .generation_quantities import read_quantities, require_supported
 from .topologies import _Circuit
 
 # Pin number, optional symbol label and functional cue. No default network.
@@ -71,17 +72,6 @@ _PARTS = {
         (2, 1.25, 1),
         {"polarity": "pin1_cathode", "is_user_facing": True},
     ),
-}
-_PARAMETERS = {"program": "R3", "timing_r": "R6", "timing_c": "C3", "emitter": "R7"}
-_FIXED = {
-    "R1": "5.1k",
-    "R2": "5.1k",
-    "C1": "10uF",
-    "C2": "10uF",
-    "R4": "1k",
-    "R5": "10k",
-    "C4": "10nF",
-    "C5": "100nF",
 }
 # A bijection from descriptive names to the short labels in the drawings.
 _NETS = {
@@ -188,7 +178,7 @@ def indicator_guidance(order):
 def terminal_schema(brief=None):
     order = _single(brief).get("indicator_series") if brief else None
     values = choice_schema()["properties"]
-    props = {key: values[key] for key in _PARAMETERS}
+    props = {key: values[key] for key in PARAMETER_REFS}
     for key, ref, _ in _contact_keys(order):
         # With a specified series branch, all four contacts have the same
         # three options. The domain permits shorts and the opposite order.
@@ -206,8 +196,7 @@ def terminal_schema(brief=None):
 
 def _single(brief):
     required = check_kit_scope(brief)
-    if requested_light(brief.wish_text) != "single_red":
-        raise ValueError("逐脚选网目前支持单灯。八灯环可使用模块组合方式。")
+    require_supported(read_quantities(brief.wish_text), single_only=True)
     return required
 
 
@@ -276,8 +265,8 @@ def assemble_terminals(brief, raw):
     for key, value in required.items():
         if key != "indicator_series" and raw[key] != value:
             raise ValueError(f"模型返回的 {key} 与指定值 {value} 不同，未替换参数，停止生成。")
-    links = {k: [ref] for k, ref in _PARAMETERS.items()}
-    values = _FIXED | {ref: raw[k] for k, ref in _PARAMETERS.items()}
+    links = {k: [ref] for k, ref in PARAMETER_REFS.items()}
+    values = FIXED_PASSIVES | {ref: raw[k] for k, ref in PARAMETER_REFS.items()}
     nets = {}
     for key, ref, pin in _contact_keys(order):
         nets[f"{ref}.{pin}"] = _NETS[raw[key]]
@@ -289,7 +278,7 @@ def assemble_terminals(brief, raw):
         for ref, part in observed.items()
         for pin, value in part["pins"].items()
     }
-    if actual != nets or len(actual) != len(props) - len(_PARAMETERS):
+    if actual != nets or len(actual) != len(props) - len(PARAMETER_REFS):
         raise ValueError("生成后的端点与逐脚回复不一致，停止生成")
     # The function check already established a single, continuous series
     # pair. Now compare the supply end and the explicit resistor pin roles.

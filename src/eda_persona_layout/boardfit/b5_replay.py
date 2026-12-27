@@ -74,10 +74,16 @@ def exercise(studio):
         }
         save(root / (key + "-denied.json"), result)
 
-    prior = select_fixture(studio, draft, catalogue, "direct", approve_scope=True)
     decisions = {}
     for key in eligible:
-        plan = select_fixture(studio, draft, catalogue, key, approve_scope=True)
+        # A confirmed comparison is spent. Re-evaluate the same evidence for
+        # each independent trial without asking the advisory model to run again.
+        current = rank_fixture(studio, draft)
+        _require(current["review_digest"] == catalogue["review_digest"], "比选证据发生变化")
+        current["advice"] = catalogue["advice"]
+        if key == "direct":
+            prior = select_fixture(studio, draft, current, key, approve_scope=True)
+        plan = select_fixture(studio, draft, current, key, approve_scope=True)
         if key == "direct":
             try:
                 studio.confirm(prior["id"], approval_digest=prior["approval_digest"])

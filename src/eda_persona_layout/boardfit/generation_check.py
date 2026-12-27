@@ -5,7 +5,6 @@ created them, or establish model identity without independent process records.
 """
 
 import csv
-import io
 import math
 import re
 from dataclasses import dataclass
@@ -17,6 +16,8 @@ from ..agents.functional_plan import (
     module_messages,
     parts_and_terminals,
 )
+from ..agents.generation_quantities import RequirementError
+from ..agents.generation_scope import inspect_request
 from ..agents.repair_review import topology_id
 from ..agents.schemas import DesignBrief
 from ..agents.terminal_plan import assemble_terminals, terminal_messages, terminal_schema
@@ -30,6 +31,16 @@ from ..llm.circuit_gguf import circuit_payload, json_object
 from ..persona.schematic_restyler import verify_pin_connections
 from ..placement.enclosure_handoff import build_enclosure_spec
 from ..placement.extractor import ConstraintExtractor
+from .generation_evidence import (
+    CONTRACT_FILE,
+    REVIEW_FILE,
+    check_bom,
+    discrepancy_sources,
+    ensure_fulfilled,
+    read_bom,
+    review_requirements,
+    verify_contract,
+)
 from .generation_trace import consistent_execution
 from .store import local_path
 from .verification import verify_kit_readback
@@ -47,6 +58,11 @@ class _Inconsistent(ValueError):
 def _check(ok, message):
     if not ok:
         raise _Inconsistent(message)
+
+
+def _checking(result, kind, *sources):
+    """Last unfinished check. On success these fields are removed from the report."""
+    result.update(failure_kind=kind, failed_sources=list(sources))
 
 
 def _revision(folder):
@@ -205,24 +221,103 @@ def _replay(receipt, brief, calls, proposal):
     return plan, assembly
 
 
-def _check_bom(data, parts, links):
-    reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
-    _check(
-        next(reader) == ["位号", "名称", "数值", "封装", "模型选择项", "读回的逻辑接线"],
-        "BOM 列定义异常",
-    )
-    seen = set()
-    for ref, name, value, package, choices, pins in reader:
-        _check(ref in parts and ref not in seen, "BOM 位号未知或重复")
-        seen.add(ref)
-        part = parts[ref]
-        _check(
-            [name, value, package] == [part[k] for k in ("name", "value", "package")]
-            and choices == "、".join(k for k, refs in links.items() if ref in refs)
-            and pins == " ".join(f"{p}={v}" for p, v in part["pins"].items() if v),
-            "BOM 与原生文件的参数或接线不符",
+def _requirement_check(
+    result, raw, record, trace, receipt, snapshot, pcb, sheet, bom, method, assembly
+):
+    """Verify saved expectations if present and also evaluate pre-contract projects."""
+    _checking(result, "materials", "contract")
+    delivery = trace["delivery"]
+    recorded = any(
+        name in delivery
+        for name in (
+            "requirements_revision",
+            "requirement_check",
+            "proposal_check",
+            "evidence_files",
         )
-    _check(seen == set(parts), "BOM 有遗漏器件")
+    ) or (
+        Path(CONTRACT_FILE) in raw
+        or Path(REVIEW_FILE) in raw
+        or (receipt is not None and "requirements_revision" in receipt)
+    )
+    if recorded:
+        _check(
+            Path(CONTRACT_FILE) in raw and Path(REVIEW_FILE) in raw,
+            "缺少原始需求记录或逐项复验附件",
+        )
+        saved = json_object(raw[Path(CONTRACT_FILE)])
+        for key, value in record["items"].items():
+            _check(
+                saved.get("items", {}).get(key) == value,
+                f"需求记录的{value['label']}与原话不符",
+            )
+        verify_contract(saved, text=record["text"], current=record)
+        _check(
+            record["revision"] == delivery.get("requirements_revision")
+            and (receipt is None or receipt.get("requirements_revision") == record["revision"])
+            and delivery.get("evidence_files") == [CONTRACT_FILE, REVIEW_FILE, bom.name],
+            "需求版本或附件清单与本次回复不一致",
+        )
+    else:
+        _check(receipt is not None, "没有本次需求和图纸的关联记录")
+    result["requirements_source"] = "recorded" if recorded else "legacy_original_text"
+    result["requirements"] = record
+    _checking(result, "export", "bom")
+    rows = read_bom(raw[bom])
+    _checking(result, "proposal", "logical")
+    proposal = review_requirements(record, snapshot, method=method, assembly=assembly)
+    _checking(result, "export", "pcb", "schematic", "bom")
+    report = review_requirements(
+        record, snapshot, method=method, assembly=assembly, pcb=pcb, schematic=sheet, bom=rows
+    )
+    result["requirement_check"] = report
+    result["checks"]["requirements"] = report["passed"]
+    if not report["passed"]:
+        if record["problems"]:
+            _checking(
+                result,
+                "input",
+                "permission" if not record["permission"]["allowed"] else "requirements",
+            )
+        elif proposal["problems"]:
+            _checking(result, "proposal", "logical")
+        else:
+            affected = discrepancy_sources(report)
+            _checking(result, "export", *(affected or ["pcb", "schematic"]))
+        ensure_fulfilled(report)
+    # The BOM can also be wrong on a component unrelated to a hard requirement.
+    _checking(result, "export", "bom")
+    check_bom(rows, parts_and_terminals(pcb), assembly.get("links", {}))
+    if recorded:
+        _checking(result, "materials", "review")
+        saved_report = json_object(raw[Path(REVIEW_FILE)])
+        _check(
+            delivery.get("proposal_check") == digest(proposal)
+            and delivery.get("requirement_check") == {"passed": True, "digest": digest(report)}
+            and digest(saved_report) == digest(report),
+            "需求复验报告或方案证据与盘上独立复算不符",
+        )
+
+
+def _check_advice(result, trace, raw):
+    """Verify recorded advice without calling the optional reviewer during replay."""
+    notes = json_object(raw[Path("critic_report.json")])["llm_review_notes"]
+    advice = trace["delivery"].get("critic_advice")
+    if notes == [] and advice is None:
+        return
+    provider = trace["provider_info"]
+    model = provider["role_models"]["critic"]
+    _check(
+        provider["generation"]["method"] in {"mock", "direct"}
+        and isinstance(model, str)
+        and bool(model)
+        and isinstance(notes, list)
+        and len(notes) == 1
+        and isinstance(notes[0], str)
+        and advice == {"model": model, "count": len(notes), "sha256": digest(notes)},
+        "可选评语或其来源与生成记录不符",
+    )
+    result["critic_advice"] = {**advice, "recomputed": False}
 
 
 def _check_geometry(pcb, sch, snapshot, plan, delivery, raw):
@@ -249,11 +344,15 @@ def _check_geometry(pcb, sch, snapshot, plan, delivery, raw):
     _check(type(include) is bool, "缺少外壳要求")
     rules = ConstraintExtractor.extract(pcb, include_enclosure=include)
     audit = DesignCritic.audit(pcb, rules, require_breathing=True)
+    # Reviewer comments are verified separately. All engineering fields and
+    # the complete set of report keys must still match an independent audit.
+    recorded = json_object(raw[Path("critic_report.json")])
+    recorded["llm_review_notes"] = []
     _check(
         audit.passed
         and audit.layout_metrics.feasible
         and not audit.title_block_intrusions
-        and json_object(raw[Path("critic_report.json")]) == audit.model_dump(mode="json"),
+        and digest(recorded) == digest(audit.model_dump(mode="json")),
         "电气、布局或标题栏检查与盘上重验不一致",
     )
     expected = {"mode": "bare_board"}
@@ -275,9 +374,7 @@ def _check_geometry(pcb, sch, snapshot, plan, delivery, raw):
     }
 
 
-def _check_design(project, snapshot, receipt, trace, plan, raw):
-    pcb = Eprj3IO.read(project)
-    sch = Eprj3IO.read_schematic(project)
+def _check_design(pcb, sch, snapshot, receipt, trace, plan, raw):
     snapshot.require_integrity()
     pcb.require_integrity()
     sch.require_integrity()
@@ -288,7 +385,7 @@ def _check_design(project, snapshot, receipt, trace, plan, raw):
         == topology_id(plan)
         == topology_id(snapshot)
         == trace["provider_info"]["generation"]["final_topology_sha256"]
-        and parts == receipt["readback"]
+        and (receipt is None or parts == receipt["readback"])
         and parts == parts_and_terminals(plan),
         "模型选择、导出快照和 PCB 器件或网络不一致",
     )
@@ -309,7 +406,7 @@ def _check_design(project, snapshot, receipt, trace, plan, raw):
     geometry = _check_geometry(pcb, sch, snapshot, plan, delivery, raw)
     previous = delivery["disk_functions"].copy()
     initial = delivery["functional_review"].copy()
-    if receipt["version"] == 1:
+    if receipt is not None and receipt["version"] == 1:
         previous.setdefault("isolated", [])
         initial.setdefault("isolated", [])
     _check(
@@ -367,46 +464,157 @@ def inspect_generation(folder, wish_text, *, require_local=False):
         "scope": "核对本地文件的一致性。进程归属依据运行记录，未独立认证推理方、原生 ERC/DRC 或实物。",
     }
     stage = "读取版本清单"
+    _checking(result, "materials", "manifest")
     try:
         folder = local_path(folder)
         _check(folder.is_dir(), "请指定包含生成附件的输出目录")
         files, raw = _revision(folder)
         result["checks"]["manifest"] = True
         stage = "核对需求与采纳记录"
+        _checking(result, "materials", "trace")
         trace = json_object(raw[Path(TRACE)])
-        mode = trace["provider_info"]["generation"]["method"]
-        _check(mode in _METHODS, "只支持本机模块组合和逐脚选网的成功输出")
-        prefix = _METHODS[mode][0]
+        generation = trace["provider_info"]["generation"]
+        mode = generation["method"]
         _check(
-            sum(Path(f"{name}_origin.json") in raw for name, *_ in _METHODS.values()) == 1
-            and sum(Path(f"{name}_bom.csv") in raw for name, *_ in _METHODS.values()) == 1,
+            mode in {*_METHODS, "mock", "direct", "reference"}, "此版本尚不支持该生成方式的独立核对"
+        )
+        _checking(result, "input", "requirements")
+        _check(
+            generation["wish_sha256"] == sha256(wish_text.encode()), "原话与生成时的需求摘要不一致"
+        )
+        _checking(result, "materials", "receipt")
+        controlled = mode in _METHODS
+        prefix = _METHODS[mode][0] if controlled else "generation"
+        origin, bom = Path(f"{prefix}_origin.json"), Path(f"{prefix}_bom.csv")
+        _check(
+            sum(Path(f"{name}_origin.json") in raw for name, *_ in _METHODS.values())
+            == int(controlled)
+            and sum(Path(f"{name}_bom.csv") in raw for name in ("module", "terminal", "generation"))
+            == 1
+            and bom in raw,
             "生成附件缺失或有多个来源",
         )
-        receipt = json_object(raw[Path(f"{prefix}_origin.json")])
-        _check(
-            receipt["files"]
-            == {k: v for k, v in files.hashes.items() if k.startswith(files.project.name + "/")},
-            "工程与当时的生成凭据不一致",
-        )
-        settings, calls, proposal = _adoption(trace, receipt, wish_text)
-        result.update(
-            method=mode,
-            legacy=receipt["version"] == 1,
-            source="recorded_local" if settings["process_owned"] else "synthetic",
-            weight_sha256=settings["weight_sha256"],
-            response_sha256=calls[-1]["response_sha256"],
-            response_hashes=[call["response_sha256"] for call in calls],
-            request_seconds=[call["seconds"] for call in calls],
-        )
-        stage = "重放原始选择"
-        plan, assembly = _replay(receipt, DesignBrief(wish_text=wish_text), calls, proposal)
-        result["response_verified"] = all("response_json" in call for call in calls)
-        if "terminal_review" in proposal:
-            result["terminal_review"] = proposal["terminal_review"]
-        result["checks"]["adoption"] = True
-        stage = "重读原生图纸和铜连接"
+        record = inspect_request(wish_text, single_only=mode == "terminals")
+        receipt = None
+        settings, calls = {}, []
+        if controlled:
+            receipt = json_object(raw[origin])
+            _check(
+                receipt["files"]
+                == {
+                    k: v for k, v in files.hashes.items() if k.startswith(files.project.name + "/")
+                },
+                "工程与当时的生成凭据不一致",
+            )
+            settings, calls, proposal = _adoption(trace, receipt, wish_text)
+            assembly = proposal["assembly"]
+            result.update(
+                method=mode,
+                legacy=receipt["version"] == 1,
+                source="recorded_local" if settings["process_owned"] else "synthetic",
+                weight_sha256=settings["weight_sha256"],
+                response_sha256=calls[-1]["response_sha256"],
+                response_hashes=[call["response_sha256"] for call in calls],
+                request_seconds=[call["seconds"] for call in calls],
+            )
+        else:
+            _check(
+                trace["ok"] is True
+                and trace["exit_code"] == 0
+                and generation["adopted"] is True
+                and generation["proposals"]
+                and generation["proposals"][-1]["method"] == mode
+                and trace["delivery"]["mode"] == "offline",
+                "缺少可核对的离线生成方案",
+            )
+            proposal = generation["proposals"][-1]
+            assembly = (
+                proposal["assembly"]
+                if mode == "reference"
+                else {
+                    "choices": {},
+                    "links": {},
+                    "requested": record["requested"],
+                    "selection_sha256": None,
+                    "expanded_by_program": "离线布局、布线与导出",
+                }
+            )
+            result.update(
+                method=mode,
+                source="direct_unattested" if mode == "direct" else "rules",
+                legacy=False,
+                weight_sha256=None,
+                response_hashes=[],
+                request_seconds=[],
+            )
+        # Do this before replaying the model choice. A self-consistent old
+        # response can be demonstrably wrong for the exact words it was given.
+        stage = "从网表、图纸和 BOM 核对原始需求"
+        _checking(result, "materials", "logical")
         snapshot = CircuitDesign.model_validate_json(raw[Path(SNAPSHOT)])
-        parts, pcb, geometry = _check_design(files.project, snapshot, receipt, trace, plan, raw)
+        _checking(result, "export", "pcb", "schematic")
+        pcb = Eprj3IO.read(files.project)
+        _checking(result, "export", "schematic")
+        sch = Eprj3IO.read_schematic(files.project)
+        _requirement_check(
+            result, raw, record, trace, receipt, snapshot, pcb, sch, bom, mode, assembly
+        )
+        _checking(result, "materials", "receipt")
+        if controlled:
+            stage = "重放原始选择"
+            plan, assembly = _replay(receipt, DesignBrief(wish_text=wish_text), calls, proposal)
+            result["response_verified"] = all("response_json" in call for call in calls)
+            if "terminal_review" in proposal:
+                result["terminal_review"] = proposal["terminal_review"]
+            result["checks"]["adoption"] = True
+        elif mode == "reference":
+            stage = "重建离线样板选择"
+            plan, expected = assemble_modules(DesignBrief(wish_text=wish_text), assembly["choices"])
+            approval = trace["delivery"]["reference_confirmation"]
+            binding = {
+                k: v for k, v in approval.items() if k not in {"confirmed", "approval_digest"}
+            }
+            _check(
+                assembly == expected
+                and topology_id(plan) == proposal["topology_sha256"]
+                and len(generation["proposals"]) == 1
+                and proposal["fallback"] is False
+                and proposal["response_sha256"] is None
+                and proposal["request"] is None
+                and trace["provider_info"]["api_style"] == "mock"
+                and "local_generation" not in trace["provider_info"],
+                "原话、样板选项或来源记录无法与盘上工程对应",
+            )
+            _check(
+                approval["confirmed"] is True
+                and approval["approval_digest"] == digest(binding)
+                and type(approval["version"]) is int
+                and approval["version"] == 1
+                and approval["operation"] == "create_copy"
+                and approval["target"] == files.meta.run_id
+                and type(approval["seq"]) is int
+                and 0 < approval["seq"] < 2**53
+                and re.fullmatch("[0-9a-f]{64}", approval["session_sha256"])
+                and approval["input_sha256"] == record["input_sha256"]
+                and approval["requirements_revision"] == record["revision"]
+                and approval["selection_sha256"] == assembly["selection_sha256"]
+                and approval["topology_sha256"] == proposal["topology_sha256"]
+                and approval["proposal_check"] == trace["delivery"]["proposal_check"],
+                "样板确认记录与原话、选项、工程或本次副本编号不一致",
+            )
+            result["checks"]["reference_choice"] = True
+        else:
+            plan = snapshot
+            _check(
+                topology_id(snapshot) == generation["final_topology_sha256"],
+                "交付快照和最终方案不一致",
+            )
+        stage = "核对确定性审计与可选评语"
+        _checking(result, "materials", "audit")
+        _check_advice(result, trace, raw)
+        stage = "重读原生图纸和铜连接"
+        _checking(result, "export", "pcb", "schematic")
+        parts, pcb, geometry = _check_design(pcb, sch, snapshot, receipt, trace, plan, raw)
         result["geometry"] = geometry
         result["checks"].update(
             pcb=True,
@@ -419,9 +627,13 @@ def inspect_generation(folder, wish_text, *, require_local=False):
             saved_pads=True,
             clearance=True,
         )
-        stage = "逐项核对 BOM"
-        _check_bom(raw[Path(f"{prefix}_bom.csv")], parts, assembly["links"])
+        _checking(result, "materials", "receipt")
+        _check(
+            assembly.get("links", {}) == proposal.get("assembly", {}).get("links", {}),
+            "模型重放与 BOM 标记的来源不一致",
+        )
         result["checks"]["bom"] = True
+        _checking(result, "materials", "manifest")
         verified = VerifiedGeneration(folder, files, parts, pcb, assembly)
         _check(verified.unchanged(), "复验期间工程发生变化，请在稳定副本上重试")
         result.update(
@@ -430,22 +642,28 @@ def inspect_generation(folder, wish_text, *, require_local=False):
             logical_nets=len(pcb.nets),
             topology_sha256=topology_id(pcb),
             selection_sha256=assembly["selection_sha256"],
-            local_evidence=settings["process_owned"] and result["response_verified"],
+            local_evidence=controlled and settings["process_owned"] and result["response_verified"],
             choices=assembly["choices"],
             requested=assembly["requested"],
             program=assembly["expanded_by_program"],
         )
+        _checking(result, "materials", "attestation")
         _check(
             not require_local or result["local_evidence"],
             "缺少本机自启推理记录或逐字节回复，不能据此计入实际模型生成",
         )
         result["passed"] = True
+        result.pop("failure_kind")
+        result.pop("failed_sources")
         return result, verified
+    except RequirementError as exc:
+        result.update(error=str(exc), error_code=exc.code)
     except _Inconsistent as exc:
         result["error"] = str(exc)
+    except ValueError as exc:
+        result["error"] = f"{stage}失败。{exc}"
     except (
         OSError,
-        ValueError,
         KeyError,
         TypeError,
         AttributeError,
@@ -456,4 +674,5 @@ def inspect_generation(folder, wish_text, *, require_local=False):
         csv.Error,
     ):
         result["error"] = f"{stage}失败，文件缺失、内容有误或协议不兼容"
+    result["stage"] = stage
     return result, None

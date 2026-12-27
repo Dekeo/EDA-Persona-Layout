@@ -13,6 +13,7 @@ from .board_shape import require_unique_records
 from .eprj3 import _compound_id, _parts
 from .library_synth import library_signature
 from .package_geometry import package_pads
+from .record_defaults import check_fixture_pad_values
 
 PACKAGE = "BF-SYNTH-6+4"
 CONTACTS = {"A5": "CC1", "B5": "CC2", "A9": "VBUS", "B9": "VBUS", "A12": "GND", "B12": "GND"}
@@ -29,16 +30,6 @@ _VENDOR_FIELDS = {
     "LCSC",
     "LCSC Part Name",
 }
-_DEFAULT_PAD_SETTINGS = (
-    "connectMode",
-    "spokeSpace",
-    "spokeWidth",
-    "spokeAngle",
-    "topSolderExpansion",
-    "bottomSolderExpansion",
-    "topPasteExpansion",
-    "bottomPasteExpansion",
-)
 
 
 def _number(value):
@@ -191,7 +182,7 @@ def _check_instance(block, ref, uid, body, attrs, owned, sheet_id):
         raise ValueError(f"{ref} 原理图镜像或坐标方向不受支持")
 
 
-def _check_outline(fp, ref, part):
+def _check_outline(fp, ref, part, *, marker_required=True):
     canvas = list(fp.active("CANVAS"))
     if (
         len(canvas) != 1
@@ -204,7 +195,9 @@ def _check_outline(fp, ref, part):
     x, y = mm_to_pcb_mil(part.width_mm) / 2, mm_to_pcb_mil(part.footprint_depth_mm) / 2
     rectangle = [-x, -y, "L", x, -y, x, y, -x, y, -x, -y]
     marker = ["CIRCLE", -x, y + 4, 2, 1]
-    expected = Counter([(48, False), (3, False), (3, True)])
+    expected = Counter([(48, False), (3, False)])
+    if marker_required:
+        expected[3, True] = 1
     for pid, row in fp.active("POLY"):
         path = row.get("path")
         dot = bool(path and isinstance(path, list) and path[0] == "CIRCLE")
@@ -359,12 +352,14 @@ def read_anchor_pads(design, ref, identity):
         if len(fields) >= 2 and fields[1] == uid:
             if len(fields) != 4 or fields[0] != "PAD_NET":
                 raise ValueError(f"{ref} PAD_NET 关联不完整")
+            check_fixture_pad_values(body, f"{ref}.{fields[2]}", binding=True)
             bindings.append((fields[2], fields[3], body.get("padNet")))
     result = []
     authored = package_pads(part)
     for pad_id, row in fp.active("PAD"):
         number = row.get("num")
         shape = row.get("defaultPad")
+        check_fixture_pad_values(row, f"{ref}.{number}", binding=False)
         if (
             not isinstance(number, str)
             or number not in FUNCTIONS
@@ -378,9 +373,8 @@ def read_anchor_pads(design, ref, identity):
             or row.get("specialPad") != []
             or any(
                 not _number(row.get(k)) or row[k] != 0
-                for k in ("padAngle", "padOffsetX", "padOffsetY", "relativeAngle", "padLen")
+                for k in ("padAngle", "padOffsetX", "padOffsetY", "relativeAngle")
             )
-            or any(k not in row or row[k] is not None for k in _DEFAULT_PAD_SETTINGS)
             or row.get("locked") is not False
             or not isinstance(shape, dict)
             or shape.get("padType") != "RECT"

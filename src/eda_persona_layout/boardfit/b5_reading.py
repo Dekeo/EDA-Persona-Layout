@@ -65,7 +65,8 @@ def _anchors(text, ref, names):
     compact_index = [index[i] for i in sparse]
     moves += [_literal(text, compact_index, m) for m in _position_terms(compact, ref)]
     preview = [
-        _literal(text, compact_index, m) for m in read_only_matches(compact, preliminary=True)
+        _literal(text, compact_index, m)
+        for m in read_only_matches(compact, preliminary=True, operation="replace")
     ]
     anchors = {
         "ref": find(_word(ref)),

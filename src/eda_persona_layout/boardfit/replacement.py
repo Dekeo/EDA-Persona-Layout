@@ -218,10 +218,14 @@ def _scope_from_inputs(facts, ref, text, locked, protected, *, anchored):
 
         wording, restrictions = constraints(text, ref, refs, net_names)
     else:
+        from .b5_constraints import same_land_limits
+
         wording = component_wording(text, ref)
         restrictions = {
-            "preview_only": preview_only(text, confirm_copy=True),
+            "preview_only": preview_only(text, confirm_copy=True, operation="replace"),
             "requested_models": named_models(text, ref),
+            "excluded_models": [],
+            **same_land_limits(text, ref, refs),
         }
     intent = extract(
         wording,
@@ -614,7 +618,7 @@ def assess(
             states["direct"] = direct
             mouth = Mouth.from_mm(replacement["mm"])
             centered = solve_pose(slot, spec.board_size_mm, initial, mouth)
-            corrected = _bounded_pose(initial, centered, scope) if anchored else centered
+            corrected = _bounded_pose(initial, centered, scope)
             if corrected != centered:
                 states["centered"] = _project(
                     replacement, centered, spec, slot, tolerance, reference, conditions
@@ -748,7 +752,7 @@ def assess(
         result["outcome"] = "blocked"
     elif result["issues"]:
         result["outcome"] = "review"
-    if anchored and result["outcome"] in READY and result["approved_scope"]:
+    if result["outcome"] in READY and result["approved_scope"]:
         result["authorization"] = freeze(draft, result, text, locked, protected, poses, facts)
         result["authorization_digest"] = digest(result["authorization"])
     return result, rules, poses
@@ -842,6 +846,44 @@ def _fixture_pattern(assessment):
     return None
 
 
+def require_b3_permission(plan):
+    """A current instruction cannot repair a missing or contradictory B3 approval."""
+    try:
+        assessment = plan["replacement"]
+        scope = assessment["scope"]
+        if (
+            assessment.get("anchored")
+            or plan.get("mode") != "reuse"
+            or not plan.get("id")
+            or plan.get("approval_digest")
+            != digest({k: v for k, v in plan.items() if k != "approval_digest"})
+        ):
+            raise StalePlan("原始换型计划与签发摘要不一致，请重新比选并确认本次换型。")
+        if (
+            scope.get("preview_only") is not False
+            or scope.get("file_locked") is not False
+            or scope.get("user_locked") is not False
+            or scope.get("clarifications")
+            or scope.get("coverage_gaps")
+            or plan["tolerance_mm"] != assessment["threshold_mm"]
+            or plan["protected_nets"] != scope["protected"]
+            or plan["original_direct_nets"] != scope["direct"]
+            or plan["intent"] != scope["intent"]
+            or plan["source_hash"] != assessment["source_hash"]
+            or plan["shell_hash"] != assessment["shell_hash"]
+            or assessment["records_digest"]
+            != digest([assessment[k]["record"] for k in ("old", "new")])
+        ):
+            raise StalePlan("换型对象、锁定或只读范围与写入条件不一致，请重新比选并确认。")
+        # Use the writer's actual checks, including the pattern type. An
+        # anchored exchange cannot fall back to this path by deleting a flag.
+        exchange_for(assessment)
+    except StalePlan:
+        raise
+    except (ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise StalePlan("换型资料或范围未确认，仅供查看。请核对原件后重新比选。") from exc
+
+
 def exchange_for(assessment):
     if (
         assessment.get("outcome") not in READY
@@ -850,17 +892,14 @@ def exchange_for(assessment):
     ):
         raise ValueError("换型资料或范围未确认，无法写入")
     pattern = _fixture_pattern(assessment)
-    permitted = None
-    target_mil = None
-    if pattern is not None:
-        auth = require_authorization(assessment)
-        for side in ("old", "new"):
-            profile = assessment[side]
-            measured = inspect_record(PortRecord.model_validate(profile["record"]))
-            if digest(profile.get("mm")) != digest(measured["mm"]):
-                raise StalePlan("换型尺寸与已确认的原始记录不一致。")
-        target_mil = tuple(float(auth["pcb"]["destination"][k]) for k in ("x", "y"))
-        permitted = frozenset(auth["operation"]["writable_nets"])
+    auth = require_authorization(assessment)
+    for side in ("old", "new"):
+        profile = assessment[side]
+        measured = inspect_record(PortRecord.model_validate(profile["record"]))
+        if digest(profile.get("mm")) != digest(measured["mm"]):
+            raise StalePlan("换型尺寸与已确认的原始记录不一致。")
+    target_mil = tuple(float(auth["pcb"]["destination"][k]) for k in ("x", "y"))
+    permitted = frozenset(auth["operation"]["writable_nets"])
     return Exchange(
         assessment["ref"],
         assessment["old"]["record"]["model"],
@@ -951,20 +990,26 @@ def verify_exchange(original, actual, spec, assessment, *, zones=()):
     if location.pcb_rotation != source.pcb_rotation or location.layer != source.layer:
         raise ValueError(f"{ref} 朝向或板面发生变化")
     permission = {}
-    if assessment.get("anchored"):
+    displacement_error = None
+    if assessment.get("anchored") or "authorization" in assessment:
         auth = require_authorization(assessment, original=original, spec=spec, receipt=True)
         cap = auth["max_shift_mm"]
-        travel = travel_mm(ref, pose(source), pose(location), cap)
-        measured = disk_displacement(original, actual, ref)
-        check_disk_travel(ref, measured, cap, sealed=auth.get("pcb"))
-        if pose(location) != auth["destination"]:
-            raise ValueError(f"{ref} 回读位置与确认位置不一致")
-        permission = {
-            "travel_mm": travel,
-            "max_shift_mm": cap,
-            "preview_only": False,
-            "pcb_displacement": measured,
-        }
+        try:
+            travel = travel_mm(ref, pose(source), pose(location), cap)
+            measured = disk_displacement(original, actual, ref)
+            check_disk_travel(ref, measured, cap, sealed=auth.get("pcb"))
+            if pose(location) != auth["destination"]:
+                raise ValueError(f"{ref} 回读位置与确认位置不一致")
+            permission = {
+                "travel_mm": travel,
+                "max_shift_mm": cap,
+                "preview_only": False,
+                "pcb_displacement": measured,
+            }
+        except ValueError as exc:
+            # Report the actual aperture conflict too, even when the raw
+            # coordinates already prove that this is not the approved pose.
+            displacement_error = exc
     if any(
         original.get_component(c.designator) != c for c in actual.components if c.designator != ref
     ):
@@ -991,7 +1036,11 @@ def verify_exchange(original, actual, spec, assessment, *, zones=()):
     )
     if not prior["ok"] or not computed["ok"]:
         reasons = " / ".join(p["message"] for p in prior["conflicts"] + computed["conflicts"])
+        if displacement_error:
+            reasons += f" / {displacement_error}"
         raise ValueError(f"{ref} 回读插口复算不符 · " + reasons)
+    if displacement_error:
+        raise displacement_error
     retention = {}
     mounts = {}
     if assessment.get("anchored"):

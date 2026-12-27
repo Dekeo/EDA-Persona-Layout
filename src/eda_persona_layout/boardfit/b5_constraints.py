@@ -1,6 +1,7 @@
 """Literal restrictions for the B5 teaching board. No inference from model output."""
 
 import re
+from decimal import Decimal
 
 from .b5_brief import EDGE_PREFIX, check_limits, normalize_wording
 from .brief_dimensions import record_dimensions
@@ -43,6 +44,29 @@ _MM = re.compile(
 _ZERO = re.compile(
     r"(?:零(?:毫米|mm)?|0(?:\.0{1,6})?)(?=$|[,，。;；、!！?？]|并|且|但|同时|以内)", re.IGNORECASE
 )
+_REPEATED_CAP = re.compile(
+    r"[,。;!](?:(?:请?注意|重申|提醒|再次?强调(?:一次)?)[,:]?)?"
+    r"(?P<label>上限|限值)(?:是|为|=|:)?"
+)
+
+
+def _repeated_cap(compact, previous):
+    """An adjacent restatement can confirm a cap, never set or change one."""
+    if previous.re is not _MM or not (label := _REPEATED_CAP.match(compact, previous.end())):
+        return None
+    reading = _MM.match(compact, label.end())
+    if (
+        not reading
+        or len(reading[1]) > 16
+        or not re.match(r"$|[,。;!]", compact[reading.end() :])
+        or _AMBIGUOUS_DIMENSION.match(compact, reading.end())
+        or Decimal(reading[1].translate(_DECIMAL_TEXT))
+        != Decimal(previous[1].translate(_DECIMAL_TEXT))
+    ):
+        return None
+    return label.start("label"), reading.end()
+
+
 # A unit on a measurement heading governs only that single reading.
 # Reject another suffix, arithmetic and unsupported continuations.
 _HEADING_MM = re.compile(
@@ -596,6 +620,11 @@ def _max_shift(text, ref, refs, brief):
                 prohibited=caps[-1] == 0,
                 value=caps[-1],
             )
+            if repeated := _repeated_cap(compact, value):
+                brief.record(
+                    repeated, ref, "shift", "limit", prohibited=caps[-1] == 0, value=caps[-1]
+                )
+                consumed.append(repeated)
         consumed.append((match.start(), value.end()))
 
     if 0 in caps:
@@ -628,6 +657,17 @@ def _max_shift(text, ref, refs, brief):
             "未能安全解释尺寸、方向或焊盘约束。目前只接受“位移不超过 0.30 mm”式上限或“原位换型”"
         )
     return min(caps, default=None), wording, pending
+
+
+def same_land_limits(text, ref, refs):
+    """Use the same displacement reader even without the ten-pad fixture.
+
+    The original B3 command still goes through the ordinary lock reader.
+    A budget does not cancel an explicit instruction to keep a part locked.
+    """
+    brief = Brief(text)
+    cap, _, pending = _max_shift(brief.normalized, ref, refs, brief)
+    return {"max_shift_mm": cap, "clarifications": pending, "basis": brief.ordered()}
 
 
 def _verbs(text, ref):
@@ -880,6 +920,11 @@ def constraints(text, ref, refs, nets):
     targets, omitted = _models(text, ref, nets, brief)
     cap, wording, pending = _max_shift(text, ref, refs, brief)
     pending.extend(directions)
+    pending.extend(
+        f"“{entry['text']}”仍需核实。请确认本次换型是否已取得写入许可，再重新比选。"
+        for entry in brief.basis
+        if entry["effect"] == "pending" and entry["action"] == "write"
+    )
     if not identified:
         pending.append(f"原文未指明换型对象。仅展示当前 {ref} 的分析，请明确位号后重新比选。")
     if re.search(rf"(?:{DENY}|不)(?:更换|换掉|替换|换)它", compact):

@@ -9,6 +9,7 @@ from pydantic import Field
 
 from ..core.mcu import mcu_issues
 from ..core.models import CircuitDesign, ComponentSpec, Model
+from ..core.passives import passive_issues
 
 
 class ElectricalFinding(Model):
@@ -141,6 +142,16 @@ def run_electrical_audit(
 
     for code, ref, message in mcu_issues(design):
         flag(code, "P1", [ref], [], message, "逐脚核对数据手册、供电、调试和 GPIO 排针")
+
+    for ref, message in passive_issues(design.components):
+        flag(
+            "E10_INVALID_VALUE",
+            "P1",
+            [ref],
+            [n for n in circuit.pins[ref].values() if n],
+            message,
+            "请按器件量纲填写完整标称值，保留原始输入供复核。",
+        )
 
     electrical_pins = {
         (c.designator, p.number): (c, p)

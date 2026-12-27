@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ..core.revision_meta import sha256
 from ..llm.local_gguf import LocalGGUF
 from ..llm.provider import LLMMessage
+from .brief_approval import WITHHELD_ACTION
 from .planner import DENY
 from .port_brief import _DEFERRED
 
@@ -173,6 +174,7 @@ def check_limits(text, ref, refs, *, allow_analysis=False):
         if allow_analysis:
             # "等我确认后再动板子" postpones the action. Keep checking the
             # rest of the sentence, including any independent geometry edits.
+            s = WITHHELD_ACTION.sub("；", s)
             s = _DEFERRED.sub("；", s)
         if not s:
             continue

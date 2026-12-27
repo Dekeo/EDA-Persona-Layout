@@ -14,6 +14,14 @@ from ..core.models import CircuitDesign
 from ..core.units import api_angle_to_file_angle, mm_to_pcb_mil
 
 _EDITIONS = ("lceda-pro", "easyeda-pro")
+_OFFLINE_QUERIES = {
+    ("--help",),
+    ("format", "validate"),
+    ("doc", "api"),
+    ("doc", "format"),
+    ("mode", "query"),
+    ("session", "list"),
+}
 
 
 def _windows_registry_executables(exe_names: tuple[str, ...]) -> list[Path]:
@@ -489,6 +497,15 @@ return {componentCount, netCount, ratlineCount, drcLeafCount, ok};
             logging.getLogger(__name__).info("Dry run: %r", cmd)
             data = {"ok": True, "dry_run": True}
             return CliExecResult(True, cmd, 0, json.dumps(data), "", True, data)
+        editor = cmd[0] == self.executable or Path(cmd[0]).stem.casefold() in _EDITIONS
+        if (
+            editor
+            and os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
+            and tuple(cmd[1:3]) not in _OFFLINE_QUERIES
+        ):
+            return CliExecResult(
+                False, cmd, 126, "", "离线运行仅支持只读查询与文件格式校验。", False
+            )
         try:
             stdin = None
             if "--code" in cmd and len(subprocess.list2cmdline(cmd)) > 24000:
@@ -497,6 +514,9 @@ return {componentCount, netCount, ratlineCount, drcLeafCount, ok};
                 cmd[offset : offset + 2] = ["--code-file", "-"]
             result = subprocess.run(
                 cmd,
+                # Windows can report a null executable in the Popen audit
+                # event unless it is supplied independently of the argv.
+                executable=cmd[0] if editor else None,
                 input=stdin,
                 capture_output=True,
                 text=True,

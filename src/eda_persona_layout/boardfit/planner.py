@@ -64,6 +64,20 @@ def design_template(text):
     """Recognise explicit choices among the two reviewed 555 circuits."""
     if re.search(r"\d\s*(?:厘米|英寸|(?:cm|mils?|inch(?:es)?)(?![a-z]))", text, re.IGNORECASE):
         raise ValueError("请把坐标和尺寸换算成毫米后再预览，避免单位歧义")
+    # A panel movement is not a change in circuit inventory. Resolve electrical
+    # quantities before a new-board template can be selected or a model asked.
+    from ..agents.generation_quantities import MAIN, read_quantities, require_supported
+
+    electrical = re.search(
+        r"主灯|呼吸|电池|电芯|锂电|供电|电源|指示灯|状态灯|[0-9０-９]\s*[sSｓＳ](?![a-zA-Z])", text
+    )
+    if electrical:
+        contract = read_quantities(text)
+        require_supported(contract)
+        lamp = contract["items"][MAIN]
+        motion = re.search(r"移|定位|坐标|锁定|固定", text)
+        if lamp["spans"] and (not motion or re.search(r"数量|制作|生成|新建|设计|需要", text)):
+            return "single" if lamp["expected"] == 1 else "ring"
     choices = set()
     for count, classifier in re.findall(
         r"(?<![\d.])(\d+|[一二三四五六七八九十百两]+)\s*(颗|个|盏|只)?\s*灯环", text

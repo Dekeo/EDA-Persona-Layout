@@ -158,9 +158,10 @@ def _load_json(name, raw, path):
 class PortWorkspace:
     """A single live source per draft and side. No client-selected output names or model URLs."""
 
-    def __init__(self, panel):
+    def __init__(self, panel, previews):
         self.panel = panel
         self.studio = panel.studio
+        self._previews = previews
         self._cards = OrderedDict()
         self._lock = Lock()
 
@@ -316,6 +317,8 @@ class PortWorkspace:
         if action == "b3-frozen":
             return self._frozen(body.get("id"))
         draft_id = body.get("draft")
+        if not isinstance(draft_id, str):
+            raise TypeError("请提供当前换型草稿。")
         with self.panel.lock:
             draft = self.panel.drafts.get(draft_id)
         if not draft:
@@ -328,9 +331,15 @@ class PortWorkspace:
                     raise ValueError("请选择需要撤销的换型计划")
                 self.studio.discard_replacements(draft, plan_id=rid)
                 return {"discarded": True}
-            self.studio.discard_replacements(draft)
             if action == "b3-plan":
-                return self._plan(draft, body)
+                # Reject a cancelled request before it can invalidate another
+                # tab's active plan. /discard does not take the materials lock.
+                request = self._previews.reserve(draft_id, body)
+                self.studio.discard_replacements(draft)
+                result = self._plan(draft, body)
+                self._previews.bind(request, result.get("id"))
+                return result
+            self.studio.discard_replacements(draft)
             if side not in ("old", "new"):
                 raise ValueError("请选择原件或替换件")
             if action == "b3-load":

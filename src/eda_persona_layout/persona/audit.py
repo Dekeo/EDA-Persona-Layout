@@ -1,5 +1,6 @@
 """Verify two saved projects independently of the layout model and PCB net names."""
 
+import os
 from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
@@ -62,7 +63,12 @@ def _client(root, bridge, parent):
 def bind_automatic_names(design, bridge, workdir):
     """Resolve only client-assigned names, and only by exactly equal pin sets."""
     source = design._eprj3_source
-    if not source.anonymous or not bridge or bridge.dry_run:
+    if (
+        not source.anonymous
+        or not bridge
+        or bridge.dry_run
+        or os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
+    ):
         return
     grouped = defaultdict(set)
     for pin, net in _client(source.root, bridge, workdir).items():
@@ -86,9 +92,12 @@ def bind_automatic_names(design, bridge, workdir):
 
 def verify_restyle_independent(original_dir, restyled_dir, bridge=None, *, net_rename_map=None):
     original, copy = Path(original_dir).resolve(), Path(restyled_dir).resolve()
-    if bridge is None and (exe := discover_lceda_executable()):
+    # A bridge provided for 'format validate' does not authorize a headless
+    # session. Always report the connectivity source that was actually used.
+    offline = os.getenv("EDA_PERSONA_OFFLINE_ONLY") == "1"
+    if not offline and bridge is None and (exe := discover_lceda_executable()):
         bridge = LcedaCliBridge(exe, dry_run=False)
-    live = bridge is not None and not bridge.dry_run
+    live = not offline and bridge is not None and not bridge.dry_run
     before, after = (
         _client(p, bridge, copy.parent) if live else _offline(p) for p in (original, copy)
     )

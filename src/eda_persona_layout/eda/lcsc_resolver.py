@@ -1,12 +1,14 @@
 """Select orderable devices from the client's LCSC catalogue in bounded batches."""
 
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from math import isclose
+from decimal import Decimal
 
 from ..core.models import CircuitDesign, ComponentSpec, PinDef
-from ..core.passives import PASSIVES, passive_kind, passive_value
+from ..core.passives import PASSIVES, nominal_si, passive_kind, passive_value
+from ..core.pin_identity import pin_number
 from .cli_bridge import LcedaCliBridge
 
 
@@ -187,7 +189,12 @@ def _component_kind(c: ComponentSpec) -> str:
 def _value(c):
     kind = _component_kind(c)
     if kind in PASSIVES.values():
-        return passive_value(kind, c.value) or passive_value(kind, c.name) or c.value.strip()
+        text = c.value if c.value != "" else passive_value(kind, c.name)
+        # Catalogue descriptions also support "10uF/16V". Parse the voltage
+        # separately in _passive_matches; never strip a free-form suffix.
+        if kind == "capacitor":
+            text = re.sub(r"[ \t]*/[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*[Vv][ \t]*\Z", "", text)
+        return text.strip() if _quantity(kind, text) is not None else ""
     return c.value.strip()
 
 
@@ -196,15 +203,15 @@ def _suggested_lcsc_id(c: ComponentSpec) -> str | None:
     pkg = _size(c.package) or c.package.upper()
     category = _component_kind(c)
     if category in PASSIVES.values():
-        qty = _quantity(_value(c))
+        qty = _quantity(category, _value(c))
         if qty is not None:
             if category == "capacitor" and "X7R" in desc:
-                if pkg == "0603" and isclose(qty, 1e-6):
+                if pkg == "0603" and qty == Decimal("1e-6"):
                     return "C59782"
-                if pkg == "0805" and isclose(qty, 1e-5):
+                if pkg == "0805" and qty == Decimal("1e-5"):
                     return "C408142"
             for (k, v, p), code in _COMMON_LCSC_BY_PASSIVE.items():
-                if PASSIVES[k] == category and p == pkg and isclose(qty, v):
+                if PASSIVES[k] == category and p == pkg and qty == Decimal(str(v)):
                     return code
         return None
     if category == "led":
@@ -273,7 +280,9 @@ def search_terms(c: ComponentSpec, *, edition: str = "mainland") -> list[str]:
         return []
     desc = f"{c.name} {c.package} {c.value}".upper()
     category = _component_kind(c)
-    value = _value(c).replace("Ω", "").replace("µ", "u").replace("μ", "u")
+    value = _value(c).replace("µ", "u").replace("μ", "u")
+    if category == "resistor":
+        value = value.removesuffix("Ω").removesuffix("Ω")
     intl = edition == "international"
     if any(k in desc for k in ("电位器", "POTENTIOMETER", "TRIMMER")):
         en = [f"{c.value} Potentiometer {c.package}".strip(), f"{c.value} Potentiometer".strip()]
@@ -355,50 +364,36 @@ def _identity(text):
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", str(text).lower())
 
 
-def _quantity(text):
-    """Parse a catalogue resistance or capacitance including its engineering prefix."""
-    match = re.fullmatch(
-        r"(\d+(?:\.\d+)?)\s*([pnuµμmkKM]?)(?:[rRΩfFhH]|(?i:ohms?))?", str(text).strip()
-    )
-    if match is None:
+def _quantity(kind, text):
+    try:
+        return nominal_si(kind, text)
+    except ValueError:
         return None
-    scales = {
-        "p": 1e-12,
-        "n": 1e-9,
-        "u": 1e-6,
-        "μ": 1e-6,
-        "µ": 1e-6,
-        "m": 1e-3,
-        "k": 1e3,
-        "K": 1e3,
-        "M": 1e6,
-        "": 1,
+
+
+def _extract_value(kind, attrs: dict, title: str, description: str):
+    keys = {
+        "resistor": ("Resistance", "阻值", "Value"),
+        "capacitor": ("Capacitance", "容值", "Value"),
+        "inductor": ("Inductance", "感值", "Value"),
     }
-    return float(match[1]) * scales[match[2]]
-
-
-def _extract_value(attrs: dict, title: str, description: str):
-    for key in ("Resistance", "Capacitance", "Inductance", "阻值", "容值", "感值", "Value"):
-        if (raw := attrs.get(key)) and (qty := _quantity(raw)) is not None:
-            return qty
-    for text in (description, attrs.get("LCSC Part Name", ""), title):
-        if not text:
-            continue
-        for match in re.finditer(
-            r"(?:阻值|容值)[:：]?\s*(\d+(?:\.\d+)?\s*[pnuµμmkKM]?(?:[rRΩfF]))|"
-            r"\b(\d+(?:\.\d+)?\s*[pnuµμmkKM](?:[rRΩfFhH]|(?=\b))|\d+(?:\.\d+)?\s*[rRΩ])\b",
-            str(text),
-        ):
-            token = match.group(1) or match.group(2)
-            if token and (qty := _quantity(token)) is not None:
-                return qty
-    return None
+    fields = [attrs[k] for k in keys[kind] if attrs.get(k) not in (None, "")]
+    if not fields:
+        fields = [
+            token
+            for text in (description, attrs.get("LCSC Part Name", ""), title)
+            if text and (token := passive_value(kind, str(text)))
+        ]
+    # A contradictory nominal or malformed dimension is not overridden by
+    # a more convenient label elsewhere in the catalogue entry.
+    values = {_quantity(kind, text) for text in fields}
+    return values.pop() if len(values) == 1 else None
 
 
 def _pin_role(name, number, usb):
-    name = name.upper().strip().strip("#~/")
+    name = unicodedata.normalize("NFKC", name).upper().strip().strip("#~/")
     if usb:
-        if re.fullmatch(r"(?:SHIELD|SHELL|EH|S)\d*", name) or re.fullmatch(r"(?:S|EH)\d+", number):
+        if re.fullmatch(r"(?:SHIELD|SHELL|EH|S)\d*", name):
             return "SHIELD"
         for pattern, role in (
             (r"VBUS\d*", "VBUS"),
@@ -413,7 +408,8 @@ def _pin_role(name, number, usb):
         "+": "A",
         "CATHODE": "K",
         "-": "K",
-        "PAD": "EP",
+        "EXPOSED PAD": "EP",
+        "EXPOSED_PAD": "EP",
         "BASE": "B",
         "COLLECTOR": "C",
         "EMITTER": "E",
@@ -421,6 +417,31 @@ def _pin_role(name, number, usb):
         "DRAIN": "D",
         "SOURCE": "S",
     }.get(name, name)
+
+
+def _special_ic_role(name):
+    """Roles that require an explicit matching instruction on an IC."""
+    role = re.sub(r"[\s_.-]", "", _pin_role(name, "", False))
+    if re.fullmatch(r"(?:NC|NOCONNECT|DNC|DONOTCONNECT)\d*", role):
+        return "NC"
+    if re.fullmatch(r"(?:EP|EXPOSEDPAD)\d*", role):
+        return "EP"
+    if re.fullmatch(r"(?:SHIELD|SHELL)\d*", role):
+        return "SHIELD"
+    if re.fullmatch(r"(?:PAD|THERMALPAD)\d*", role):
+        return "PAD"
+    return None
+
+
+def _ic_roles_match(component, numbers, remap):
+    claimed = set()
+    for pin in component.pins:
+        number = remap.get(pin.number, pin.number)
+        role = _special_ic_role(numbers[number])
+        if role != _special_ic_role(pin.name) or (role == "NC" and pin.net):
+            return False
+        claimed.add(number)
+    return all(_special_ic_role(numbers[n]) != "EP" for n in numbers.keys() - claimed)
 
 
 def _polar_pin_roles(c: ComponentSpec) -> dict[str, str]:
@@ -471,18 +492,19 @@ def _map_pins(c, numbers, usb, charger, polar=False):
         role = _pin_role(pin.name, pin.number, usb)
         if polar and role not in {"A", "K"} and pin.number in polar_roles:
             role = polar_roles[pin.number]
-        if usb and re.fullmatch(r"(?:NC|NO_CONNECT)\d*", role) and not pin.net:
+        if usb and _special_ic_role(role) == "NC":
+            if pin.net:
+                return None
             continue
         targets = roles.get(role, [])
-        if usb and role == "SHIELD" and not targets:
-            targets = roles.get("GND", [])
         if not targets:
             return None
         uses[tuple(targets)].append(pin)
     for targets, pins in uses.items():
         nets = {p.net for p in pins}
-        if len(nets) > 1:
-            # Distinct nets require individually identifiable contacts.
+        if len(nets) > 1 or (charger and max(len(targets), len(pins)) > 1):
+            # Distinct nets and repeated charger labels require explicit
+            # identities. USB parallel contacts have their own rules.
             if not all(p.number in targets for p in pins) or len(targets) != len(pins):
                 return None
             for p in pins:
@@ -493,11 +515,10 @@ def _map_pins(c, numbers, usb, charger, polar=False):
         remaining = [n for n in targets if n not in mapped.values()]
         if remaining:
             extras[pins[0].number] = remaining
-    if charger and roles.get("EP") and not any(n in mapped.values() for n in roles["EP"]):
-        ground = next((p.number for p in c.pins if p.name.upper() == "GND"), None)
-        if not ground:
-            return None
-        extras.setdefault(ground, []).extend(roles["EP"])
+    if charger and set(roles.get("EP", ())) - set(mapped.values()):
+        # An EP and a signal ground are separate requirements. Neither the
+        # family name nor the presence of a GND pin establishes an EP net.
+        return None
     return mapped, extras
 
 
@@ -539,9 +560,9 @@ def _passive_matches(c, category, attrs, text, package, title, description):
             return False
     if "SMD-CAN" in c.package.upper() and not re.search("CAP-SMD|SMD-CAN", family):
         return False
-    requested = _quantity(_value(c))
-    actual = _extract_value(attrs, title, description)
-    return requested is not None and actual is not None and isclose(requested, actual)
+    requested = _quantity(category, _value(c))
+    actual = _extract_value(category, attrs, title, description)
+    return requested is not None and requested == actual
 
 
 def _polarities(text, category):
@@ -771,7 +792,11 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
                 max_pins = max(max_pins, max_num + 8, pkg_pins + 4)
         if not pins or len(pins) > max_pins:
             continue
-        numbers = {str(p["pinNumber"]): str(p.get("pinName", "")).upper() for p in pins}
+        if any(not isinstance(p, dict) for p in pins):
+            continue
+        numbers = {pin_number(p.get("pinNumber")): str(p.get("pinName", "")).upper() for p in pins}
+        if None in numbers or len(numbers) != len(pins):
+            continue
         if momentary and len(numbers) != len(c.pins):
             continue
         if kind in {"header", "ph", "xh"} and len(numbers) != len(c.pins):
@@ -793,6 +818,8 @@ def select_candidate(c, devices, library_uuid, term, *, exact=False, fallback=Fa
         elif any(p.number not in numbers for p in c.pins):
             continue
         remap, parallel = mapping
+        if category == "ic" and not _ic_roles_match(c, numbers, remap or {}):
+            continue
         aliases = {
             "ANODE": "A",
             "CATHODE": "K",
@@ -1099,7 +1126,7 @@ def resolve_parts(
             _component_kind(c) == "capacitor"
             and c.package == "0603"
             and not c.lcsc_part
-            and isclose(_quantity(_value(c)) or 0, 1e-5)
+            and _quantity("capacitor", _value(c)) == Decimal("1e-5")
         ):
             alternatives[c.designator] = c.model_copy(update={"package": "0805"})
     suggested = {

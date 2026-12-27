@@ -1,4 +1,4 @@
-"""Bind the literal B5 brief to a single, reviewed synthetic exchange.
+"""Bind the original brief to one reviewed connector exchange.
 
 The inverse solver's proposed states and display deltas are deliberately
 absent. Both the writer and the reader can enforce the original permission.
@@ -19,7 +19,13 @@ from .brief_coverage import coverage_gaps
 from .brief_dimensions import dimension_conflicts
 from .panel import Draft
 from .pcb_travel import check_disk_travel, disk_displacement, native_plan
-from .store import StalePlan, evidence_bytes, verify_project, verify_readback
+from .store import (
+    StalePlan,
+    evidence_bytes,
+    require_recorded_evidence,
+    verify_project,
+    verify_readback,
+)
 
 VERSION = 2
 
@@ -71,7 +77,7 @@ def _revision(info, generation):
 def _operation(info, facts):
     ref, scope = info["ref"], info["scope"]
     return {
-        "kind": "synthetic_copy",
+        "kind": "synthetic_copy" if info.get("anchored") else "same_land_copy",
         "ref": ref,
         "fixed_refs": sorted(set(facts["refs"]) - {ref}),
         "writable_nets": sorted(scope["allowed"]),
@@ -96,7 +102,12 @@ def comparison_choice(info, generation, text):
 def _require_basis(text, ref, scope, facts):
     # Do this directly on the supplied evidence. Even if the consuming grammar
     # has the same omission at issue and confirmation, a veto still applies.
+    from .port_brief import write_permission
+
     try:
+        permission = write_permission(text, preliminary=True, operation="replace")
+        if not permission["allowed"]:
+            raise StalePlan("原文含只读约束。" + permission["reason"] + "请重新比选。")
         gaps = coverage_gaps(text, ref, scope)
         if conflicts := dimension_conflicts(facts, scope):
             raise StalePlan(conflicts[0])
@@ -118,14 +129,32 @@ def _require_basis(text, ref, scope, facts):
         raise StalePlan("原文限制依据不完整或与确认约束不一致。") from exc
 
 
+def _permission(info, text, scope, facts):
+    if info.get("anchored"):
+        return _require_basis(text, info["ref"], scope, facts)
+    # A direct B3 order has a separate explicit confirmation step. A B5
+    # comparison requires literal part and geometry coverage as well.
+    from .port_brief import write_permission
+
+    reading = write_permission(text, confirm_copy=True, operation="replace")
+    if not reading["allowed"]:
+        raise StalePlan("原文含只读约束。" + reading["reason"] + "请重新比选。")
+    return reading
+
+
 def freeze(draft, info, text, locked, protected, poses, facts):
     scope = info["scope"]
     ref = info["ref"]
-    approval = _require_basis(text, ref, scope, facts)
+    approval = _permission(info, text, scope, facts)
     origin = pose(draft.design.get_component(ref))
     travel_mm(ref, origin, poses[ref], scope["max_shift_mm"])
     return {
         "version": VERSION,
+        **(
+            {}
+            if info.get("anchored")
+            else {"family": "same_land", "pose_origin_mm": draft.design.board.origin.model_dump()}
+        ),
         # The outer v2 receipt and the approval reading have separate schemas.
         # Pre-reading receipts remain verifiable, never reusable as new plans.
         "approval": approval,
@@ -151,11 +180,12 @@ def freeze(draft, info, text, locked, protected, poses, facts):
 
 def require_authorization(info, *, original=None, spec=None, receipt=False):
     """Fail closed on missing keys, including the distinction between null and zero."""
-    from .replacement import _scope_from_inputs, _scope_inputs
+    from .replacement import _fixture_pattern, _scope_from_inputs, _scope_inputs
 
     auth = info.get("authorization")
     if not isinstance(auth, dict):
-        raise StalePlan("缺少 B5 原文与位移约束的确认证据。旧评审仅供只读查阅。")
+        group = "B5" if info.get("anchored") else "B3"
+        raise StalePlan(f"缺少 {group} 原文与位移约束的确认证据。旧评审仅供只读查阅，请重新比选。")
     try:
         scope = info["scope"]
         ref = info["ref"]
@@ -164,10 +194,21 @@ def require_authorization(info, *, original=None, spec=None, receipt=False):
         version = auth.get("version")
         if type(version) is not int or (version != VERSION and not (receipt and version == 1)):
             raise StalePlan("旧授权只可按原版本复核，不能签发新计划。请重新比选。")
+        same_land = auth.get("family") == "same_land"
+        if same_land:
+            if (
+                version != VERSION
+                or "anchored" in info
+                or "synthetic_fixture" in info
+                or _fixture_pattern(info) is not None
+                or "approval" not in auth
+                or not isinstance(auth.get("pose_origin_mm"), dict)
+            ):
+                raise StalePlan("原封装换型与已确认的资料类别不一致。")
+        elif info["anchored"] is not True or info["synthetic_fixture"] is not True:
+            raise StalePlan("固定脚换型仅限当前核对的合成夹具。")
         if (
             digest(auth) != info.get("authorization_digest")
-            or info["anchored"] is not True
-            or info["synthetic_fixture"] is not True
             or not isinstance(scope, dict)
             or digest(scope) != auth["scope_digest"]
             or ref != auth["ref"]
@@ -190,7 +231,7 @@ def require_authorization(info, *, original=None, spec=None, receipt=False):
         # and disk readback also have a board, so independently derive them.
         facts = auth["board"]
         if version == VERSION:
-            approval = _require_basis(text, ref, scope, facts)
+            approval = _permission(info, text, scope, facts)
             if (not receipt or "approval" in auth) and digest(auth.get("approval")) != digest(
                 approval
             ):
@@ -214,15 +255,16 @@ def require_authorization(info, *, original=None, spec=None, receipt=False):
             draft = Draft(
                 "", "reuse", original, spec, "", [], [], panel_locks=frozenset(facts["panel_locks"])
             )
-            facts = _scope_inputs(draft, ref, anchored=True, text=text)
+            facts = _scope_inputs(draft, ref, anchored=not same_land, text=text)
             if (
                 digest(facts) != digest(auth["board"])
                 or digest(spec.model_dump()) != info["shell_digest"]
                 or pose(original.get_component(ref)) != auth["origin"]
+                or (same_land and original.board.origin.model_dump() != auth["pose_origin_mm"])
             ):
                 raise StalePlan("原板的器件、网络或起始位置与确认约束不一致。")
         rebuilt = _scope_from_inputs(
-            facts, ref, text, auth["locked"], auth["protected"], anchored=True
+            facts, ref, text, auth["locked"], auth["protected"], anchored=not same_land
         )
         if version == 1:
             # V1 did not persist spans. Its stored digest was checked above.
@@ -326,14 +368,15 @@ def require_receipt(run):
     """A historical review can be inspected without gaining new write authority."""
     plan = run["plan"]
     info = plan.get("replacement", {})
-    if not info.get("anchored"):
+    if "replacement" not in plan:
         return
     root = Path(run["baseline"]["project"]).parent.parent
     try:
         raw = evidence_bytes(root / "constraints.json", run["evidence"]["constraints.json"])
         record = json.loads(raw)
         require_plan(plan, record["poses"])
-        require_authorization(info, receipt=True)
+        auth = require_authorization(info, receipt=True)
+        require_recorded_evidence(run)
         if (
             run["id"] != plan["id"]
             or run["baseline"]["hash"] != info["base_hash"]
@@ -341,10 +384,14 @@ def require_receipt(run):
             or record["approval_digest"] != plan["approval_digest"]
             or digest(record["authorization"]) != info["authorization_digest"]
             or record["protected_nets"] != plan["protected_nets"]
+            or record["zone_origin"] != "PCB lower-left, mm"
+            or ("pose_origin_mm" in auth and record["pose_origin_mm"] != auth["pose_origin_mm"])
+            or run["inputs"]["replacement_inputs"] != info["bindings"]
         ):
             raise StalePlan("磁盘上的换型约束和确认摘要不一致。")
     except (KeyError, TypeError, AttributeError) as exc:
-        raise StalePlan("缺少 B5 约束确认证据，旧评审仅供只读查阅。") from exc
+        group = "B5" if info.get("anchored") else "B3"
+        raise StalePlan(f"缺少 {group} 约束确认证据，旧评审仅供只读查阅。") from exc
 
 
 def require_saved_exchange(run, choice, manifests):

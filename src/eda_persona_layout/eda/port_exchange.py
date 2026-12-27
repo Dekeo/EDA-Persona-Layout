@@ -235,10 +235,9 @@ class Exchange:
     )
 
     def check_write(self, original, new):
-        if self.anchored_pattern is not None:
-            if self.write_guard is None:
-                raise ValueError("合成换型缺少本次确认的一次性写入授权。")
-            self.write_guard(self, original, new)
+        if self.write_guard is None:
+            raise ValueError("合成换型缺少本次确认的一次性写入授权。")
+        self.write_guard(self, original, new)
         self.check_source(original)
 
     def apply_position(self, block):

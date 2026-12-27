@@ -51,6 +51,8 @@ from ..placement.silkscreen import plan_silkscreen
 from ..placement.solver import PhysicsEnclosurePlacer
 from .architect import ArchitectAgent, ArchitectureContractError
 from .functional_plan import parts_and_terminals
+from .generation_quantities import RequirementError, require_supported
+from .generation_scope import inspect_request, require_generation_request
 from .repair_review import ReviewBaseline, repair_scope_errors, topology_id
 from .schemas import WORKFLOW_STAGES, AgentStepTrace, DesignBrief, WorkflowResult
 
@@ -137,6 +139,7 @@ def _generation_receipt(stage, project, result, proposal, observed):
     prefix = {"modules": "module", "terminals": "terminal"}[proposal["method"]]
     record = {
         "version": 3 if reviewed else 2,
+        "requirements_revision": result.delivery["requirements_revision"],
         **({"initial_call": calls[0]} if reviewed else {}),
         "input_sha256": result.provider_info["generation"]["wish_sha256"],
         "method": proposal["method"],
@@ -153,11 +156,16 @@ def _generation_receipt(stage, project, result, proposal, observed):
     (stage / f"{prefix}_origin.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
     )
-    with (stage / f"{prefix}_bom.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+    _write_bom(stage / f"{prefix}_bom.csv", observed, proposal["assembly"]["links"])
+
+
+def _write_bom(path, observed, links):
+    from ..boardfit.generation_evidence import BOM_FIELDS
+
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
         csv_out = csv.writer(stream)
-        csv_out.writerow(["位号", "名称", "数值", "封装", "模型选择项", "读回的逻辑接线"])
+        csv_out.writerow(BOM_FIELDS)
         for ref, part in observed.items():
-            links = proposal["assembly"]["links"]
             csv_out.writerow(
                 [
                     ref,
@@ -168,6 +176,74 @@ def _generation_receipt(stage, project, result, proposal, observed):
                     " ".join(f"{p}={net}" for p, net in part["pins"].items() if net),
                 ]
             )
+
+
+def _verify_intent(record, brief, *, method):
+    from ..boardfit.generation_evidence import verify_contract
+
+    current = inspect_request(brief.wish_text, single_only=method == "terminals")
+    require_supported(current)
+    verify_contract(record, text=brief.wish_text, current=current)
+
+
+def _check_staged_intent(record, result, stage, project, written):
+    """Read the private stage through both native readers before publishing any file."""
+    from ..boardfit.generation_evidence import (
+        CONTRACT_FILE,
+        REVIEW_FILE,
+        check_bom,
+        ensure_fulfilled,
+        review_requirements,
+    )
+
+    generation = result.provider_info["generation"]
+    method = generation["method"]
+    proposal = generation["proposals"][-1]
+    assembly = proposal.get("assembly", {})
+    prefix = {"modules": "module", "terminals": "terminal"}.get(method, "generation")
+    bom = stage / f"{prefix}_bom.csv"
+    observed = parts_and_terminals(written)
+    if prefix == "generation":
+        _write_bom(bom, observed, assembly.get("links", {}))
+    try:
+        data = check_bom(bom.read_bytes(), observed, assembly.get("links", {}))
+        sheet = Eprj3IO.read_schematic(project)
+        report = review_requirements(
+            record,
+            result.design,
+            method=method,
+            assembly=assembly,
+            pcb=written,
+            schematic=sheet,
+            bom=data,
+        )
+    except (ValueError, csv.Error) as exc:
+        raise RequirementError(f"盘上需求复验失败。{exc}", code="EXPORT_MISMATCH") from exc
+    ensure_fulfilled(report)
+    for name, item in [(CONTRACT_FILE, record), (REVIEW_FILE, report)]:
+        (stage / name).write_text(
+            json.dumps(item, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+        )
+    result.delivery.update(
+        requirement_check={"passed": report["passed"], "digest": digest(report)},
+        evidence_files=[CONTRACT_FILE, REVIEW_FILE, bom.name],
+    )
+
+
+def _verify_staged_package(stage, files, text):
+    """Reopen the exact byte inventory that will be published, including attachments."""
+    from ..boardfit.generation_check import inspect_generation
+
+    (stage / META_FILE).write_bytes(files[Path(META_FILE)])
+    report, verified = inspect_generation(stage, text)
+    if verified is None or verified.files.hashes != {
+        p.as_posix(): sha256(data) for p, data in files.items() if p != Path(META_FILE)
+    }:
+        reason = report.get("error") or "待写文件摘要与复验结果不同"
+        raise RequirementError(
+            f"写入前核对失败。{reason}。未发布工程，请核对原话和附件后重试。",
+            code="EXPORT_MISMATCH",
+        )
 
 
 def _repair_connections(design, actions, package):
@@ -244,7 +320,27 @@ class HardwareWorkflowOrchestrator:
         role_clients: dict[str, UnifiedLLMClient] | None = None,
         native_lcsc_build: bool = True,
         lceda_path: str | None = None,
+        reference_selection: dict | None = None,
+        reference_confirmation: dict | None = None,
     ):
+        self.reference_selection = None
+        self.reference_confirmation = None
+        if reference_selection is not None:
+            if (
+                primary_client.config.api_style != "mock"
+                or critic_client
+                or fallback_clients
+                or role_clients
+            ):
+                raise ValueError("离线样板核对只允许本地规则")
+            if (
+                not isinstance(reference_confirmation, dict)
+                or reference_confirmation.get("confirmed") is not True
+            ):
+                raise ValueError("请先明确确认选定的样板副本。")
+            self.reference_selection = reference_selection.copy()
+            self.reference_confirmation = reference_confirmation.copy()
+            native_lcsc_build = False
         if isinstance(primary_client, CircuitGGUF):
             if critic_client or fallback_clients or role_clients:
                 raise ValueError("本机电路生成不支持额外模型或回退")
@@ -371,7 +467,12 @@ class HardwareWorkflowOrchestrator:
         history=None,
         revision=None,
     ):
-        out = output_dir.resolve()
+        if not source and current_design is None:
+            from ..boardfit.store import output_path
+
+            out = output_path(output_dir)
+        else:
+            out = output_dir.resolve()
         cfg = self.primary_client.config
         labels = dict(self.role_models)
         result = WorkflowResult(
@@ -401,6 +502,15 @@ class HardwareWorkflowOrchestrator:
         active_architect = self.primary_client
         architect = None
         initial_requests = getattr(self.primary_client, "request_count", 0)
+        requirements = None
+        initial_brief = digest(brief.model_dump(mode="json"))
+        fresh_target = result.mode == "wish" and not out.exists()
+
+        def require_current_brief():
+            if digest(brief.model_dump(mode="json")) != initial_brief:
+                raise RequirementError(
+                    "生成期间原话或选项已变化。请按当前输入重新确认。", code="STALE_REQUIREMENTS"
+                )
 
         def advise(context):
             role = agent.lower()
@@ -534,6 +644,28 @@ class HardwareWorkflowOrchestrator:
         try:
             if not may_publish:
                 raise ValueError("Choose an output directory separate from the source project")
+            if result.mode == "wish":
+                if out.is_dir() and (
+                    (out / META_FILE).exists()
+                    or any(out.glob("*.eprj3"))
+                    or any(out.glob("*/*.eprj3"))
+                ):
+                    may_publish = False
+                    raise RequirementError(
+                        "输出目录已有工程或版本记录。请为本次生成选择新副本目录。",
+                        code="EXISTING_PROJECT",
+                    )
+                mode = getattr(self.primary_client, "generation_mode", "")
+                requirements = require_generation_request(brief)
+                if mode in {"modules", "terminals"} or self.reference_selection is not None:
+                    requirements = inspect_request(brief.wish_text, single_only=mode == "terminals")
+                    require_supported(requirements)
+                # Defaults still identify the kit that was proposed. Keep them
+                # available to the native readers even for a two-word brief.
+                if requirements:
+                    result.delivery["requirements_revision"] = requirements["revision"]
+                if self.reference_selection is not None:
+                    result.delivery["reference_confirmation"] = self.reference_confirmation
             result.active_skills, design_skills, review_skills = workflow_skills()
             architect = ArchitectAgent(
                 self.primary_client, self.fallback_clients, skill_context=design_skills
@@ -577,9 +709,12 @@ class HardwareWorkflowOrchestrator:
                 callback = architect_event if self.fallback_clients or on_event else None
                 if current_design is None:
                     try:
-                        _, design = architect.plan_from_wish(
-                            brief, result.style_profile, on_event=callback
-                        )
+                        if self.reference_selection is not None:
+                            _, design = architect.plan_reference(brief, self.reference_selection)
+                        else:
+                            _, design = architect.plan_from_wish(
+                                brief, result.style_profile, on_event=callback
+                            )
                     finally:
                         if (review := architect.terminal_review) is not None:
                             result.repair_rounds += 1
@@ -614,7 +749,9 @@ class HardwareWorkflowOrchestrator:
             llm_requested = False
             pending_review = None
             attempted = set()
-            check_functions = result.mode == "wish" and requests_breathing(brief.wish_text)
+            check_functions = result.mode == "wish" and (
+                bool(requirements) or requests_breathing(brief.wish_text)
+            )
 
             def electrical_revision(report):
                 nonlocal llm_requested, pending_review
@@ -708,6 +845,19 @@ class HardwareWorkflowOrchestrator:
                             reassessment=comparison,
                         )
                         raise _Halt(checked)
+            if requirements:
+                from ..boardfit.generation_evidence import ensure_fulfilled, review_requirements
+
+                proposal = architect.proposals[-1]
+                _verify_intent(requirements, brief, method=proposal["method"])
+                evidence = review_requirements(
+                    requirements,
+                    design,
+                    method=proposal["method"],
+                    assembly=proposal.get("assembly"),
+                )
+                ensure_fulfilled(evidence)
+                result.delivery["proposal_check"] = digest(evidence)
             agent = "Schematic"
             emit(
                 "phase_start",
@@ -831,13 +981,29 @@ class HardwareWorkflowOrchestrator:
                 else "正在生成立创EDA裸板工程…",
             )
             collect_notes()
+            if result.mode == "wish":
+                require_current_brief()
             self._deliver(
-                result, brief=brief, on_event=on_event, revision=revision, locked_poses=locks
+                result,
+                brief=brief,
+                on_event=on_event,
+                revision=revision,
+                locked_poses=locks,
+                requirements=requirements,
+                create_only=fresh_target,
+                before_install=require_current_brief if result.mode == "wish" else None,
             )
             return result
         except _Halt as exc:
             result.critic_report = exc.report
+        except RequirementError as exc:
+            result.critic_report = CriticReport.failure(2, str(exc))
+            result.critic_report.findings_by_designator["project"][0]["code"] = exc.code
+            if exc.record:
+                result.delivery["requirements"] = exc.record
         except (ValueError, OSError) as exc:
+            if result.mode == "wish" and isinstance(exc, FileExistsError):
+                may_publish = False
             code = (
                 2
                 if isinstance(exc, ArchitectureContractError)
@@ -845,12 +1011,24 @@ class HardwareWorkflowOrchestrator:
                 else 3
             )
             result.critic_report = CriticReport.failure(code, str(exc))
+            if isinstance(exc, ArchitectureContractError):
+                result.critic_report.findings_by_designator["project"][0]["code"] = (
+                    "PROPOSAL_INVALID"
+                )
+            elif isinstance(exc, FileExistsError) and result.mode == "wish":
+                result.critic_report.findings_by_designator["project"][0]["code"] = (
+                    "EXISTING_PROJECT"
+                )
         result.ok, result.exit_code = False, result.critic_report.exit_code
+        # A rejected private stage is discarded. Do not point failure diagnostics
+        # at attachments that were never delivered, or imply a disk check passed.
+        result.delivery.pop("evidence_files", None)
+        result.delivery.pop("requirement_check", None)
         trace("failed", "Workflow stopped", findings=result.critic_report.findings_by_designator)
         collect_notes()
         if may_publish:
             try:
-                self._deliver(result, revision=revision)
+                self._deliver(result, revision=revision, create_only=fresh_target)
             except (OSError, ValueError) as exc:
                 result.exit_code = 3
                 result.critic_report = CriticReport.failure(3, str(exc))
@@ -950,12 +1128,27 @@ class HardwareWorkflowOrchestrator:
             progress(warning)
         return project
 
-    def _deliver(self, result, *, brief=None, on_event=None, revision=None, locked_poses=None):
+    def _deliver(
+        self,
+        result,
+        *,
+        brief=None,
+        on_event=None,
+        revision=None,
+        locked_poses=None,
+        requirements=None,
+        create_only=False,
+        before_install=None,
+    ):
         out = result.output_dir
         artifacts = {}
         with TemporaryDirectory() as tmp:
             stage = Path(tmp)
             if result.ok:
+                if requirements:
+                    _verify_intent(
+                        requirements, brief, method=result.provider_info["generation"]["method"]
+                    )
                 result.design.require_integrity()
                 project = self._native_delivery(result, stage, brief, on_event, locked_poses)
                 design = result.design
@@ -1007,6 +1200,10 @@ class HardwareWorkflowOrchestrator:
                     errors = [*equivalent.diff_errors, *verify_pin_connections(written)]
                     if errors:
                         raise ValueError("Export verification: " + "; ".join(errors))
+                if requirements:
+                    if result.delivery["mode"] == "native":
+                        written = Eprj3IO.read(project)
+                    _check_staged_intent(requirements, result, stage, project, written)
                 verify_breakout_routing(design, result.delivery)
                 if design.metadata.get("mcu_breakout") and result.delivery["mode"] == "offline":
                     verify_copper_paths(
@@ -1034,6 +1231,13 @@ class HardwareWorkflowOrchestrator:
                         '{"mode":"bare_board"}', encoding="utf-8"
                     )
                 artifacts["eprj3"] = str(out / project.name / f"{project.name}.eprj3")
+                notes = result.critic_report.llm_review_notes
+                if requirements and notes:
+                    result.delivery["critic_advice"] = {
+                        "model": result.provider_info["role_models"]["critic"],
+                        "count": len(notes),
+                        "sha256": digest(notes),
+                    }
             (stage / "critic_report.json").write_text(
                 result.critic_report.model_dump_json(indent=2), encoding="utf-8"
             )
@@ -1066,10 +1270,38 @@ class HardwareWorkflowOrchestrator:
                 files[Path(META_FILE)] = meta.model_dump_json(indent=2).encode()
             if result.ok and Path(artifacts["eprj3"]).exists():
                 require_closed_in_editors(Path(artifacts["eprj3"]).parent, self.lceda_path)
-            publish_files(out, files)
+            if result.ok and requirements:
+                if result.delivery["mode"] == "offline":
+                    _verify_staged_package(stage, files, brief.wish_text)
+                _verify_intent(
+                    requirements, brief, method=result.provider_info["generation"]["method"]
+                )
+            if result.mode == "wish":
+                from ..boardfit.store import output_path
+
+                if output_path(out) != out:
+                    raise ValueError("本地输出位置已变化。请为本次生成重新选择目录。")
+                if out.exists() and any((out / p).exists() for p in files):
+                    raise FileExistsError("目标已有同名文件，为保护原件请重新选择新目录。")
+            publish_files(
+                out,
+                files,
+                create_only=create_only,
+                exclusive=result.mode == "wish",
+                before_install=before_install,
+            )
             if result.ok:
                 result.project_files = [out / rel for rel in files if rel.parts[0] == project.name]
             artifacts.update(
-                {p.stem: str(out / p) for p in files if len(p.parts) == 1 and p.name != META_FILE}
+                {
+                    p.stem: str(out / p)
+                    for p in files
+                    if len(p.parts) == 1
+                    and p.name != META_FILE
+                    and (
+                        result.provider_info["generation"]["method"] != "mock"
+                        or p.name not in result.delivery.get("evidence_files", [])
+                    )
+                }
             )
             result.artifacts = artifacts

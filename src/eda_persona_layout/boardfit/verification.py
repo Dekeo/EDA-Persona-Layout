@@ -33,7 +33,7 @@ from ..placement.local_revision import enforce_protected
 from ..placement.metrics import evaluate_layout
 from ..placement.wire_sizes import WireSizes, require_gauges
 from .panel import panel_errors
-from .store import StalePlan, project_files, project_hash, verify_readback
+from .store import StalePlan, project_files, project_hash, verify_readback, verify_saved_sources
 
 
 def save(path, data):
@@ -130,7 +130,9 @@ def verify_saved_design(design, *, generated_kit=False):
 
 def verify_kit_readback(design):
     """Use saved copper, embedded sheet symbols and footprint records before publishing."""
+    verify_saved_sources(design)
     copper = verify_saved_design(design, generated_kit=True)
+    verify_saved_sources(design)
     return {
         k: copper[k] for k in ("saved_pad_count", "mounting_drills_mm", "schematic", "clearance")
     }

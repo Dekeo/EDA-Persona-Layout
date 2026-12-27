@@ -7,8 +7,12 @@ can narrow the permitted work, never grant write access or choose a part.
 import re
 
 from .brief_approval import (
+    OPERATIONS,
     approval_holds,
+    approval_record,
     current_copy_request,
+    declared_operation,
+    incompatible_grants,
     not_a_hold,
     question_with_order,
     source_only,
@@ -144,7 +148,9 @@ _STOP_AT = (
     r"|(?:分析|核对|评估|试算|预览|比选|评审)完[成毕]?就停下?"
 )
 _DEFER = rf"(?:暂时|暂且|暂|先)?(?:{_DENY}|不需要|不用|无需|无须|不必|不想|不打算|不希望|暂缓|暂停|停止|避免)"
-_MODIFIERS = r"(?:真的?|替我|帮我|给我|让|用户|软件|去|再|直接|实际|正式|马上|立即|擅自|自动){0,3}"
+_MODIFIERS = (
+    r"(?:真的?|你们?|您|替我|帮我|给我|让|用户|软件|去|再|直接|实际|正式|马上|立即|擅自|自动){0,3}"
+)
 _PURPOSE = r"(?:(?:为|为了)(?:本次|这次|此次|当前|本轮)?(?:评估|分析|试算|验证|比对|检查|测试)而?)?"
 _LOCAL_PART = (
     r"板框|开孔|侧孔|孔位|孔口|安装孔|螺丝孔|支柱|螺柱|板厚|按键|按钮|开关|灯窗|灯位|指示灯|面板|外壳|壳体|原壳|旧壳|机壳|"
@@ -167,7 +173,7 @@ _EXECUTE = r"(?:执行|实施|实施到|落实|应用|进行|作出?|做出?|落
 # Keep the gap to the predicate bounded and reject unrelated intervening nouns.
 _QUALIFIERS = (
     r"(?:现阶段|暂时|暂且|目前|这[次回轮]|本[次轮]|当前|现在|一律|一概|全都|统统|全部|"
-    r"绝对|一并|务必|必须|仍然?|还是?|都|均|也|请|暂|先){0,4}"
+    r"绝对|一并|务必|必须|仍然?|还是?|都|均|也|请|暂|先|一点|一丁点|丝毫){0,4}"
 )
 _SUSPEND = (
     r"(?:(?:暂停|暂缓|停止|搁置|推迟|延后|取消)(?:执行|进行)?|(?:暂时?|先)?"
@@ -175,7 +181,7 @@ _SUSPEND = (
 )
 _PENDING_WORK = (
     rf"(?:改板|写操作|{_CHANGE}{_BOARD}|{_BOARD}(?:上|中|里|内)?的?{_CHANGE}|"
-    rf"(?:回写|写入|落盘|另存|保存)(?:{_BOARD})?|(?:创建|生成|新建){_BOARD}|"
+    rf"(?:回写|写入|写盘|落盘|落板|出板|另存|保存)(?:{_BOARD})?|(?:创建|生成|新建){_BOARD}|"
     r"(?:所有|任何|本轮|这次|本次)(?:修改|改动|变更))"
     rf"(?:相关)?的?(?:操作|工作|步骤|任务|动作|计划|这一步|这件事)?{_QUALIFIERS}{_SUSPEND}"
 )
@@ -186,8 +192,8 @@ _EDIT = (
     rf"(?:(?:(?:对|关于)?{_SUBJECT}的?)?(?:{_REPLACE}|{_CHANGE}|换件|替代|改型)"
     rf"(?:{_SUBJECT}|件)?(?:的?(?:方案|内容|操作|结果|建议|申请|计划|决定))?|方案)"
 )
-_APPLY = r"(?:应用|落实|实施|执行|同步|写回|写入|写进|更新|提交|反映|落地)"
-_ORIGINAL_FILE = r"(?:原件|原版|(?:原(?:有|始|来)?的?|源|旧|老)(?:(?:工程|项目|设计|PCB|原理图|板)(?:文件)?|文件))"
+_APPLY = r"(?:应用|落实|实施|执行|同步|写回|写入|写进|更新|提交|反映|落地|落(?=[到在入至]))"
+_ORIGINAL_FILE = r"(?:原件|原版|(?:原(?:有|始|来)?的?|源|旧|老)(?:(?:工程|项目|设计|PCB|原理图|图纸|图|板)(?:文件)?|文件))"
 # A prohibition shared by an original and a copy also governs the copy.
 # Keep an intervening new verb out of the list ("原件不改，并另存副本").
 _LIST_JOIN = r"(?:以及|和|与|及|或者?|、)"
@@ -222,6 +228,13 @@ _WRITE = (
     r"出(?:新)?(?:板|文件|副本|工程)|写入|回写|写回|写(?!入|回)|覆盖|存盘|落板(?:操作)?)"
 )
 _END_ACTION = r"(?=$|[,，。!！?？;；、]|并|且|但|同时|再|或|就|吧|哦|啊|了|为止)"
+# A shared negative applies to the coordinated operations up to, but
+# never across, their object. "不要确认并保存" and "禁止接受或另存".
+_NEGATIVE_LIST = (
+    rf"(?:(?:接受|确认|批准|核准|审核|执行|提交|修改|更换|保存|另存|写入)"
+    rf"(?:{_LIST_JOIN}|并且?|且)){{1,6}}"
+    rf"(?:直接)?{_WRITE}(?!{_ORIGINAL_FILE}|{_REPORT})"
+)
 _CONFIRM = (
     r"(?:(?:我|本人|人工|用户|客户|工程师)的?)?(?:明确|再次|最终|最后|书面|手动|另行|重新|另作|另外)?"
     r"(?:同意|批准|确认|确定|认可|许可|授权|点头|拍板|说(?:可以|行|好)|签字|签核)(?:方案|结果|报告|型号|范围|一下)?"
@@ -270,10 +283,13 @@ _READ_ONLY = re.compile(
     rf"(?:(?:和|与|及|、|以及){_BOARD})*(?:上|里|中|内)?(?:进行|做|作)?"
     rf"{_QUANTITY}(?:{_CHANGE}|{_WRITE}|{_EXECUTE}|{_REPLACE}|动|改)"
     rf"|{_APPLY_EDIT}"
+    rf"|{_NEGATIVE_LIST}"
     rf"|(?:进行|做|作|开展)?{_QUANTITY}写操作"
     rf"|(?:落实|实施|应用)(?:到|在){_QUANTITY}{_BOARD}"
     rf"|(?:把|将){_QUANTITY}{_CHANGE}(?:内容)?{_WRITE}(?!(?:到|至|在|入)?{_ORIGINAL_FILE})"
-    rf"|(?:产生|建立|新建|创建|写出|拷贝){_QUANTITY}{_BOARD}"
+    rf"|(?:把|将)(?:设计|分析|比选|比较|试算|评估)?(?:结果|结论|方案|{_CHANGE})"
+    rf"(?:另存|保存|存|写)(?:为|成|进|入|到){_QUANTITY}{_BOARD}"
+    rf"|(?:产生|建立|新建|创建|写出|拷贝|留下?){_QUANTITY}(?:改版|合成|独立)?{_BOARD}"
     rf"|(?:做出?|给出?|输出|交付|提供|画|绘制){_QUANTITY}(?:PCB|电路板|工程文件|工程副本)"
     r"(?=$|[。;,!?]|并|且|和|或|了|就)"
     rf"|(?:做|进行|执行|实施){_MODIFIERS}落板(?:操作)?"
@@ -316,7 +332,7 @@ _FIRST_LOOK = re.compile(
 )
 
 
-def read_only_matches(compact, *, preliminary=False):
+def read_only_matches(compact, *, preliminary=False, operation=None):
     """Yield positive evidence in compact NFKC text for both policy and highlighting."""
     literal = [
         m
@@ -327,6 +343,7 @@ def read_only_matches(compact, *, preliminary=False):
     for gate in approval_holds(compact):
         if not any(m.start() <= gate.start() and gate.end() <= m.end() for m in literal):
             yield gate
+    yield from incompatible_grants(compact, operation)
 
 
 def _literal_limits(compact, *, preliminary):
@@ -440,14 +457,13 @@ def _literal_limits(compact, *, preliminary):
 _COPY_STEP = re.compile(r"确认之?后再(?:生成|创建|写入?|另存|保存)新?(?:工程|项目)?副本")
 
 
-def preview_only(text, *, preliminary=False, confirm_copy=False):
+def _write_limits(compact, *, preliminary, confirm_copy, operation):
     """B3's existing second confirmation can govern a standalone copy step.
 
     A named approver, a wait, a board action or any separate restriction
     remains a deferral. The B5 evidence path always uses every match.
     """
-    compact = re.sub(r"\s+", "", "".join(normalized_chunks(text)))
-    for match in read_only_matches(compact, preliminary=preliminary):
+    for match in read_only_matches(compact, preliminary=preliminary, operation=operation):
         if (
             confirm_copy
             and match.lastgroup == "deferred"
@@ -456,5 +472,79 @@ def preview_only(text, *, preliminary=False, confirm_copy=False):
             and (match.end() == len(compact) or compact[match.end()] in ",。;.!?")
         ):
             continue
-        return True
-    return False
+        yield match
+
+
+def preview_only(text, *, preliminary=False, confirm_copy=False, operation=None):
+    """Return a veto only. Absence of a veto is not a write token."""
+    compact = re.sub(r"\s+", "", "".join(normalized_chunks(text)))
+    return any(
+        _write_limits(
+            compact, preliminary=preliminary, confirm_copy=confirm_copy, operation=operation
+        )
+    )
+
+
+def write_permission(text, *, preliminary=False, confirm_copy=False, operation=None):
+    """Explain the planner's literal veto without manufacturing a credential.
+
+    Offsets refer to the original text. A pending, denied or analysis-only
+    clause takes precedence over a positive clause. An ordinary work order
+    can still request a preview without containing a formal grant.
+    """
+    from .brief_evidence import Brief
+
+    brief = Brief(text)
+    for m in _write_limits(
+        brief.compact, preliminary=preliminary, confirm_copy=confirm_copy, operation=operation
+    ):
+        brief.record_veto(m)
+    reading = approval_record(
+        text,
+        {
+            "basis": brief.ordered(),
+            "user_locked": False,
+            "file_locked": False,
+            "preview_only": bool(brief.basis),
+            "clarifications": [],
+        },
+        include_context=True,
+    )
+    reason = "未读到独立禁写条件。核对计划后仍需人工确认。"
+    status = "implicit"
+    if brief.basis:
+        status = "blocked"
+        priority = {"denied": 0, "pending": 1, "analysis": 2, "stated": 3}
+        event = min(reading["events"], key=lambda e: priority[e["timing"]])
+        reason = {
+            "denied": "禁止写入或许可已经失效",
+            "pending": "尚需满足审批或前置条件",
+            "analysis": "仅供分析或未明确要求写入",
+        }[event["timing"]]
+        if event["object"] == "授权对象不符":
+            reason = f"中的许可不适用于{OPERATIONS[operation]}"
+        snippet = event["text"]
+        quoted = f"「{snippet}」" if "“" in snippet else f"“{snippet}”"
+        if field := event.get("field"):
+            decision = f"为“{answer['text']}”" if (answer := event["answer"]) else "为空或缺列"
+            quoted = f"工单中“{field['text']}”的决定{decision}，"
+        reason = f"{quoted}{reason}。请按实际许可更新完整原话，再重新核对。"
+    elif any(
+        e["timing"] == "stated" and e["destination"] == "copy" and e["action"]
+        for e in reading["events"]
+    ):
+        status = "declared"
+        reason = "原话含副本操作许可声明。仍需核对范围并人工确认。"
+    elif operation and (event := declared_operation(brief, operation)):
+        reading["events"].append(event)
+        status = "declared"
+        reason = f"原话含{OPERATIONS[operation]}许可声明。仍需核对范围并人工确认。"
+    return {
+        "allowed": not brief.basis,
+        "status": status,
+        "reason": reason,
+        "events": reading["events"],
+        "context": reading["context"],
+        **({"operation": operation} if operation is not None else {}),
+        **({"prerequisites": reading["prerequisites"]} if "prerequisites" in reading else {}),
+    }

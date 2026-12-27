@@ -69,7 +69,7 @@
     for(let i=0;i<raw.length;i+=16384) chunks.push(String.fromCharCode(...raw.subarray(i,i+16384)));
     return btoa(chunks.join(""));
   }
-  window.BoardFitPortDesk=api=>{
+  window.BoardFitPortDesk=(api,revokeOnExit)=>{
     const dialog=el("dialog",undefined,"b3-desk");
     dialog.id="b3-desk";
     dialog.setAttribute("aria-labelledby","b3-title");
@@ -80,6 +80,7 @@
     dialog.append(header,main,notice,footer);
     document.body.append(dialog);
     let draft,ref,options,submit,plan,measured,readonly=false,locked=false,side="old",key="offset",scope=false;
+    let pending=null,version=0,expired=false;
     let cards={},urls=[],marking=false,zoomed=false,patternError="";
     let activeField,sourceTitle,graphic,rect,srcAnnotation,sourceUnit,allFields;
     const get=id=>dialog.querySelector("#b3-"+id);
@@ -104,12 +105,31 @@
       }
     }
     function discard() {
+      version++;
+      if(pending) api("discard",pending).catch(()=>{});
+      pending=null;
       if(plan?.id&&!readonly&&draft?.id) {
         const id=plan.id;
         api("b3-discard",{draft:draft.id,id}).catch(()=>{});
       }
       if(!readonly) plan=null;
     }
+    function exitPreview() {
+      if(readonly||(!dialog.open&&!pending&&!plan?.id)) return;
+      version++;
+      if(pending||plan?.id) revokeOnExit(pending||{id:plan.id});
+      pending=plan=null;
+      scope=false;
+      expired=true;
+    }
+    function restorePreview(event) {
+      if(!event.persisted||!expired||readonly||!dialog.open) return;
+      expired=false;
+      sheet();
+      message("已离开过此页面。请重新确认换型范围并预览。");
+    }
+    window.addEventListener("pagehide",exitPreview);
+    window.addEventListener("pageshow",restorePreview);
     dialog.oncancel=e=>{
       if(locked) e.preventDefault();
       else discard();
@@ -648,14 +668,33 @@
     }
     async function preview() {
       await task("正在核对原壳、焊盘和局部改线范围",async()=>{
+        const current=++version;
         await fileCheck();
-        const data={...options,draft:draft.id,ref,approve_scope:scope};
+        if(version!==current||!dialog.open) return;
+        const marker={draft:draft.id,request_id:crypto.randomUUID().replaceAll("-","")};
+        const data={...options,...marker,ref,approve_scope:scope};
         if(cards.old.identified&&cards.old.assignment?.trim()) data.original_assignment={
           base_hash:draft.base_hash,ref,model:cards.old.record.model,evidence:cards.old.assignment,confirmed:true,
         };
         for(const k of ["old","new"]) data[k]={token:cards[k].token,record:cards[k].record};
-        plan=await api("b3-plan",data);
-        compare();
+        pending=marker;
+        try {
+          const response=await api("b3-plan",data);
+          if(pending!==marker||version!==current||!dialog.open) {
+            if(response.id) await api("discard",{id:response.id});
+            return;
+          }
+          plan=response;
+          compare();
+        } catch(e) {
+          if(pending===marker) {
+            plan=null;
+            await api("discard",marker).catch(()=>{});
+            throw e;
+          }
+        } finally {
+          if(pending===marker) pending=null;
+        }
       });
     }
     function goToField(k,name) {
@@ -670,6 +709,38 @@
       else if(name==="assignment") get("assignment")?.focus();
       else if(name==="scope") get("scope")?.focus();
       else locate(key,true);
+    }
+
+    function showTravel(container,info) {
+      const scope=info.scope,cap=scope.max_shift_mm;
+      // Show the exact limit even when it has finer precision than the
+      // dimension table. A missing old field does not mean unlimited travel.
+      const millimetres=value=>Number.isFinite(value)&&Number(value.toFixed(3))===value
+        ?value.toFixed(3):String(value);
+      const terms=(scope.basis||[]).filter(x=>x.action==="shift"&&x.subject===info.ref);
+      const deferred=terms.some(x=>x.effect==="pending");
+      const constraints=terms.filter(x=>x.effect==="limit"||x.value===0);
+      const limit=deferred?"位移上限待核":cap===undefined?"旧档未记录位移上限":
+        cap===null?"原话未指定限移值":"位移上限 "+millimetres(cap)+" mm"+(cap===0?" · 只可原位":"");
+      const evidence=[...new Set(constraints.map(x=>"「"+x.text+"」"))].join("、");
+      const source=el("p",limit+(evidence?"　原话 "+evidence:""),deferred?"caution":"");
+      source.id="b3-travel-limit";
+      container.append(source);
+      if(!readonly) return;
+      const raw=measured?.pcb_displacement;
+      if(!raw || !Number.isFinite(measured.travel_mm)) {
+        container.append(el("p","缺少 PCB 位移回读记录，请从原板重新比选。","caution"));
+        return;
+      }
+      const value=el("p","PCB 回读位移 "+millimetres(measured.travel_mm)+" mm　·　其余 "+
+        raw.unchanged_other_components+" 件位姿未变",measured.passed?"pv-ok":"caution");
+      value.id="b3-travel-measured";
+      container.append(value);
+      const axes=position=>["x","y"].map(k=>position[k]).join(", ");
+      container.append(add(el("details",undefined,"b3-trace"),el("summary","查看 PCB 原始坐标"),
+        el("p","原位　("+axes(raw.origin)+") mil"),
+        el("p","回读　("+axes(raw.destination)+") mil"),
+        el("p","每 mil 为 "+raw.mm_per_mil+" mm，按未舍入坐标核对二维位移。")));
     }
 
     function compare() {
@@ -709,6 +780,7 @@
         el("p",d?ref+" 封装原点　ΔX "+signed(d[0])+"　ΔY "+signed(d[1])+" mm　·　其余器件固定":"未取得可用的补偿位姿"),
         el("p",plan.must_not_change.join("、")+"保持原样。"),
         el("p","直连可改　"+(info.scope.allowed.join("、")||"无")+"　·　保护 "+info.scope.protected.length+" 网"));
+      showTravel(change,info);
       if(route) change.append(el("p","预演改线　"+(route.changed_nets.join("、")||"无")+"　·　总长 "+fmt(route.track_length_mm)+" mm　·　"+route.via_count+" 个过孔","pv-ok"));
       if(info.original_assignment) change.append(el("p","原板未标型号，旧料经人工核定　"+info.original_assignment.evidence,"caution"));
       const limits=info.conditions||{},sweep=measured?.plug||info.plug;
@@ -731,8 +803,9 @@
       else if(ready) {
         footer.append(el("span","写入独立工程副本，随后可拒绝、接受或回滚。"),
           button("确认生成换型副本",()=>task("正在核对文件摘要",async()=>{
-            await fileCheck();
             const result=plan;
+            await fileCheck();
+            if(plan!==result||!result?.id||!dialog.open) return;
             plan=null;
             dialog.close();
             submit(result);
@@ -770,7 +843,12 @@
         ref=info.ref;side="new";key="offset";patternError="";
         compare();show();
       },
-      dispose(){revoke();dialog.remove();cards={};},
+      dispose(){
+        discard();
+        window.removeEventListener("pagehide",exitPreview);
+        window.removeEventListener("pageshow",restorePreview);
+        revoke();dialog.remove();cards={};
+      },
     };
   };
 })();

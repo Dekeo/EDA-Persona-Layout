@@ -2,6 +2,35 @@
 
 from typing import Any
 
+# The offline writer leaves these settings to the project. No mask opening,
+# paste aperture or thermal relief can be inferred from a null override.
+PAD_RULE_FIELDS = (
+    "connectMode",
+    "spokeSpace",
+    "spokeWidth",
+    "spokeAngle",
+    "topSolderExpansion",
+    "bottomSolderExpansion",
+    "topPasteExpansion",
+    "bottomPasteExpansion",
+)
+
+
+def check_fixture_pad_values(row, label, *, binding):
+    """Only for authored teaching and exchange fixtures, never for vendor parts."""
+    kind = "PAD_NET" if binding else "PAD"
+    if row.get("partitionId") is not None:
+        raise ValueError(f"{label} {kind} 分区与本地合成定义不一致")
+    for field, default in (("padLen", None), ("propagationDelay", 0)):
+        value = row.get(field, default)
+        if type(value) not in (int, float) or value != 0:
+            raise ValueError(f"{label} {kind}.{field} 必须是合成定义中的零值")
+    if not binding:
+        for field in PAD_RULE_FIELDS:
+            if field not in row or row[field] is not None:
+                raise ValueError(f"{label} {kind}.{field} 未按合成定义继承热焊、阻焊或助焊规则")
+
+
 _STROKE = {
     "strokeColor": None,
     "strokeWidth": None,

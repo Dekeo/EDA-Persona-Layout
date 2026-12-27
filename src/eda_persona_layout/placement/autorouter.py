@@ -124,7 +124,16 @@ def verify_copper_paths(design, pads, routing, *, only=None):
     by_net = defaultdict(list)
     tracks = defaultdict(list)
     vias = defaultdict(list)
+    assigned = {}
     for pad in pads:
+        key = pad.ref, pad.number
+        if (
+            key in assigned
+            and (assigned[key] or pad.net)
+            and (only is None or assigned[key] in only or pad.net in only)
+        ):
+            raise ValueError(f"{pad.ref}.{pad.number} 实体焊盘编号重复，无法核对连通")
+        assigned[key] = pad.net
         if pad.net:
             by_net[pad.net].append(pad)
     for t in routing["tracks"]:
@@ -136,11 +145,13 @@ def verify_copper_paths(design, pads, routing, *, only=None):
         name = net.net_name
         if only is not None and name not in only:
             continue
-        if len(net.nodes) < 2 and not (tracks[name] or vias[name]):
+        # A logical terminal can feed more than one physical land. Check
+        # reachability of every contact, without changing the logical graph.
+        contacts = {(pad.ref, pad.number) for pad in by_net[name]}
+        nodes = [*net.nodes, *sorted(contacts.difference(net.nodes))]
+        if len(nodes) < 2 and not (tracks[name] or vias[name]):
             continue
-        missing, count, examples = connected(
-            design, net.nodes, by_net[name], tracks[name], vias[name]
-        )
+        missing, count, examples = connected(design, nodes, by_net[name], tracks[name], vias[name])
         if missing or count:
             failures.append(
                 {

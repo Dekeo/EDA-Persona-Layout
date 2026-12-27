@@ -7,7 +7,9 @@ from collections import defaultdict
 from ..core.units import mm_to_pcb_mil
 from .eprj3_stream import _document, _Editor, compact
 from .package_geometry import header_length, package_pads
+from .record_defaults import PAD_RULE_FIELDS
 from .schematic_symbols import pin_text, symbol_drawing, symbol_pins
+from .teaching_footprints import teaching_footprint, teaching_instances
 
 
 def abstract_pins(numbers):
@@ -145,6 +147,11 @@ def _device(title, symbol, fields):
 
 
 def _pad_geometry(c, numbers, edge_mm):
+    if spec := teaching_footprint(c):
+        spec.validate(c)
+        for pad in spec.pads:
+            yield pad.number, *map(mm_to_pcb_mil, (pad.x, pad.y, pad.width, pad.height, pad.drill))
+        return
     geometry = package_pads(c)
     if geometry and geometry.keys() == set(numbers):
         for num, dimensions in geometry.items():
@@ -194,10 +201,12 @@ def _pad_geometry(c, numbers, edge_mm):
         yield num, x, y, pw, ph, drill
 
 
-def offline_routing_pads(design):
+def offline_routing_pads(design, *, include_drills=False):
+    """Keep the router's conservative boxes, or compare exact saved through-hole pads."""
     from ..core.units import oriented_offset, pcb_mil_to_mm
     from ..placement.autorouter import Pad
 
+    teaching = teaching_instances(design)
     nets = defaultdict(dict)
     for net in design.nets:
         for ref, number in net.nodes:
@@ -206,19 +215,23 @@ def offline_routing_pads(design):
     for c in design.components:
         if c.role == "mounting_hole":
             continue
+        spec = teaching.get(c.designator)
         names = dict.fromkeys([p.number for p in c.pins] + list(nets[c.designator]))
         for num, x, y, w, h, drill in _pad_geometry(c, names, design.dfm.min_copper_to_edge_mm):
             dx, dy = oriented_offset(pcb_mil_to_mm(x), pcb_mil_to_mm(y), c.pcb_rotation, c.layer)
+            bore = pcb_mil_to_mm(drill) if drill and include_drills else None
             pads.append(
                 Pad.from_footprint(
                     c.designator,
                     num,
-                    nets[c.designator].get(num),
+                    nets[c.designator].get(spec.pad(num).pin if spec else num),
                     (c.pcb_pos.x + dx, c.pcb_pos.y + dy),
                     pcb_mil_to_mm(w),
                     pcb_mil_to_mm(h),
                     (1, 2) if drill else (1 if c.layer == "top" else 2,),
                     c.pcb_rotation,
+                    shape="ELLIPSE" if bore else "RECT",
+                    drill_diameter=bore,
                 )
             )
     return pads
@@ -227,7 +240,9 @@ def offline_routing_pads(design):
 def _footprint(c, numbers, prefix, edge_mm):
     block = _document("FOOTPRINT")
     ed = _Editor(block)
-    ed.add("META", {"title": c.package, "description": "", "tags": []}, "META")
+    spec = teaching_footprint(c)
+    description = spec.description if spec else ""
+    ed.add("META", {"title": c.package, "description": description, "tags": []}, "META")
     ed.add(
         "CANVAS",
         {"originX": 0, "originY": 0, "unit": "mil", "gridXSize": 5, "gridYSize": 5},
@@ -267,18 +282,7 @@ def _footprint(c, numbers, prefix, edge_mm):
                 locked=False,
                 zIndex=i + 1,
                 padLen=0,
-                **dict.fromkeys(
-                    (
-                        "connectMode",
-                        "spokeSpace",
-                        "spokeWidth",
-                        "spokeAngle",
-                        "topSolderExpansion",
-                        "bottomSolderExpansion",
-                        "topPasteExpansion",
-                        "bottomPasteExpansion",
-                    )
-                ),
+                **dict.fromkeys(PAD_RULE_FIELDS),
             ),
             f"e{i + 1}",
         )
@@ -463,6 +467,8 @@ def library_signature(c, names, prefix, kind, edge_mm):
         signature += (kind,)
     if c.role == "connector":
         signature += (edge_mm,)
+    if spec := teaching_footprint(c):
+        signature += (spec.digest,)
     return hashlib.sha256(compact(signature).encode()).hexdigest()
 
 
